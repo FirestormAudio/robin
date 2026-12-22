@@ -1,0 +1,175 @@
+mod common;
+use common::{Space, files, stderr};
+use robin::cache::Cache;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
+fn count(dir: &Path) -> usize {
+    fs::read_dir(dir).map_or(0, |all| all.count())
+}
+
+/// How much work a cache holds.
+fn progress(s: &Space) -> usize {
+    count(&s.cache.join("v1/scans")) + count(&s.cache.join("v1/actions"))
+}
+
+fn start(s: &Space, args: &[&str]) -> Child {
+    s.command(args).stderr(Stdio::piped()).spawn().unwrap()
+}
+
+/// Starts a build and kills it once `amount` of work is stored and `delay` has passed. True if that interrupted an
+/// action.
+fn kill_at(s: &Space, amount: usize, delay: Duration) -> bool {
+    let mut child = start(s, &["debug", "release"]);
+    while progress(s) < amount && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(delay);
+    let _ = child.kill();
+    child.wait().unwrap();
+    // The files of claims that were not given back.
+    count(&s.cache.join("v1/locks")) > 0
+}
+
+#[test]
+fn killed_builds_resume_to_clean_bytes() {
+    const KILLS: usize = 20;
+    let clean = Space::small();
+    clean.build(&["debug", "release"]);
+    let (all, wanted) = (progress(&clean), clean.outputs());
+    let one = |kill: usize| {
+        let s = Space::small();
+        let hit = kill_at(&s, all * kill / KILLS, Duration::from_millis(kill as u64 * 13 % 40));
+        s.build(&["debug", "release"]);
+        assert_eq!(s.outputs(), wanted, "after kill {kill}");
+        hit
+    };
+    let mut hits = 0;
+    // A few at a time, so that they do not only wait for each other.
+    for group in (0..KILLS).collect::<Vec<_>>().chunks(7) {
+        std::thread::scope(|scope| {
+            let running: Vec<_> = group.iter().map(|kill| scope.spawn(|| one(*kill))).collect();
+            hits += running.into_iter().map(|r| r.join().unwrap() as usize).sum::<usize>();
+        });
+    }
+    assert!(hits >= 15, "only {hits} kills interrupted an action");
+}
+
+/// The unfinished files of any run.
+fn scratch(s: &Space) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for dir in [s.root.join(".robin/tmp"), s.cache.join("v1/tmp"), s.cache.join("v1/leases")] {
+        found.extend(fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path().display().to_string()));
+    }
+    let all = files(&s.root.join(".robin")).into_iter().chain(files(&s.cache));
+    found.extend(all.map(|f| f.display().to_string()).filter(|f| f.contains("/.robin-")));
+    found
+}
+
+#[test]
+fn next_run_clears_a_dead_runs_scratch() {
+    let s = Space::small();
+    assert!(kill_at(&s, 12, Duration::ZERO));
+    assert!(!scratch(&s).is_empty());
+    s.build(&["debug"]);
+    assert_eq!(scratch(&s), [""; 0]);
+}
+
+#[test]
+fn live_runs_scratch_is_left_alone() {
+    let s = Space::small();
+    let alive = Cache::open(&s.cache).unwrap();
+    let name = alive.scratch_name();
+    let ours = [s.root.join(".robin/tmp").join(&name).join("x.o"), s.cache.join("v1/tmp").join(&name)];
+    for file in &ours {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "unfinished").unwrap();
+    }
+    s.build(&["debug"]);
+    assert!(ours.iter().all(|f| f.exists()));
+    drop(alive);
+    s.build(&["debug"]);
+    assert!(!ours.iter().any(|f| f.exists()));
+}
+
+#[test]
+fn source_edited_during_its_compile_is_not_cached() {
+    let s = Space::small();
+    let old = s.read("app/app.cpp");
+    let mut child = start(&s, &["debug", "-v"]);
+    // The first compile starts after every scan, and app.cpp has to wait for `std`.
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines().map_while(|l| l.ok());
+    assert!(lines.any(|l| l.contains("clang++ ")));
+    s.edit("app/app.cpp", "{} {} {}", "{} {}, {}");
+    let said: Vec<String> = lines.collect();
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert!(said.iter().any(|l| l.contains("app/app.cpp") && l.contains("changed")), "{said:#?}");
+
+    for text in [s.read("app/app.cpp"), old] {
+        s.put("app/app.cpp", &text);
+        s.build(&["debug"]);
+        let clean = Space::small();
+        clean.put("app/app.cpp", &text);
+        clean.build(&["debug"]);
+        assert_eq!(s.outputs(), clean.outputs());
+    }
+}
+
+#[test]
+fn damaged_cache_entry_is_rebuilt() {
+    let s = Space::small();
+    s.build(&["debug"]);
+    let wanted = s.outputs();
+    for (folder, damage) in [("cas", 0), ("cas", 1), ("actions", 0), ("scans", 1)] {
+        for file in files(&s.cache.join("v1").join(folder)) {
+            let mut bytes = fs::read(&file).unwrap();
+            if damage == 0 {
+                bytes.pop();
+            } else {
+                let middle = bytes.len() / 2;
+                bytes[middle] ^= 1;
+            }
+            fs::write(file, bytes).unwrap();
+        }
+        fs::remove_dir_all(s.root.join(".robin")).unwrap();
+        s.build(&["debug"]);
+        assert_eq!(s.outputs(), wanted, "{folder} {damage}");
+    }
+}
+
+#[test]
+fn keep_going_finishes_unrelated_work() {
+    let s = Space::small();
+    s.put("app/other.cpp", "int other() {\n\treturn nonsense;\n}\n");
+    let out = s.try_build(&["debug", "-k"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stderr(&out).matches(" failed (").count(), 1, "{}", stderr(&out));
+    assert_eq!(s.outputs().keys().collect::<Vec<_>>(), ["debug/libtext.a"]);
+    // app.cpp was compiled all the same.
+    s.put("app/other.cpp", "");
+    assert_eq!(s.build(&["debug"]).list(), ["archive app", "compile app/other.cpp"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_exits_promptly_and_leaves_no_children() {
+    let s = Space::small();
+    let mut child = start(&s, &["debug", "release"]);
+    while progress(&s) < 12 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let pressed = Instant::now();
+    // SAFETY: it only sends a signal, to a child we have not waited for.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let status = child.wait().unwrap();
+    assert!(pressed.elapsed() < Duration::from_secs(2), "{:?}", pressed.elapsed());
+    assert_eq!(status.code(), Some(130));
+    std::thread::sleep(Duration::from_millis(50));
+    for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        assert_ne!(fs::read_link(process.path().join("cwd")).unwrap_or_default(), s.root);
+    }
+    s.build(&["debug"]);
+}

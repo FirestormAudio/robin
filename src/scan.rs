@@ -1,12 +1,13 @@
 //! What a source includes, provides and imports.
 use crate::cache::{Cache, Kind};
 use crate::files::{self, Files, Hash};
-use crate::process::{Cmd, run};
+use crate::process::{Cmd, Done, run};
 use crate::toolchain::Toolchain;
 use crate::{Error, Result, fail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scan {
@@ -98,9 +99,24 @@ impl Scanner<'_> {
         all.push(depfile.display().to_string());
         let program = self.toolchain.scan_deps.clone();
         let cmd = Cmd { program, args: all, cwd: self.root.into(), env: Default::default() };
-        let done = run(&cmd, self.scratch)?;
-        let listed = std::fs::read_to_string(&depfile);
-        let _ = std::fs::remove_file(&depfile);
+        // Again, if a file it read was being saved at the time.
+        let mut tries = 0;
+        loop {
+            let start = SystemTime::now();
+            let done = run(&cmd, self.scratch)?;
+            match self.read(source, &depfile, &done, start)? {
+                Some(scan) => return Ok((scan, done.peak_bytes)),
+                None if tries == 5 => fail!("the files {source} includes keep changing; build again"),
+                None => tries += 1,
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    /// The scan `done` printed, or None if a file changed while it ran.
+    fn read(&self, source: &str, depfile: &Path, done: &Done, start: SystemTime) -> Result<Option<Scan>> {
+        let listed = std::fs::read_to_string(depfile);
+        let _ = std::fs::remove_file(depfile);
         if !done.ok {
             fail!("cannot scan {source}:\n{}", String::from_utf8_lossy(&done.stderr).trim_end());
         }
@@ -111,7 +127,12 @@ impl Scanner<'_> {
 
         let mut deps = Vec::new();
         for path in parse_depfile(&listed) {
-            let hash = self.files.hash(&path)?;
+            let Some(hash) = self.files.hash_read(&path, start)? else {
+                if self.files.is_known(&path) {
+                    fail!("{path} changed during the build; build again");
+                }
+                return Ok(None);
+            };
             deps.push((path, hash));
         }
         deps.sort();
@@ -120,7 +141,7 @@ impl Scanner<'_> {
         requires.sort();
         requires.dedup();
         let provides = rule.provides.into_iter().next().map(|m| m.logical_name);
-        Ok((Scan { deps, provides, requires }, done.peak_bytes))
+        Ok(Some(Scan { deps, provides, requires }))
     }
 
     /// Stands for the files that share a name with one `scan` read, wherever its includes could have looked. If it

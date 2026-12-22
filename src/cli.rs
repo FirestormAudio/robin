@@ -57,6 +57,15 @@ pub fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // What it leaves behind is a dead run's, which the next one clears.
+    let stop = ctrlc::set_handler(|| {
+        crate::process::kill_all();
+        eprintln!("stopped");
+        std::process::exit(130);
+    });
+    if let Err(e) = stop {
+        eprintln!("warning: cannot handle Ctrl-C: {e}");
+    }
     match build(&args, ready) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),

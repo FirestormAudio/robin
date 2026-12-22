@@ -25,7 +25,7 @@ pub struct Library {
 }
 
 /// `{name}` for a command, a tool or `{clang}` is still in the strings here: its value is known only once it has run.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Resolved {
     pub build: String,
     pub toolchain: String,

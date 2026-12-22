@@ -38,8 +38,14 @@ impl Cache {
         // Never used twice, even if the system gives out our process number again.
         let id = format!("{}-{since:x}-{}", std::process::id(), OPENED.fetch_add(1, Ordering::Relaxed));
         let path = dir.join("leases").join(&id);
-        let lease = File::create(&path).and_then(|file| file.lock().map(|()| file));
-        let lease = lease.map_err(|e| Error(format!("cannot lock {}: {e}", path.display())))?;
+        let lease = loop {
+            let lease = File::create(&path).and_then(|file| file.lock().map(|()| file));
+            let lease = lease.map_err(|e| Error(format!("cannot lock {}: {e}", path.display())))?;
+            // Another process may have taken it for a dead one's and removed it before we had the lock.
+            if path.exists() {
+                break lease;
+            }
+        };
         Ok(Cache { dir, id, lease, next: AtomicU64::new(0) })
     }
 
@@ -62,7 +68,8 @@ impl Cache {
     pub fn put_file(&self, path: &Path) -> Result<Hash> {
         let bytes = std::fs::read(path).map_err(|e| Error(format!("cannot read {}: {e}", path.display())))?;
         let hash = Hash::of_bytes(&bytes);
-        if !self.has(hash) {
+        // A damaged copy would otherwise stay for good.
+        if !self.verify(hash) {
             self.publish(&self.blob(hash), &bytes)?;
         }
         Ok(hash)
@@ -75,7 +82,9 @@ impl Cache {
 
     /// Puts stored contents at `dst`, unless they are there already. False if the cache has lost or damaged them; a
     /// damaged copy is removed.
-    pub fn copy_out(&self, blob: Hash, dst: &Path) -> Result<bool> {
+    ///
+    /// `scratch` is a folder on the same disk as `dst`, for the unfinished file.
+    pub fn copy_out(&self, blob: Hash, dst: &Path, scratch: &Path) -> Result<bool> {
         if std::fs::read(dst).is_ok_and(|b| Hash::of_bytes(&b) == blob) {
             return Ok(true);
         }
@@ -85,8 +94,43 @@ impl Cache {
             let _ = std::fs::remove_file(stored);
             return Ok(false);
         }
-        write_whole(dst, &bytes, &self.scratch_name())?;
+        write_whole(dst, &bytes, &scratch.join(self.scratch_name()))?;
         Ok(true)
+    }
+
+    /// Like `has`, but reads the contents to be sure, and removes a damaged copy.
+    pub fn verify(&self, blob: Hash) -> bool {
+        let stored = self.blob(blob);
+        let Ok(bytes) = std::fs::read(&stored) else { return false };
+        let good = Hash::of_bytes(&bytes) == blob;
+        if !good {
+            let _ = std::fs::remove_file(stored);
+        }
+        good
+    }
+
+    /// Removes what dead processes left here and in `scratch`, a folder of files and folders with scratch names.
+    pub fn sweep(&self, scratch: &Path) {
+        let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().collect::<Vec<_>>();
+        for entry in list(&self.dir.join("tmp")).into_iter().chain(list(scratch)) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let owner = name.rsplit_once('-').map_or("", |(owner, _)| owner);
+            if owner.is_empty() || self.is_alive(owner) {
+                continue;
+            }
+            let path = entry.path();
+            let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+        }
+        // Last, since they say whose the rest was.
+        for entry in list(&self.dir.join("leases")) {
+            if entry.file_name().to_string_lossy() != self.id
+                && let Ok(file) = File::open(entry.path())
+                && file.try_lock().is_ok()
+            {
+                let _ = std::fs::remove_file(entry.path());
+                let _ = file.unlock();
+            }
+        }
     }
 
     /// None if there is no record, or it is damaged.
@@ -125,7 +169,7 @@ impl Cache {
     }
 
     /// Readers see all of a file or none of it.
-    fn publish(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+    pub fn publish(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let aside = self.dir.join("tmp").join(self.scratch_name());
         let done = std::fs::write(&aside, bytes).and_then(|()| replace(&aside, path));
         done.map_err(|e| {
@@ -142,15 +186,13 @@ impl Drop for Cache {
     }
 }
 
-/// Writes `path` in one step, by way of a file beside it.
-pub fn write_whole(path: &Path, bytes: &[u8], unique: &str) -> Result<()> {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let aside = parent.join(format!(".robin-{unique}"));
-    let done = std::fs::create_dir_all(parent)
-        .and_then(|()| std::fs::write(&aside, bytes))
-        .and_then(|()| replace(&aside, path));
+/// Writes `path` in one step, by way of the file `aside` on the same disk.
+pub fn write_whole(path: &Path, bytes: &[u8], aside: &Path) -> Result<()> {
+    let done = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
+        .and_then(|()| std::fs::write(aside, bytes))
+        .and_then(|()| replace(aside, path));
     done.map_err(|e| {
-        let _ = std::fs::remove_file(&aside);
+        let _ = std::fs::remove_file(aside);
         Error(format!("cannot write {}: {e}", path.display()))
     })
 }
@@ -205,7 +247,7 @@ mod tests {
         let blob = f.cache.put_file(&f.dir.path().join("in")).unwrap();
         assert_eq!(blob, Hash::of_bytes(b"contents"));
         let out = f.dir.path().join("deep/er/out");
-        assert!(f.cache.copy_out(blob, &out).unwrap());
+        assert!(f.cache.copy_out(blob, &out, f.dir.path()).unwrap());
         assert_eq!(fs::read_to_string(out).unwrap(), "contents");
         f.cache.put(Kind::Actions, blob, &vec!["a", "b"]).unwrap();
         assert_eq!(f.cache.get::<Vec<String>>(Kind::Actions, blob).unwrap(), ["a", "b"]);
@@ -219,9 +261,18 @@ mod tests {
         let stored = stored(&f.cache, "contents");
         fs::write(&stored, "c0ntents").unwrap();
         let out = f.dir.path().join("out");
-        assert!(!f.cache.copy_out(blob, &out).unwrap());
+        assert!(!f.cache.copy_out(blob, &out, f.dir.path()).unwrap());
         assert!(!out.exists() && !stored.exists());
-        assert!(!f.cache.copy_out(blob, &out).unwrap());
+        assert!(!f.cache.copy_out(blob, &out, f.dir.path()).unwrap());
+    }
+
+    #[test]
+    fn storing_again_repairs_a_damaged_blob() {
+        let f = fixture();
+        let blob = f.cache.put_file(&f.dir.path().join("in")).unwrap();
+        fs::write(stored(&f.cache, "contents"), "c0ntents").unwrap();
+        assert_eq!(f.cache.put_file(&f.dir.path().join("in")).unwrap(), blob);
+        assert!(f.cache.copy_out(blob, &f.dir.path().join("out"), f.dir.path()).unwrap());
     }
 
     #[test]
@@ -260,10 +311,10 @@ mod tests {
         fs::write(&out, "contents").unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
         fs::File::options().write(true).open(&out).unwrap().set_modified(old).unwrap();
-        assert!(f.cache.copy_out(blob, &out).unwrap());
+        assert!(f.cache.copy_out(blob, &out, f.dir.path()).unwrap());
         assert_eq!(fs::metadata(&out).unwrap().modified().unwrap(), old);
         fs::write(&out, "wrong").unwrap();
-        assert!(f.cache.copy_out(blob, &out).unwrap());
+        assert!(f.cache.copy_out(blob, &out, f.dir.path()).unwrap());
         assert_eq!(fs::read_to_string(&out).unwrap(), "contents");
     }
 }

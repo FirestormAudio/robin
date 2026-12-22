@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub struct Options {
     pub jobs: usize,
@@ -56,6 +56,7 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
     let make = |path: &str| {
         std::fs::create_dir_all(ws.root.join(path)).map_err(|e| Error(format!("cannot create {path}: {e}")))
     };
+    cache.sweep(&ws.root.join(".robin/tmp"));
     make(&scratch)?;
     let ignore = ws.root.join(".robin/.gitignore");
     if !ignore.is_file() {
@@ -68,15 +69,23 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         budget: Budget::new(&cache, options.limits),
         claims: Claims::new(&cache),
         cache: &cache,
+        lost: AtomicBool::new(false),
+        verify: AtomicBool::new(false),
         scratch,
         scans: AtomicUsize::new(0),
         ran: Mutex::default(),
         module_units: Mutex::default(),
     };
-    let done = runner.build(requests);
+    let mut done = runner.build(&requests);
+    if runner.lost.load(Ordering::Relaxed) {
+        // The cache is damaged. Once more, trusting nothing in it unread.
+        runner.verify.store(true, Ordering::Relaxed);
+        done = runner.build(&requests);
+    }
+    let saved = runner.files.save(&ws.root.join(&runner.scratch).join("hashes"));
     let _ = std::fs::remove_dir_all(ws.root.join(&runner.scratch));
-    runner.files.save()?;
     let (units, failures) = done?;
+    saved?;
     Ok(Report {
         units,
         failures,
@@ -93,6 +102,10 @@ struct Runner<'a> {
     cache: &'a Cache,
     budget: Budget<'a>,
     claims: Claims,
+    /// Whether contents the cache said it had turned out to be missing or damaged.
+    lost: AtomicBool,
+    /// Whether to read stored contents before relying on them.
+    verify: AtomicBool,
     /// This run's folder for unfinished files, relative to the root.
     scratch: String,
     scans: AtomicUsize,
@@ -150,7 +163,7 @@ const LARGE: u64 = 1 << 30;
 const SOURCES: [&str; 7] = ["cpp", "cc", "cxx", "c++", "cppm", "ccm", "cxxm"];
 
 impl Runner<'_> {
-    fn build(&self, requests: Vec<Request>) -> Result<(usize, Vec<String>)> {
+    fn build(&self, requests: &[Request]) -> Result<(usize, Vec<String>)> {
         let mut plans = Vec::new();
         for request in requests {
             plans.push(self.plan(request)?);
@@ -214,8 +227,8 @@ impl Runner<'_> {
         Ok(Turn::Done(answer))
     }
 
-    fn plan(&self, request: Request) -> Result<Planned> {
-        let mut resolved = request.resolved;
+    fn plan(&self, request: &Request) -> Result<Planned> {
+        let mut resolved = request.resolved.clone();
         let toolchain = toolchain::open(self.ws, &resolved.toolchain, &self.files, self.cache)?;
         let pool: BTreeSet<String> =
             graph::reachable(&resolved, &request.targets).into_iter().map(String::from).collect();
@@ -300,6 +313,21 @@ impl Runner<'_> {
         Ok(Planned { build: resolved.build, toolchain, common, module_unit_flags, nodes })
     }
 
+    /// Whether the cache has these contents.
+    fn has(&self, blob: Hash) -> bool {
+        if self.verify.load(Ordering::Relaxed) { self.cache.verify(blob) } else { self.cache.has(blob) }
+    }
+
+    /// Fails if any of these files is no longer as this run hashed it, since then a result is not what its key says.
+    fn check_unchanged<'p>(&self, paths: impl Iterator<Item = &'p String>) -> Result<()> {
+        for path in paths {
+            if !self.files.unchanged(path) {
+                fail!("{path} changed during the build; build again");
+            }
+        }
+        Ok(())
+    }
+
     fn is_module_unit(&self, source: &str) -> Result<bool> {
         if let Some(known) = self.module_units.lock().unwrap().get(source) {
             return Ok(*known);
@@ -342,7 +370,7 @@ impl Runner<'_> {
         let key = key.finish();
         let known = || {
             let known = self.cache.get::<Compiled>(Kind::Actions, key);
-            known.filter(|c| c.object.iter().chain(&c.bmi).all(|blob| self.cache.has(*blob)))
+            known.filter(|c| c.object.iter().chain(&c.bmi).all(|blob| self.has(*blob)))
         };
         let run = || {
             let (compiled, peak) = self.run_compile(plan, node, scan, args, &modules, bmi_only)?;
@@ -393,6 +421,7 @@ impl Runner<'_> {
             Cmd { program: plan.toolchain.clang.clone(), args, cwd: self.ws.root.clone(), env: Default::default() };
         let done = self.run(&cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
         self.check_reads(&node.subject, &depfile, scan)?;
+        self.check_unchanged(scan.deps.iter().map(|(path, _)| path))?;
         let keep = |path: &str| self.cache.put_file(&self.ws.root.join(path));
         let compiled = Compiled {
             object: if bmi_only { None } else { Some(keep(&object)?) },
@@ -452,8 +481,13 @@ impl Runner<'_> {
             return Ok(());
         }
         self.files.forget(path);
-        if !self.cache.copy_out(blob, &self.ws.root.join(path))? {
-            fail!("the cache no longer has the contents of {path}; build again");
+        self.copy_out(blob, &self.ws.root.join(path))
+    }
+
+    fn copy_out(&self, blob: Hash, to: &Path) -> Result<()> {
+        if !self.cache.copy_out(blob, to, &self.ws.root.join(&self.scratch))? {
+            self.lost.store(true, Ordering::Relaxed);
+            fail!("the cache has lost the contents of {}; build again", to.display());
         }
         Ok(())
     }
@@ -476,13 +510,11 @@ impl Runner<'_> {
             key.add(object);
         }
         let key = key.finish();
-        let known = || self.cache.get::<Hash>(Kind::Actions, key).filter(|blob| self.cache.has(*blob));
+        let known = || self.cache.get::<Hash>(Kind::Actions, key).filter(|blob| self.has(*blob));
         let run = || {
             let folder = format!("{}/{}", self.scratch, self.cache.scratch_name());
             for (name, object) in &members {
-                if !self.cache.copy_out(*object, &self.ws.root.join(&folder).join(name))? {
-                    fail!("the cache no longer has {name} for library `{}`; build again", node.subject);
-                }
+                self.copy_out(*object, &self.ws.root.join(&folder).join(name))?;
             }
             // `q` adds without looking for members to replace, and `D` leaves out times and owners.
             let mut args = vec!["qcsD".to_string(), "out.a".into()];
@@ -619,11 +651,20 @@ impl Commands<'_> {
         let records = || runner.cache.get::<Vec<Generated>>(Kind::Actions, key).unwrap_or_default();
         let holds = |g: &Generated| {
             g.deps.iter().all(|(path, hash)| runner.files.hash(path).is_ok_and(|now| now == *hash))
-                && g.outputs.iter().all(|(_, blob)| runner.cache.has(*blob))
+                && g.outputs.iter().all(|(_, blob)| runner.has(*blob))
         };
         let known = || records().into_iter().find(|g| holds(g)).map(|g| g.outputs);
         let run = || {
-            let (record, peak) = self.generate(name, &args, &tools)?;
+            let mut tries = 0;
+            let (record, peak) = loop {
+                match self.generate(name, &args, &tools)? {
+                    Some(done) => break done,
+                    None if tries == 5 => fail!("the files it reads keep changing; build again"),
+                    None => tries += 1,
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            };
+            runner.check_unchanged(inputs.iter().map(|(path, _)| path))?;
             let outputs = record.outputs.clone();
             let mut records = records();
             records.insert(0, record);
@@ -651,7 +692,13 @@ impl Commands<'_> {
         Ok(folder)
     }
 
-    fn generate(&self, name: &str, args: &[String], tools: &BTreeMap<&str, PathBuf>) -> Result<(Generated, u64)> {
+    /// Runs the command. None if a file it read changed at the time.
+    fn generate(
+        &self,
+        name: &str,
+        args: &[String],
+        tools: &BTreeMap<&str, PathBuf>,
+    ) -> Result<Option<(Generated, u64)>> {
         let runner = self.runner;
         let command = &self.resolved.commands[name];
         let root = &runner.ws.root;
@@ -669,6 +716,7 @@ impl Commands<'_> {
             fail!("`run` is empty");
         }
         let program = PathBuf::from(full.remove(0));
+        let start = SystemTime::now();
         let done = runner.run(
             &Cmd { program, args: full, cwd: root.clone(), env: Default::default() },
             &format!("command {name}"),
@@ -681,7 +729,10 @@ impl Commands<'_> {
             for path in parse_depfile(&text) {
                 let path = files::normal(&within(root, &path));
                 if !path.starts_with(&out) {
-                    let hash = runner.files.hash(&path)?;
+                    let Some(hash) = runner.files.hash_read(&path, start)? else {
+                        runner.check_unchanged([&path].into_iter().filter(|p| runner.files.is_known(p)))?;
+                        return Ok(None);
+                    };
                     deps.push((path, hash));
                 }
             }
@@ -695,7 +746,7 @@ impl Commands<'_> {
             outputs.push((output.clone(), runner.cache.put_file(&path)?));
         }
         let _ = std::fs::remove_dir_all(root.join(&out));
-        Ok((Generated { deps, outputs }, done.peak_bytes))
+        Ok(Some((Generated { deps, outputs }, done.peak_bytes)))
     }
 }
 

@@ -146,6 +146,9 @@ impl Stat {
 /// Timestamps can be this coarse, so a file changed more recently than this may change again unseen.
 const SETTLED: Duration = Duration::from_secs(2);
 
+/// How far the clock behind timestamps may lag the one programs read.
+const COARSE: Duration = Duration::from_millis(20);
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Known {
     stat: Stat,
@@ -207,6 +210,22 @@ impl Files {
         }
     }
 
+    /// The hash of a file that some program has read since `start`, or None if that program may have read other
+    /// contents.
+    pub fn hash_read(&self, path: &str, start: SystemTime) -> Result<Option<Hash>> {
+        if self.now.lock().unwrap().contains_key(path) {
+            return if self.unchanged(path) { self.hash(path).map(Some) } else { Ok(None) };
+        }
+        let known = self.look(path).map_err(|e| crate::Error(format!("cannot read {path}: {e}")))?;
+        let start = start.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let last = known.stat.modified.max(known.stat.changed);
+        // Robin's own files are named by their contents, and new ones are often read at once.
+        if last + COARSE.as_nanos() >= start.as_nanos() && !path.starts_with(".robin/") {
+            return Ok(None);
+        }
+        Ok(Some(self.now.lock().unwrap().entry(path.into()).or_insert(known).hash))
+    }
+
     /// Whether `path` still has the contents this run hashed.
     pub fn unchanged(&self, path: &str) -> bool {
         let Some(known) = self.now.lock().unwrap().get(path).cloned() else { return false };
@@ -218,6 +237,11 @@ impl Files {
             Ok(_) => std::fs::read(&full).is_ok_and(|b| Hash::of_bytes(&b) == known.hash),
             Err(_) => false,
         }
+    }
+
+    /// Whether this run has hashed `path`.
+    pub fn is_known(&self, path: &str) -> bool {
+        self.now.lock().unwrap().contains_key(path)
     }
 
     /// Takes back what this run knows of `path`, which Robin itself is about to change.
@@ -256,7 +280,8 @@ impl Files {
     }
 
     /// Remembers this run's hashes for the next one, except those of files too new to trust.
-    pub fn save(&self) -> Result<()> {
+    /// Keeps what is known for the next run. `aside` is a path for the unfinished file.
+    pub fn save(&self, aside: &Path) -> Result<()> {
         let mut all = self.before.clone();
         for (path, known) in self.now.lock().unwrap().iter() {
             if known.settled {
@@ -265,14 +290,8 @@ impl Files {
                 all.remove(path)
             };
         }
-        let write = || -> std::io::Result<()> {
-            let path = self.root.join(STATE);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            let aside = path.with_extension(format!("json.{}", std::process::id()));
-            std::fs::write(&aside, serde_json::to_vec(&all)?)?;
-            std::fs::rename(aside, path)
-        };
-        write().map_err(|e| crate::Error(format!("cannot write {STATE}: {e}")))
+        let text = serde_json::to_vec(&all).map_err(|e| crate::Error(e.to_string()))?;
+        crate::cache::write_whole(&self.root.join(STATE), &text, aside)
     }
 
     #[cfg(test)]
@@ -321,7 +340,7 @@ mod tests {
         put(dir.path(), "x", "one", None);
         let first = Files::open(dir.path(), false);
         assert_eq!(first.hash("x").unwrap(), Hash::of_bytes(b"one"));
-        first.save().unwrap();
+        first.save(&dir.path().join("aside")).unwrap();
         assert!(Files::open(dir.path(), false).remembered().is_empty(), "too new to trust its timestamp");
         put(dir.path(), "x", "two", None);
         assert_eq!(first.hash("x").unwrap(), Hash::of_bytes(b"one"), "one answer per run");
@@ -336,7 +355,7 @@ mod tests {
         let first = Files::open(dir.path(), false);
         first.hash("x").unwrap();
         assert!(first.unchanged("x"));
-        first.save().unwrap();
+        first.save(&dir.path().join("aside")).unwrap();
         put(dir.path(), "x", "two", Some(Duration::ZERO));
         assert_eq!(Files::open(dir.path(), true).hash("x").unwrap(), Hash::of_bytes(b"two"));
     }
@@ -349,11 +368,29 @@ mod tests {
         // A file is trusted by its status-change time too, and that is now: wait it out.
         std::thread::sleep(Duration::from_millis(2100));
         first.hash("x").unwrap();
-        first.save().unwrap();
+        first.save(&dir.path().join("aside")).unwrap();
         assert_eq!(Files::open(dir.path(), false).remembered(), ["x"]);
         assert!(Files::open(dir.path(), true).remembered().is_empty());
         assert!(first.hash("gone").unwrap_err().to_string().contains("gone"));
         assert!(!first.unchanged("gone"));
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_read_has_no_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "old", "1", Some(Duration::from_secs(100)));
+        put(dir.path(), "new", "1", None);
+        std::thread::sleep(COARSE * 2);
+        let start = SystemTime::now();
+        std::thread::sleep(COARSE * 2);
+        let files = Files::open(dir.path(), false);
+        assert!(files.hash_read("old", start).unwrap().is_some());
+        assert!(files.hash_read("new", start).unwrap().is_some());
+        put(dir.path(), "late", "1", None);
+        put(dir.path(), "old", "2", None);
+        assert_eq!(files.hash_read("late", start).unwrap(), None, "changed since the start");
+        assert_eq!(files.hash_read("old", start).unwrap(), None, "not what this run hashed");
+        assert!(files.hash_read("late", SystemTime::now() + COARSE * 2).unwrap().is_some());
     }
 
     #[test]

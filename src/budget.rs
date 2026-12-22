@@ -1,5 +1,5 @@
 //! Limits that hold across every Robin this user runs, and claims that keep two of them from doing the same work.
-use crate::cache::{Cache, write_whole};
+use crate::cache::Cache;
 use crate::files::Hash;
 use crate::{Error, Result, fail};
 use serde::{Deserialize, Serialize};
@@ -153,7 +153,7 @@ impl<'a> Budget<'a> {
         let mut entries: Vec<Entry> = serde_json::from_slice(&before).unwrap_or_default();
         let result = f(&mut entries);
         let after = serde_json::to_vec(&entries).map_err(|e| Error(e.to_string()))?;
-        let written = if after == before { Ok(()) } else { write_whole(&path, &after, &self.cache.scratch_name()) };
+        let written = if after == before { Ok(()) } else { self.cache.publish(&path, &after) };
         // By hand, since a process forked at this moment would hold a copy of the lock a little longer.
         let _ = lock.unlock();
         written.map(|()| result)
