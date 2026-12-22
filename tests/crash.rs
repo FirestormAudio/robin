@@ -102,7 +102,7 @@ fn source_edited_during_its_compile_is_not_cached() {
     let mut child = start(&s, &["debug", "-v"]);
     // The first compile starts after every scan, and app.cpp has to wait for `std`.
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines().map_while(|l| l.ok());
-    assert!(lines.any(|l| l.contains("clang++ ")));
+    assert!(lines.any(|l| l.contains(common::CLANG)));
     s.edit("app/app.cpp", "{} {} {}", "{} {}, {}");
     let said: Vec<String> = lines.collect();
     assert_eq!(child.wait().unwrap().code(), Some(1));

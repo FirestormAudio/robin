@@ -1,0 +1,2 @@
+# Tests edit the fixtures by their exact text, so Windows must not get other line endings.
+* text=auto eol=lf

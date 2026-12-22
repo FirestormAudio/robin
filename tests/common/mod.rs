@@ -29,6 +29,9 @@ impl Report {
     }
 }
 
+/// The compiler as a printed command shows it, after its folder.
+pub const CLANG: &str = if cfg!(windows) { "clang++.exe " } else { "clang++ " };
+
 pub struct Space {
     pub dir: tempfile::TempDir,
     pub root: PathBuf,

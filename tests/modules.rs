@@ -163,7 +163,7 @@ fn compile_error_prints_command_and_message_and_exits_1() {
     let out = s.try_build(&["debug"]);
     let text = stderr(&out);
     assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(text.contains("nonsense") && text.contains("app/other.cpp") && text.contains("clang++ "), "{text}");
+    assert!(text.contains("nonsense") && text.contains("app/other.cpp") && text.contains(common::CLANG), "{text}");
     assert!(!text.contains("text/src"), "only the failure is shown: {text}");
 }
 
