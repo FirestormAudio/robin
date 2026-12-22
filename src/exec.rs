@@ -78,6 +78,7 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         distrusted: Mutex::default(),
         shown: Mutex::default(),
         flag_files: Mutex::default(),
+        search_folders: Mutex::default(),
     };
     let mut done = runner.build(&requests);
     if runner.lost.load(Ordering::Relaxed) {
@@ -120,6 +121,8 @@ struct Runner<'a> {
     shown: Mutex<HashSet<Hash>>,
     /// The file each flag names, if it names one.
     flag_files: Mutex<HashMap<String, Option<String>>>,
+    /// The folders clang searches, by its path and flags.
+    search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
 }
 
 /// One build, ready to run.
@@ -296,7 +299,7 @@ impl Runner<'_> {
         let std = std_provider::find(&resolved, &toolchain, &self.ws.root, self.cache, &std_outputs)?;
         let scratch = self.ws.root.join(&self.scratch);
         let everywhere: Vec<String> = toolchain.base_flags.iter().chain(&resolved.platform_flags).cloned().collect();
-        let system = toolchain::search_folders(&toolchain, &everywhere, &self.ws.root)?;
+        let system = self.search_folders(&toolchain, everywhere)?;
         let scanner = Scanner {
             toolchain: &toolchain,
             files: &self.files,
@@ -466,6 +469,18 @@ impl Runner<'_> {
             let _ = std::fs::remove_file(self.ws.root.join(file));
         }
         Ok((compiled, done.peak_bytes))
+    }
+
+    /// What `toolchain::search_folders` says, asked once in a run. Builds often share their platform.
+    fn search_folders(&self, toolchain: &Toolchain, flags: Vec<String>) -> Result<Vec<String>> {
+        let key: Vec<String> = std::iter::once(toolchain.clang.display().to_string()).chain(flags).collect();
+        let mut known = self.search_folders.lock().unwrap();
+        if let Some(folders) = known.get(&key) {
+            return Ok(folders.clone());
+        }
+        let folders = toolchain::search_folders(toolchain, &key[1..], &self.ws.root)?;
+        known.insert(key, folders.clone());
+        Ok(folders)
     }
 
     /// The files that `args` name outside of what clang lists in a depfile, such as a profile to optimise by. This

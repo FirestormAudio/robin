@@ -256,7 +256,7 @@ fn ignorable_flags_are_safe() {
 }
 
 /// How many compilers and scanners work in `roots` at one moment. Only Linux can tell. Asking clang for a path does
-/// not count: Robin does that once per toolchain, outside the budget, and it takes milliseconds.
+/// not count: Robin does that once in a build, outside the budget, and it takes milliseconds.
 ///
 /// Looking at every process takes a while, in which one may end and the next begin. Those seen both times ran at the
 /// moment between.
@@ -267,7 +267,8 @@ fn compilers(roots: &[&Path]) -> usize {
             let read = |link: &str| std::fs::read_link(process.path().join(link)).unwrap_or_default();
             read("exe").file_name().is_some_and(|n| n.to_string_lossy().contains("clang"))
                 && roots.contains(&read("cwd").as_path())
-                && !std::fs::read_to_string(process.path().join("cmdline")).is_ok_and(|line| line.contains("-print-"))
+                && !std::fs::read_to_string(process.path().join("cmdline"))
+                    .is_ok_and(|line| line.contains("-print-") || line.contains("-fsyntax-only"))
         });
         ours.map(|process| process.file_name()).collect()
     };
