@@ -1,6 +1,10 @@
 //! What is on disk: listings and content hashes.
 use crate::{Result, fail};
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Every file under `root`, relative, with `/` separators, sorted. Skips hidden folders and Cargo's `target`, and does
 /// not follow links.
@@ -48,4 +52,298 @@ pub fn join(dir: &str, path: &str) -> Option<String> {
         }
     }
     Some(if parts.is_empty() { ".".into() } else { parts.join("/") })
+}
+
+/// A BLAKE3 content hash, written as 64 hex digits.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, std::hash::Hash)]
+pub struct Hash([u8; 32]);
+
+impl Hash {
+    /// Each part's length goes in too, so that no two lists of parts share a hash.
+    pub fn of(parts: &[&[u8]]) -> Hash {
+        let mut hasher = blake3::Hasher::new();
+        for part in parts {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+        Hash(*hasher.finalize().as_bytes())
+    }
+    pub fn of_bytes(bytes: &[u8]) -> Hash {
+        Hash(*blake3::hash(bytes).as_bytes())
+    }
+}
+
+impl std::fmt::Display for Hash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(blake3::Hash::from_bytes(self.0).to_hex().as_str())
+    }
+}
+
+impl Serialize for Hash {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Hash {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Hash, D::Error> {
+        let text = <std::borrow::Cow<str>>::deserialize(d)?;
+        match blake3::Hash::from_hex(text.as_bytes()) {
+            Ok(hash) => Ok(Hash(*hash.as_bytes())),
+            Err(e) => Err(serde::de::Error::custom(e)),
+        }
+    }
+}
+
+impl std::fmt::Debug for Hash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+/// How a file looked to `stat`. If this is the same, so are the contents, unless the file was changed too recently
+/// for its timestamp to show it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Stat {
+    size: u64,
+    modified: u128,
+    /// When the inode last changed, which nothing can set back. Zero where the system has none.
+    changed: u128,
+    id: u64,
+}
+
+impl Stat {
+    fn read(path: &Path) -> std::io::Result<Stat> {
+        let meta = std::fs::metadata(path)?;
+        let modified = meta.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        #[cfg(unix)]
+        let (changed, id) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ctime() as u128 * 1_000_000_000 + meta.ctime_nsec() as u128, meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (changed, id) = (0, 0);
+        Ok(Stat { size: meta.len(), modified, changed, id })
+    }
+}
+
+/// Timestamps can be this coarse, so a file changed more recently than this may change again unseen.
+const SETTLED: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Known {
+    stat: Stat,
+    hash: Hash,
+    /// Whether the file had settled when it was hashed, so its stat can be trusted.
+    settled: bool,
+}
+
+/// Content hashes of the files a build reads, remembered between runs. Within a run each file has one answer.
+pub struct Files {
+    root: PathBuf,
+    before: HashMap<String, Known>,
+    now: Mutex<HashMap<String, Known>>,
+    listing: OnceLock<Listing>,
+}
+
+#[derive(Default)]
+struct Listing {
+    all: Vec<String>,
+    by_name: HashMap<String, Vec<String>>,
+}
+
+impl Files {
+    /// With `rehash`, nothing remembered from earlier runs is used.
+    pub fn open(root: &Path, rehash: bool) -> Files {
+        let load = || serde_json::from_slice(&std::fs::read(root.join(STATE)).ok()?).ok();
+        let before = if rehash { None } else { load() };
+        Files { root: root.into(), before: before.unwrap_or_default(), now: Mutex::default(), listing: OnceLock::new() }
+    }
+
+    pub fn hash(&self, path: &str) -> Result<Hash> {
+        if let Some(known) = self.now.lock().unwrap().get(path) {
+            return Ok(known.hash);
+        }
+        let known = match self.look(path) {
+            Ok(known) => known,
+            Err(e) => fail!("cannot read {path}: {e}"),
+        };
+        Ok(self.now.lock().unwrap().entry(path.into()).or_insert(known).hash)
+    }
+
+    fn look(&self, path: &str) -> std::io::Result<Known> {
+        let full = self.root.join(path);
+        let mut stat = Stat::read(&full)?;
+        if let Some(known) = self.before.get(path)
+            && known.stat == stat
+        {
+            return Ok(known.clone());
+        }
+        loop {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let hash = Hash::of_bytes(&std::fs::read(&full)?);
+            let after = Stat::read(&full)?;
+            if after == stat {
+                let settled = stat.modified.max(stat.changed) + SETTLED.as_nanos() <= now.as_nanos();
+                return Ok(Known { stat, hash, settled });
+            }
+            stat = after; // it changed while we read it
+        }
+    }
+
+    /// Whether `path` still has the contents this run hashed.
+    pub fn unchanged(&self, path: &str) -> bool {
+        let Some(known) = self.now.lock().unwrap().get(path).cloned() else { return false };
+        let full = self.root.join(path);
+        match Stat::read(&full) {
+            Ok(stat) if stat == known.stat => {
+                known.settled || std::fs::read(&full).is_ok_and(|b| Hash::of_bytes(&b) == known.hash)
+            }
+            Ok(_) => std::fs::read(&full).is_ok_and(|b| Hash::of_bytes(&b) == known.hash),
+            Err(_) => false,
+        }
+    }
+
+    fn listing(&self) -> &Listing {
+        self.listing.get_or_init(|| {
+            let all = walk(&self.root).unwrap_or_default();
+            let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+            for file in &all {
+                by_name.entry(name(file).into()).or_default().push(file.clone());
+            }
+            Listing { all, by_name }
+        })
+    }
+
+    /// The workspace's files with one of `names`, anywhere under `dirs`.
+    pub fn matching(&self, dirs: &[String], names: &BTreeSet<String>) -> Vec<String> {
+        let listing = self.listing();
+        let mut found: Vec<String> = names
+            .iter()
+            .filter_map(|n| listing.by_name.get(n))
+            .flatten()
+            .filter(|f| dirs.iter().any(|d| is_under(f, d)))
+            .cloned()
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Every file of the workspace anywhere under `dirs`.
+    pub fn under(&self, dirs: &[String]) -> Vec<String> {
+        self.listing().all.iter().filter(|f| dirs.iter().any(|d| is_under(f, d))).cloned().collect()
+    }
+
+    /// Remembers this run's hashes for the next one, except those of files too new to trust.
+    pub fn save(&self) -> Result<()> {
+        let mut all = self.before.clone();
+        for (path, known) in self.now.lock().unwrap().iter() {
+            if known.settled {
+                all.insert(path.clone(), known.clone())
+            } else {
+                all.remove(path)
+            };
+        }
+        let write = || -> std::io::Result<()> {
+            let path = self.root.join(STATE);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let aside = path.with_extension(format!("json.{}", std::process::id()));
+            std::fs::write(&aside, serde_json::to_vec(&all)?)?;
+            std::fs::rename(aside, path)
+        };
+        write().map_err(|e| crate::Error(format!("cannot write {STATE}: {e}")))
+    }
+
+    #[cfg(test)]
+    fn remembered(&self) -> Vec<String> {
+        self.before.keys().cloned().collect()
+    }
+}
+
+/// The last part of a path.
+pub fn name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn is_under(file: &str, dir: &str) -> bool {
+    dir == "." || file.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+}
+
+const STATE: &str = ".robin/hashes.json";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn put(root: &Path, path: &str, text: &str, age: Option<Duration>) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        if let Some(age) = age {
+            let hour = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000) + age;
+            fs::File::options().write(true).open(&path).unwrap().set_modified(hour).unwrap();
+        }
+    }
+
+    #[test]
+    fn part_boundaries_change_the_hash() {
+        assert_ne!(Hash::of(&[b"ab", b"c"]), Hash::of(&[b"a", b"bc"]));
+        assert_ne!(Hash::of(&[b"a"]), Hash::of(&[b"a", b""]));
+        assert_eq!(Hash::of(&[b"ab", b"c"]), Hash::of(&[b"ab", b"c"]));
+    }
+
+    #[test]
+    fn same_size_edit_within_two_seconds_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "x", "one", None);
+        let first = Files::open(dir.path(), false);
+        assert_eq!(first.hash("x").unwrap(), Hash::of_bytes(b"one"));
+        first.save().unwrap();
+        assert!(Files::open(dir.path(), false).remembered().is_empty(), "too new to trust its timestamp");
+        put(dir.path(), "x", "two", None);
+        assert_eq!(first.hash("x").unwrap(), Hash::of_bytes(b"one"), "one answer per run");
+        assert!(!first.unchanged("x"));
+        assert_eq!(Files::open(dir.path(), false).hash("x").unwrap(), Hash::of_bytes(b"two"));
+    }
+
+    #[test]
+    fn edit_with_restored_mtime_is_seen_after_rehash() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "x", "one", Some(Duration::ZERO));
+        let first = Files::open(dir.path(), false);
+        first.hash("x").unwrap();
+        assert!(first.unchanged("x"));
+        first.save().unwrap();
+        put(dir.path(), "x", "two", Some(Duration::ZERO));
+        assert_eq!(Files::open(dir.path(), true).hash("x").unwrap(), Hash::of_bytes(b"two"));
+    }
+
+    #[test]
+    fn an_old_file_is_remembered_and_a_missing_one_named() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "x", "one", Some(Duration::ZERO));
+        let first = Files::open(dir.path(), false);
+        // A file is trusted by its status-change time too, and that is now: wait it out.
+        std::thread::sleep(Duration::from_millis(2100));
+        first.hash("x").unwrap();
+        first.save().unwrap();
+        assert_eq!(Files::open(dir.path(), false).remembered(), ["x"]);
+        assert!(Files::open(dir.path(), true).remembered().is_empty());
+        assert!(first.hash("gone").unwrap_err().to_string().contains("gone"));
+        assert!(!first.unchanged("gone"));
+    }
+
+    #[test]
+    fn matching_finds_names_under_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a/x.h", "a/deep/x.h", "a/y.h", "ab/x.h", "x.h", ".robin/x.h"] {
+            put(dir.path(), f, "", None);
+        }
+        let files = Files::open(dir.path(), false);
+        let names = BTreeSet::from(["x.h".to_string()]);
+        assert_eq!(files.matching(&["a".into()], &names), ["a/deep/x.h", "a/x.h"]);
+        assert_eq!(files.matching(&[".".into()], &names), ["a/deep/x.h", "a/x.h", "ab/x.h", "x.h"]);
+        assert_eq!(files.under(&["a".into()]), ["a/deep/x.h", "a/x.h", "a/y.h"]);
+    }
 }

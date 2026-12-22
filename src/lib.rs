@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod files;
 pub mod manifest;
 pub mod resolve;
