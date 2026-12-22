@@ -86,18 +86,11 @@ pub fn plan(
     std: &StdModules,
     scan: &mut ScanAll,
 ) -> Result<Vec<Node>> {
-    // The wanted libraries, and all whose modules they could reach.
-    let mut pool: BTreeSet<&str> = BTreeSet::new();
-    let mut pending: Vec<&str> = resolved.libraries.iter().map(|l| l.name.as_str()).collect();
+    let mut is_wanted: BTreeSet<&str> = resolved.libraries.iter().map(|l| l.name.as_str()).collect();
     if !wanted.is_empty() {
-        pending.retain(|name| wanted.iter().any(|w| w == name));
+        is_wanted.retain(|name| wanted.iter().any(|w| w == name));
     }
-    let is_wanted: BTreeSet<&str> = pending.iter().copied().collect();
-    while let Some(name) = pending.pop() {
-        if pool.insert(name) {
-            pending.extend(library(resolved, name).visible.iter().map(|d| d.as_str()));
-        }
-    }
+    let pool = reachable(resolved, wanted);
     let in_pool = |l: &&Library| pool.contains(l.name.as_str());
     let units: Vec<&Unit> = resolved.libraries.iter().filter(in_pool).flat_map(|l| &l.units).collect();
     let own: Vec<Scan> =
@@ -171,6 +164,21 @@ pub fn plan(
         }
     }
     planner.finish(&is_wanted)
+}
+
+/// `wanted`'s libraries (all, if it is empty), and all those they depend on.
+pub fn reachable<'a>(resolved: &'a Resolved, wanted: &[String]) -> BTreeSet<&'a str> {
+    let mut found = BTreeSet::new();
+    let mut pending: Vec<&str> = resolved.libraries.iter().map(|l| l.name.as_str()).collect();
+    if !wanted.is_empty() {
+        pending.retain(|name| wanted.iter().any(|w| w == name));
+    }
+    while let Some(name) = pending.pop() {
+        if found.insert(name) {
+            pending.extend(library(resolved, name).visible.iter().map(|d| d.as_str()));
+        }
+    }
+    found
 }
 
 fn library<'a>(resolved: &'a Resolved, name: &str) -> &'a Library {

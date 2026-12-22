@@ -1,0 +1,3 @@
+[library.text]
+sources = ["src/*"]
+public.include_dirs = ["include"]

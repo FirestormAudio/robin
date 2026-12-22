@@ -1,0 +1,214 @@
+mod common;
+use common::{Space, llvm, stderr};
+use std::fs;
+use std::time::{Duration, SystemTime};
+
+#[test]
+fn builds_the_fixture() {
+    let s = Space::small();
+    s.build(&["debug", "release"]);
+    let outputs = s.outputs();
+    let names: Vec<&str> = outputs.keys().map(|k| k.as_str()).collect();
+    assert_eq!(names, ["debug/libapp.a", "debug/libtext.a", "release/libapp.a", "release/libtext.a"]);
+    let list = |lib: &str| {
+        let out =
+            std::process::Command::new(llvm("llvm-ar")).arg("t").arg(s.root.join(".robin/out").join(lib)).output();
+        String::from_utf8(out.unwrap().stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
+    };
+    let text = ["text__src__length.cpp.o", "text__src__text.cppm.o", "text__src__words.cppm.o"];
+    assert_eq!(list("debug/libtext.a"), text);
+    assert_eq!(list("debug/libapp.a"), ["app__app.cpp.o", "app__other.cpp.o"]);
+}
+
+#[test]
+fn second_build_runs_nothing() {
+    let s = Space::small();
+    let first = s.build(&["debug"]);
+    // Text's two interfaces and `std` again without RTTI, for app.
+    let expected = [
+        "archive app",
+        "archive text",
+        "bmi text/src/text.cppm",
+        "bmi text/src/words.cppm",
+        "compile app/app.cpp",
+        "compile app/other.cpp",
+        "compile text/src/length.cpp",
+        "compile text/src/text.cppm",
+        "compile text/src/words.cppm",
+    ];
+    let mut list = first.list();
+    let std = list.iter().position(|r| r.starts_with("bmi ") && r.contains("std")).expect("std is built");
+    list.remove(std);
+    assert_eq!(list, expected);
+    let second = s.build(&["debug"]);
+    assert_eq!((second.list(), second.scans), (vec![], 0));
+    // The cache is enough: a fresh checkout state runs nothing either.
+    let before = s.outputs();
+    fs::remove_dir_all(s.root.join(".robin")).unwrap();
+    let third = s.build(&["debug"]);
+    assert_eq!((third.list(), third.scans), (vec![], 0));
+    assert_eq!(s.outputs(), before);
+}
+
+#[test]
+fn touching_everything_runs_nothing() {
+    let s = Space::small();
+    s.build(&["debug"]);
+    let archive = s.root.join(".robin/out/debug/libapp.a");
+    let built = fs::metadata(&archive).unwrap().modified().unwrap();
+    for file in common::files(&s.root).iter().filter(|f| !f.starts_with(s.root.join(".robin"))) {
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+    }
+    let again = s.build(&["debug"]);
+    assert_eq!((again.list(), again.scans), (vec![], 0));
+    assert_eq!(fs::metadata(&archive).unwrap().modified().unwrap(), built);
+}
+
+#[test]
+fn editing_an_implementation_unit_runs_one_compile_and_one_archive() {
+    let s = Space::small();
+    s.build(&["debug"]);
+    s.edit("text/src/length.cpp", "int n = 0;", "int n = 0; // from the start");
+    assert_eq!(s.build(&["debug"]).list(), ["archive text", "compile text/src/length.cpp"]);
+}
+
+#[test]
+fn editing_an_interface_rebuilds_its_importers_only() {
+    let s = Space::small();
+    s.build(&["debug"]);
+    s.edit("text/src/text.cppm", "export int length", "export int width();\nexport int length");
+    let expected = [
+        "archive app",
+        "archive text",
+        "bmi text/src/text.cppm",
+        "compile app/app.cpp",
+        "compile text/src/length.cpp",
+        "compile text/src/text.cppm",
+    ];
+    assert_eq!(s.build(&["debug"]).list(), expected);
+}
+
+#[test]
+fn a_header_edit_reaches_every_context() {
+    let s = Space::small();
+    s.build(&["debug"]);
+    s.edit("text/include/shout.h", "SHOUT 1", "SHOUT 0");
+    let list = s.build(&["debug"]).list();
+    assert!(
+        list.contains(&"bmi text/src/words.cppm".into()) && list.contains(&"compile app/app.cpp".into()),
+        "{list:?}"
+    );
+    assert!(!list.contains(&"compile app/other.cpp".into()), "{list:?}");
+}
+
+#[test]
+fn command_outputs_feed_a_scan() {
+    let s = Space::small();
+    let rules = "\n[tool.python]\nfind = [\"python3\", \"python\"]\n\n[command.numbers]\nrun = [\"{python}\", \"gen.py\", \"numbers.txt\", \"{out}\"]\ninputs = [\"gen.py\", \"numbers.txt\"]\noutputs = [\"numbers.h\", \"numbers.cppm\"]\n";
+    s.put("robin.toml", &(s.read("robin.toml") + rules));
+    s.put("numbers.txt", "7");
+    s.put(
+        "gen.py",
+        "import sys\nn = open(sys.argv[1]).read()\nopen(sys.argv[2] + '/numbers.h', 'w').write(f'#define N {n}\\n')\nopen(sys.argv[2] + '/numbers.cppm', 'w').write('export module numbers;\\n')\n",
+    );
+    s.edit(
+        "app/robin.toml",
+        "\"other.cpp\"]",
+        "\"other.cpp\", \"{numbers}/numbers.cppm\"]\ninclude_dirs = [\"{numbers}\"]",
+    );
+    s.edit(
+        "app/other.cpp",
+        "int other() {\n\treturn 1;",
+        "import numbers;\n#include \"numbers.h\"\nint other() {\n\treturn N;",
+    );
+    let first = s.build(&["debug"]).list();
+    assert!(first.contains(&"command numbers".into()) && first.contains(&"compile app/other.cpp".into()), "{first:?}");
+    assert_eq!(s.build(&["debug"]).list(), [""; 0]);
+    s.put("numbers.txt", "8");
+    let second = s.build(&["debug"]).list();
+    assert!(
+        second.contains(&"command numbers".into()) && second.contains(&"compile app/other.cpp".into()),
+        "{second:?}"
+    );
+    assert!(!second.iter().any(|r| r.contains("text/src")), "{second:?}");
+    s.put("numbers.txt", "7");
+    assert_eq!(s.build(&["debug"]).list(), [""; 0], "both versions are cached");
+}
+
+#[test]
+fn a_commands_depfile_adds_inputs() {
+    let s = Space::small();
+    let rules = "\n[tool.python]\nfind = [\"python3\", \"python\"]\n\n[command.gen]\nrun = [\"{python}\", \"gen.py\", \"{out}\"]\ninputs = [\"gen.py\"]\noutputs = [\"gen.h\"]\ndepfile = \"gen.d\"\n";
+    s.put("robin.toml", &(s.read("robin.toml") + rules));
+    s.put("extra.txt", "1");
+    s.put(
+        "gen.py",
+        "import sys\no = sys.argv[1]\nopen(o + '/gen.h', 'w').write('#define N ' + open('extra.txt').read() + '\\n')\nopen(o + '/gen.d', 'w').write('x: extra.txt\\n')\n",
+    );
+    s.edit("app/robin.toml", "deps =", "include_dirs = [\"{gen}\"]\ndeps =");
+    s.edit("app/other.cpp", "int other() {\n\treturn 1;", "#include \"gen.h\"\nint other() {\n\treturn N;");
+    s.build(&["debug"]);
+    assert_eq!(s.build(&["debug"]).list(), [""; 0]);
+    s.put("extra.txt", "2");
+    let list = s.build(&["debug"]).list();
+    // The folder is named by its contents, so everything that searches it is compiled again.
+    assert_eq!(list, ["archive app", "command gen", "compile app/app.cpp", "compile app/other.cpp"]);
+}
+
+#[test]
+fn compile_error_prints_command_and_message_and_exits_1() {
+    let s = Space::small();
+    s.put("app/other.cpp", "int other() {\n\treturn nonsense;\n}\n");
+    let out = s.try_build(&["debug"]);
+    let text = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("nonsense") && text.contains("app/other.cpp") && text.contains("clang++ "), "{text}");
+    assert!(!text.contains("text/src"), "only the failure is shown: {text}");
+}
+
+#[test]
+fn mistakes_in_the_request_exit_2() {
+    let s = Space::small();
+    for (args, wanted) in [
+        (vec!["nope"], "nope"),
+        (vec!["debug:nope"], "nope"),
+        (vec!["debug", "--option", "greeting=hi"], "hi"),
+        (vec!["debug", "--option", "greeting"], "name=value"),
+        (vec![], "BUILD"),
+    ] {
+        let out = s.try_build(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(stderr(&out).contains(wanted), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn option_override_is_not_remembered() {
+    let s = Space::small();
+    let first = s.build(&["debug"]);
+    let hello = s.outputs();
+    let other = s.build(&["debug", "--option", "greeting=goodbye"]);
+    assert_eq!(other.list(), ["archive app", "compile app/app.cpp", "compile app/other.cpp"]);
+    assert_ne!(s.outputs()["debug/libapp.a"], hello["debug/libapp.a"]);
+    let back = s.build(&["debug"]);
+    assert_eq!((back.list(), back.units), (vec![], first.units));
+    assert_eq!(s.outputs(), hello);
+}
+
+#[test]
+fn a_target_builds_only_what_it_needs() {
+    let s = Space::small();
+    let list = s.build(&["debug:text"]).list();
+    assert!(!list.iter().any(|r| r.contains("app")), "{list:?}");
+    assert_eq!(s.outputs().keys().collect::<Vec<_>>(), ["debug/libtext.a"]);
+}
+
+#[test]
+fn c_sources_are_refused() {
+    let s = Space::small();
+    s.put("app/x.c", "");
+    s.edit("app/robin.toml", "\"other.cpp\"", "\"other.cpp\", \"x.c\"");
+    let out = s.try_build(&["debug"]);
+    assert!(stderr(&out).contains("app/x.c") && stderr(&out).contains("not supported yet"), "{}", stderr(&out));
+}

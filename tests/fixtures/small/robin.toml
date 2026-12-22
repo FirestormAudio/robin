@@ -1,0 +1,30 @@
+[toolchain.host]
+root = "/usr"
+root_env = "ROBIN_TEST_LLVM"
+
+[toolchain.host.std]
+manifest = "auto"
+
+[platform.host]
+toolchain = "host"
+flags = ["-std=c++23", "-Wall", "-Werror"]
+
+[profile.dev]
+flags = ["-g"]
+speed = ["-Og"]
+
+[profile.opt]
+speed = ["-O2"]
+defines = ["NDEBUG"]
+
+[option.greeting]
+values = ["hello", "goodbye"]
+default = "hello"
+
+[build.debug]
+platform = "host"
+profile = "dev"
+
+[build.release]
+platform = "host"
+profile = "opt"

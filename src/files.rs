@@ -54,6 +54,22 @@ pub fn join(dir: &str, path: &str) -> Option<String> {
     Some(if parts.is_empty() { ".".into() } else { parts.join("/") })
 }
 
+/// `path` with `.` and `..` resolved by its spelling alone, for both relative and absolute paths.
+pub fn normal(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "." => {}
+            "" if !parts.is_empty() => {}
+            ".." if !matches!(parts.last(), None | Some(&"" | &"..")) => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    if parts.is_empty() { ".".into() } else { parts.join("/") }
+}
+
 /// A BLAKE3 content hash, written as 64 hex digits.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, std::hash::Hash)]
 pub struct Hash([u8; 32]);
@@ -204,6 +220,11 @@ impl Files {
         }
     }
 
+    /// Takes back what this run knows of `path`, which Robin itself is about to change.
+    pub fn forget(&self, path: &str) {
+        self.now.lock().unwrap().remove(path);
+    }
+
     fn listing(&self) -> &Listing {
         self.listing.get_or_init(|| {
             let all = walk(&self.root).unwrap_or_default();
@@ -333,6 +354,14 @@ mod tests {
         assert!(Files::open(dir.path(), true).remembered().is_empty());
         assert!(first.hash("gone").unwrap_err().to_string().contains("gone"));
         assert!(!first.unchanged("gone"));
+    }
+
+    #[test]
+    fn normal_paths_have_no_dots() {
+        let cases = [("a/../b/./c", "b/c"), ("/usr/bin/../lib//x", "/usr/lib/x"), ("../a", "../a"), ("a/..", ".")];
+        for (path, wanted) in cases {
+            assert_eq!(normal(path), wanted);
+        }
     }
 
     #[test]

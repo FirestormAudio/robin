@@ -1,0 +1,5 @@
+[library.app]
+sources = ["app.cpp", "other.cpp"]
+deps = ["text"]
+flags = ["-fno-rtti"]
+defines = ['GREETING="{greeting}"']

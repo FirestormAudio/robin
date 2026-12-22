@@ -1,0 +1,717 @@
+//! Runs a build: commands, scans, compiles and archives, each only if the cache has no answer.
+use crate::cache::{Cache, Kind};
+use crate::files::{self, Files, Hash};
+use crate::graph::{self, Action, Node, Wanted};
+use crate::manifest::Workspace;
+use crate::process::{Cmd, Done, run};
+use crate::resolve::{Resolved, Unit, expand};
+use crate::scan::{Scan, Scanner, is_module_unit, parse_depfile};
+use crate::toolchain::{self, Toolchain};
+use crate::{Error, Result, fail, std_provider};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Instant;
+
+pub struct Options {
+    pub jobs: usize,
+    pub keep_going: bool,
+    pub rehash: bool,
+    pub verbose: bool,
+    pub cache: PathBuf,
+}
+
+/// Some or, if `targets` is empty, all of a build's libraries.
+pub struct Request {
+    pub resolved: Resolved,
+    pub targets: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    pub units: usize,
+    pub scans: usize,
+    pub ran: Vec<Ran>,
+    pub failures: Vec<String>,
+    pub ms: u64,
+}
+
+/// An action that was run rather than taken from the cache.
+#[derive(Clone, Serialize)]
+pub struct Ran {
+    pub kind: &'static str,
+    pub subject: String,
+    pub context: Hash,
+}
+
+pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Result<Report> {
+    let begun = Instant::now();
+    let cache = Cache::open(&options.cache)?;
+    let scratch = format!(".robin/tmp/{}", cache.scratch_name());
+    let make = |path: &str| {
+        std::fs::create_dir_all(ws.root.join(path)).map_err(|e| Error(format!("cannot create {path}: {e}")))
+    };
+    make(&scratch)?;
+    let ignore = ws.root.join(".robin/.gitignore");
+    if !ignore.is_file() {
+        std::fs::write(&ignore, "*\n").map_err(|e| Error(format!("cannot write {}: {e}", ignore.display())))?;
+    }
+    let runner = Runner {
+        ws,
+        options,
+        files: Files::open(&ws.root, options.rehash),
+        cache,
+        scratch,
+        scans: AtomicUsize::new(0),
+        ran: Mutex::default(),
+        module_units: Mutex::default(),
+    };
+    let done = runner.build(requests);
+    let _ = std::fs::remove_dir_all(ws.root.join(&runner.scratch));
+    runner.files.save()?;
+    let (units, failures) = done?;
+    Ok(Report {
+        units,
+        failures,
+        scans: runner.scans.into_inner(),
+        ran: runner.ran.into_inner().unwrap(),
+        ms: begun.elapsed().as_millis() as u64,
+    })
+}
+
+struct Runner<'a> {
+    ws: &'a Workspace,
+    options: &'a Options,
+    files: Files,
+    cache: Cache,
+    /// This run's folder for unfinished files, relative to the root.
+    scratch: String,
+    scans: AtomicUsize,
+    ran: Mutex<Vec<Ran>>,
+    module_units: Mutex<HashMap<String, bool>>,
+}
+
+/// One build, ready to run.
+struct Planned {
+    build: String,
+    toolchain: Toolchain,
+    /// Given to every compile: the toolchain's flags, and what makes `import std` work.
+    common: Vec<String>,
+    module_unit_flags: Vec<String>,
+    nodes: Vec<Node>,
+}
+
+/// What an action leaves for those that depend on it.
+#[derive(Default, Clone)]
+struct Made {
+    object: Option<Hash>,
+    /// Every module its importers reach through it, itself included, with its BMI.
+    modules: BTreeMap<String, Hash>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Compiled {
+    object: Option<Hash>,
+    bmi: Option<Hash>,
+}
+
+/// What a command made, given the contents of the files its depfile listed.
+#[derive(Serialize, Deserialize)]
+struct Generated {
+    deps: Vec<(String, Hash)>,
+    outputs: Vec<(String, Hash)>,
+}
+
+const SOURCES: [&str; 7] = ["cpp", "cc", "cxx", "c++", "cppm", "ccm", "cxxm"];
+
+impl Runner<'_> {
+    fn build(&self, requests: Vec<Request>) -> Result<(usize, Vec<String>)> {
+        let mut plans = Vec::new();
+        for request in requests {
+            plans.push(self.plan(request)?);
+        }
+        let units = plans.iter().flat_map(|p| &p.nodes).filter(|n| matches!(n.action, Action::Compile { .. })).count();
+        // One graph for all builds, each build's nodes after the last one's.
+        let mut all: Vec<(&Planned, &Node)> = Vec::new();
+        let mut deps: Vec<Vec<usize>> = Vec::new();
+        for plan in &plans {
+            let start = all.len();
+            all.extend(plan.nodes.iter().map(|n| (plan, n)));
+            deps.extend(plan.nodes.iter().map(|n| n.deps.iter().map(|d| d + start).collect()));
+        }
+        let made: Vec<Mutex<Made>> = all.iter().map(|_| Mutex::default()).collect();
+        let failures = schedule(&deps, self.options.jobs, self.options.keep_going, |i| {
+            let (plan, node) = all[i];
+            let inputs: Vec<Made> = deps[i].iter().map(|d| made[*d].lock().unwrap().clone()).collect();
+            let result = match node.action {
+                Action::Archive => self.archive(plan, node, &inputs)?,
+                _ => self.compile(plan, node, &inputs)?,
+            };
+            *made[i].lock().unwrap() = result;
+            Ok(())
+        });
+        Ok((units, failures.into_iter().map(|e| e.0).collect()))
+    }
+
+    fn plan(&self, request: Request) -> Result<Planned> {
+        let mut resolved = request.resolved;
+        let toolchain = toolchain::open(self.ws, &resolved.toolchain, &self.files, &self.cache)?;
+        let pool: BTreeSet<String> =
+            graph::reachable(&resolved, &request.targets).into_iter().map(String::from).collect();
+        resolved.libraries.retain(|l| pool.contains(&l.name) || request.targets.is_empty() || !uses_commands(l));
+
+        // Commands run first: their outputs may be sources, headers, or `std` itself.
+        let mut commands = Commands { runner: self, resolved: &resolved, toolchain: &toolchain, made: BTreeMap::new() };
+        let mut libraries = resolved.libraries.clone();
+        for unit in libraries.iter_mut().flat_map(|l| &mut l.units) {
+            unit.source = commands.fill(&unit.source)?;
+            for flag in unit.context_flags.iter_mut().chain(&mut unit.local_flags) {
+                *flag = commands.fill(flag)?;
+            }
+            let extension = unit.source.rsplit('.').next().unwrap_or("");
+            if !SOURCES.contains(&extension) {
+                fail!(
+                    "{} (library `{}`): only C++ sources are supported; C and assembly are not supported yet",
+                    unit.source,
+                    unit.library
+                );
+            }
+        }
+        let mut common = toolchain.base_flags.clone();
+        let mut module_unit_flags = Vec::new();
+        let mut std_outputs = Vec::new();
+        if let Some(std) = &resolved.std {
+            if let Some(command) = &std.command {
+                let folder = commands.folder(command)?;
+                std_outputs = resolved.commands[command].outputs.iter().map(|o| format!("{folder}/{o}")).collect();
+            }
+            for folder in &std.include_dirs {
+                common.extend(["-isystem".to_string(), commands.fill(folder)?]);
+            }
+            if let Some(header) = &std.include_first {
+                common.extend(["-include".to_string(), commands.fill(header)?]);
+            }
+            module_unit_flags.extend(std.module_unit_defines.iter().map(|d| format!("-D{d}")));
+        }
+        resolved.libraries = libraries;
+
+        let std = std_provider::find(&resolved, &toolchain, &self.ws.root, &self.cache, &std_outputs)?;
+        let scratch = self.ws.root.join(&self.scratch);
+        let scanner = Scanner {
+            toolchain: &toolchain,
+            files: &self.files,
+            cache: &self.cache,
+            root: &self.ws.root,
+            scratch: &scratch,
+        };
+        let mut scan_all = |wanted: &[Wanted]| -> Result<Vec<Scan>> {
+            let one = |i: usize| -> Result<Scan> {
+                let Unit { source, local_flags, .. } = wanted[i].unit;
+                let mut args = common.clone();
+                args.extend(wanted[i].context_flags.iter().chain(local_flags).cloned());
+                if self.is_module_unit(source)? {
+                    args.extend(module_unit_flags.iter().cloned());
+                }
+                let (scan, ran) = scanner.scan(&args, source)?;
+                self.scans.fetch_add(ran as usize, Ordering::Relaxed);
+                Ok(scan)
+            };
+            parallel(wanted.len(), self.options.jobs, one)
+        };
+        let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)?;
+        Ok(Planned { build: resolved.build, toolchain, common, module_unit_flags, nodes })
+    }
+
+    fn is_module_unit(&self, source: &str) -> Result<bool> {
+        if let Some(known) = self.module_units.lock().unwrap().get(source) {
+            return Ok(*known);
+        }
+        let bytes =
+            std::fs::read(self.ws.root.join(source)).map_err(|e| Error(format!("cannot read {source}: {e}")))?;
+        let answer = is_module_unit(&String::from_utf8_lossy(&bytes));
+        self.module_units.lock().unwrap().insert(source.into(), answer);
+        Ok(answer)
+    }
+
+    fn compile(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Made> {
+        let scan = node.scan.as_ref().expect("every source is scanned");
+        let mut modules: BTreeMap<String, Hash> = BTreeMap::new();
+        for input in inputs {
+            modules.extend(input.modules.iter().map(|(name, bmi)| (name.clone(), *bmi)));
+        }
+        let mut args = plan.common.clone();
+        args.extend(node.flags.iter().cloned());
+        if self.is_module_unit(&node.subject)? {
+            args.extend(plan.module_unit_flags.iter().cloned());
+        }
+        let bmi_only = node.action == Action::Bmi;
+        let kind = if bmi_only { "bmi" } else { "compile" };
+
+        let mut key = Key::new(&format!("{kind} 1"));
+        key.add(plan.toolchain.id);
+        key.add(&node.subject);
+        key.add(args.len());
+        args.iter().for_each(|a| key.add(a));
+        key.add(modules.len());
+        for (name, bmi) in &modules {
+            key.add(name);
+            key.add(bmi);
+        }
+        for (path, hash) in &scan.deps {
+            key.add(path);
+            key.add(hash);
+        }
+        let key = key.finish();
+        let known = self.cache.get::<Compiled>(Kind::Actions, key);
+        let known = known.filter(|c| c.object.iter().chain(&c.bmi).all(|blob| self.cache.has(*blob)));
+        let compiled = match known {
+            Some(compiled) => compiled,
+            None => {
+                let compiled = self.run_compile(plan, node, scan, args, &modules, bmi_only)?;
+                self.cache.put(Kind::Actions, key, &compiled)?;
+                self.note(kind, node);
+                compiled
+            }
+        };
+        if let (Some(name), Some(bmi)) = (&scan.provides, compiled.bmi) {
+            modules.insert(name.clone(), bmi);
+        }
+        Ok(Made { object: compiled.object, modules })
+    }
+
+    fn run_compile(
+        &self,
+        plan: &Planned,
+        node: &Node,
+        scan: &Scan,
+        mut args: Vec<String>,
+        modules: &BTreeMap<String, Hash>,
+        bmi_only: bool,
+    ) -> Result<Compiled> {
+        for (name, bmi) in modules {
+            args.push(format!("-fmodule-file={name}={}", self.place_bmi(*bmi)?));
+        }
+        let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
+        let (object, bmi, depfile) = (format!("{aside}.o"), format!("{aside}.pcm"), format!("{aside}.d"));
+        let has_bmi = scan.provides.is_some();
+        if has_bmi {
+            args.extend(["-x", "c++-module"].map(String::from));
+        }
+        if bmi_only {
+            args.extend(["--precompile-reduced-bmi", &node.subject, "-o", &bmi].map(String::from));
+        } else {
+            args.extend(["-c", &node.subject, "-o", &object].map(String::from));
+            if has_bmi {
+                args.extend(["-fmodules-reduced-bmi".to_string(), format!("-fmodule-output={bmi}")]);
+            }
+        }
+        args.extend(["-MD", "-MT", "x", "-MF", &depfile].map(String::from));
+        let cmd =
+            Cmd { program: plan.toolchain.clang.clone(), args, cwd: self.ws.root.clone(), env: Default::default() };
+        self.run(&cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
+        self.check_reads(&node.subject, &depfile, scan)?;
+        let keep = |path: &str| self.cache.put_file(&self.ws.root.join(path));
+        let compiled = Compiled {
+            object: if bmi_only { None } else { Some(keep(&object)?) },
+            bmi: if has_bmi { Some(keep(&bmi)?) } else { None },
+        };
+        for file in [object, bmi, depfile] {
+            let _ = std::fs::remove_file(self.ws.root.join(file));
+        }
+        Ok(compiled)
+    }
+
+    /// Runs `cmd`, and makes an error of its failure that shows what was run and what it said.
+    fn run(&self, cmd: &Cmd, what: &str) -> Result<Done> {
+        let line = || format!("{} {}", cmd.program.display(), cmd.args.join(" "));
+        if self.options.verbose {
+            eprintln!("{}", line());
+        }
+        let done = run(cmd, &self.ws.root.join(&self.scratch))?;
+        let said = String::from_utf8_lossy(&done.stderr);
+        if !done.ok {
+            let out = String::from_utf8_lossy(&done.stdout);
+            fail!("{what} failed ({}):\n{}\n{out}{}", done.status, line(), said.trim_end());
+        }
+        if !said.trim().is_empty() {
+            eprintln!("{what}:\n{}", said.trim_end());
+        }
+        Ok(done)
+    }
+
+    /// The key was made from the files the scan read, so a compile that read any other has no right to it.
+    fn check_reads(&self, source: &str, depfile: &str, scan: &Scan) -> Result<()> {
+        let listed = std::fs::read_to_string(self.ws.root.join(depfile))
+            .map_err(|e| Error(format!("the compile of {source} listed no files: {e}")))?;
+        let known: HashSet<String> = scan.deps.iter().map(|(path, _)| files::normal(path)).collect();
+        let real = |path: &str| std::fs::canonicalize(self.ws.root.join(path)).ok();
+        for path in parse_depfile(&listed) {
+            if known.contains(&files::normal(&path)) || path.ends_with(".pcm") {
+                continue;
+            }
+            let read = real(&path);
+            if !scan.deps.iter().any(|(p, _)| real(p) == read) {
+                fail!("{source}: the compiler read {path}, which the scan did not; the result was not kept");
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts a BMI where clang can read it. The path names its contents, so no other build ever changes it.
+    fn place_bmi(&self, bmi: Hash) -> Result<String> {
+        let path = format!(".robin/bmi/{bmi}.pcm");
+        self.place(bmi, &path)?;
+        Ok(path)
+    }
+
+    fn place(&self, blob: Hash, path: &str) -> Result<()> {
+        if self.files.hash(path).is_ok_and(|there| there == blob) {
+            return Ok(());
+        }
+        self.files.forget(path);
+        if !self.cache.copy_out(blob, &self.ws.root.join(path))? {
+            fail!("the cache no longer has the contents of {path}; build again");
+        }
+        Ok(())
+    }
+
+    fn archive(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Made> {
+        let mut members: Vec<(String, Hash)> = Vec::new();
+        for (dep, input) in node.deps.iter().zip(inputs) {
+            let object = input.object.expect("an archive's inputs are objects");
+            let source = &plan.nodes[*dep].subject;
+            let mut name = format!("{}.o", member(source));
+            while members.iter().any(|(n, _)| *n == name) {
+                name = format!("_{name}");
+            }
+            members.push((name, object));
+        }
+        let mut key = Key::new("archive 1");
+        key.add(plan.toolchain.id);
+        for (name, object) in &members {
+            key.add(name);
+            key.add(object);
+        }
+        let key = key.finish();
+        let known = self.cache.get::<Hash>(Kind::Actions, key).filter(|blob| self.cache.has(*blob));
+        let archive = match known {
+            Some(archive) => archive,
+            None => {
+                let folder = format!("{}/{}", self.scratch, self.cache.scratch_name());
+                for (name, object) in &members {
+                    if !self.cache.copy_out(*object, &self.ws.root.join(&folder).join(name))? {
+                        fail!("the cache no longer has {name} for library `{}`; build again", node.subject);
+                    }
+                }
+                // `q` adds without looking for members to replace, and `D` leaves out times and owners.
+                let mut args = vec!["qcsD".to_string(), "out.a".into()];
+                args.extend(members.iter().map(|(name, _)| name.clone()));
+                let program = plan.toolchain.ar.clone();
+                let cmd = Cmd { program, args, cwd: self.ws.root.join(&folder), env: Default::default() };
+                self.run(&cmd, &format!("archive {}", node.subject))?;
+                let archive = self.cache.put_file(&self.ws.root.join(&folder).join("out.a"))?;
+                let _ = std::fs::remove_dir_all(self.ws.root.join(&folder));
+                self.cache.put(Kind::Actions, key, &archive)?;
+                self.note("archive", node);
+                archive
+            }
+        };
+        self.place(archive, &format!(".robin/out/{}/lib{}.a", plan.build, node.subject))?;
+        Ok(Made::default())
+    }
+
+    fn note(&self, kind: &'static str, node: &Node) {
+        self.ran.lock().unwrap().push(Ran { kind, subject: node.subject.clone(), context: node.context });
+    }
+}
+
+/// An archive member's name: the source's path, so that files with the same name can be told apart.
+fn member(source: &str) -> String {
+    // Without the changing part of a generated file's path.
+    let source = source.strip_prefix(".robin/gen/").and_then(|s| Some(s.split_once('/')?.1)).unwrap_or(source);
+    source.replace(['/', ':'], "__")
+}
+
+fn uses_commands(library: &crate::resolve::Library) -> bool {
+    library
+        .units
+        .iter()
+        .any(|u| u.source.contains('{') || u.context_flags.iter().chain(&u.local_flags).any(|f| f.contains('{')))
+}
+
+struct Key(Vec<Vec<u8>>);
+
+impl Key {
+    fn new(kind: &str) -> Key {
+        Key(vec![kind.into()])
+    }
+    fn add(&mut self, part: impl ToString) {
+        self.0.push(part.to_string().into_bytes());
+    }
+    fn finish(self) -> Hash {
+        Hash::of(&self.0.iter().map(|p| p.as_slice()).collect::<Vec<_>>())
+    }
+}
+
+/// The commands one build has used so far, and the folders their outputs are in.
+struct Commands<'a> {
+    runner: &'a Runner<'a>,
+    resolved: &'a Resolved,
+    toolchain: &'a Toolchain,
+    made: BTreeMap<String, String>,
+}
+
+impl Commands<'_> {
+    /// Replaces `{command}` with the folder that command's outputs are in, running it if need be.
+    fn fill(&mut self, text: &str) -> Result<String> {
+        let names = RefCell::new(BTreeSet::new());
+        expand(text, |name| {
+            if self.resolved.commands.contains_key(name) {
+                names.borrow_mut().insert(name.to_string());
+            }
+            Some(String::new())
+        })?;
+        for name in &names.into_inner() {
+            self.folder(name)?;
+        }
+        expand(text, |name| Some(self.made.get(name).cloned().unwrap_or(format!("{{{name}}}"))))
+    }
+
+    fn folder(&mut self, name: &str) -> Result<String> {
+        match self.made.get(name) {
+            Some(folder) if !folder.is_empty() => return Ok(folder.clone()),
+            Some(_) => fail!("command `{name}` needs its own outputs"),
+            None => {}
+        }
+        self.made.insert(name.into(), String::new());
+        let folder = self.run(name).map_err(|e| Error(format!("command `{name}`: {e}")))?;
+        self.made.insert(name.into(), folder.clone());
+        Ok(folder)
+    }
+
+    fn run(&mut self, name: &str) -> Result<String> {
+        let command = &self.resolved.commands[name];
+        let runner = self.runner;
+        let mut args = Vec::new();
+        for arg in &command.run {
+            if arg == "{flags}" {
+                args.extend(self.resolved.platform_flags.iter().cloned());
+            } else {
+                args.push(self.fill(arg)?);
+            }
+        }
+        let mut inputs = Vec::new();
+        for input in &command.inputs {
+            let path = self.fill(input)?;
+            inputs.push((path.clone(), runner.files.hash(&path)?));
+        }
+
+        // Tools count by content; the compiler by the toolchain's identity.
+        let mut tools: BTreeMap<&str, PathBuf> = BTreeMap::new();
+        for (tool, spec) in &runner.ws.tools {
+            if args.iter().any(|a| a.contains(&format!("{{{tool}}}"))) {
+                tools.insert(tool, find_tool(tool, &spec.find)?);
+            }
+        }
+        let mut key = Key::new("command 1");
+        key.add(name);
+        key.add(args.len());
+        args.iter().for_each(|a| key.add(a));
+        command.outputs.iter().for_each(|o| key.add(o));
+        for path in tools.values() {
+            key.add(runner.files.hash(&path.display().to_string())?);
+        }
+        if args.iter().any(|a| a.contains("{clang}") || a.contains(".robin/tc/")) {
+            key.add(self.toolchain.id);
+            self.toolchain.base_flags.iter().for_each(|f| key.add(f));
+        }
+        for (path, hash) in &inputs {
+            key.add(path);
+            key.add(hash);
+        }
+        let key = key.finish();
+
+        let mut records: Vec<Generated> = runner.cache.get(Kind::Actions, key).unwrap_or_default();
+        let holds = |g: &Generated| {
+            g.deps.iter().all(|(path, hash)| runner.files.hash(path).is_ok_and(|now| now == *hash))
+                && g.outputs.iter().all(|(_, blob)| runner.cache.has(*blob))
+        };
+        let outputs = match records.iter().find(|g| holds(g)) {
+            Some(record) => record.outputs.clone(),
+            None => {
+                let record = self.generate(name, args, &tools)?;
+                let outputs = record.outputs.clone();
+                records.insert(0, record);
+                records.truncate(16);
+                runner.cache.put(Kind::Actions, key, &records)?;
+                let context = graph::context(self.toolchain.id, &[]);
+                runner.ran.lock().unwrap().push(Ran { kind: "command", subject: name.into(), context });
+                outputs
+            }
+        };
+        let mut id = Key::new("outputs");
+        for (path, blob) in &outputs {
+            id.add(path);
+            id.add(blob);
+        }
+        let folder = format!(".robin/gen/{}", &id.finish().to_string()[..16]);
+        for (path, blob) in &outputs {
+            runner.place(*blob, &format!("{folder}/{path}"))?;
+        }
+        Ok(folder)
+    }
+
+    fn generate(&self, name: &str, args: Vec<String>, tools: &BTreeMap<&str, PathBuf>) -> Result<Generated> {
+        let runner = self.runner;
+        let command = &self.resolved.commands[name];
+        let root = &runner.ws.root;
+        let out = format!("{}/{}", runner.scratch, runner.cache.scratch_name());
+        std::fs::create_dir_all(root.join(&out)).map_err(|e| Error(format!("cannot create {out}: {e}")))?;
+        let mut full = Vec::new();
+        for arg in &args {
+            full.push(expand(arg, |n| match n {
+                "out" => Some(out.clone()),
+                "clang" => Some(self.toolchain.clang.display().to_string()),
+                n => tools.get(n).map(|path| path.display().to_string()),
+            })?);
+        }
+        if full.is_empty() {
+            fail!("`run` is empty");
+        }
+        let program = PathBuf::from(full.remove(0));
+        runner.run(
+            &Cmd { program, args: full, cwd: root.clone(), env: Default::default() },
+            &format!("command {name}"),
+        )?;
+
+        let mut deps = Vec::new();
+        if let Some(depfile) = &command.depfile {
+            let text = std::fs::read_to_string(root.join(&out).join(depfile))
+                .map_err(|e| Error(format!("it did not write its depfile {depfile}: {e}")))?;
+            for path in parse_depfile(&text) {
+                let path = files::normal(&within(root, &path));
+                if !path.starts_with(&out) {
+                    let hash = runner.files.hash(&path)?;
+                    deps.push((path, hash));
+                }
+            }
+        }
+        let mut outputs = Vec::new();
+        for output in &command.outputs {
+            let path = root.join(&out).join(output);
+            if !path.is_file() {
+                fail!("it did not write its output {output}");
+            }
+            outputs.push((output.clone(), runner.cache.put_file(&path)?));
+        }
+        let _ = std::fs::remove_dir_all(root.join(&out));
+        Ok(Generated { deps, outputs })
+    }
+}
+
+/// `path` relative to the root if it is an absolute path inside it, so that records hold in every checkout.
+fn within(root: &Path, path: &str) -> String {
+    match Path::new(path).strip_prefix(root) {
+        Ok(inside) => inside.display().to_string().replace('\\', "/"),
+        Err(_) => path.into(),
+    }
+}
+
+fn find_tool(tool: &str, names: &[String]) -> Result<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for name in names {
+        for folder in std::env::split_paths(&path) {
+            let file = folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            if file.is_file() {
+                return std::path::absolute(file).map_err(|e| Error(e.to_string()));
+            }
+        }
+    }
+    fail!("no program for `{{{tool}}}` on PATH (looked for {})", names.join(", "))
+}
+
+/// Runs `f` for 0..n on `jobs` threads. The first error, by index, wins.
+fn parallel<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<Result<T>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(n) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        return;
+                    }
+                    let result = f(i);
+                    let failed = result.is_err();
+                    *results[i].lock().unwrap() = Some(result);
+                    if failed {
+                        next.store(n, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    let mut done: Vec<Result<T>> = results.into_iter().filter_map(|r| r.into_inner().unwrap()).collect();
+    if let Some(failed) = done.iter().position(|r| r.is_err()) {
+        return Err(done.swap_remove(failed).err().expect("just checked"));
+    }
+    done.into_iter().collect()
+}
+
+struct Queue {
+    waiting: Vec<usize>,
+    ready: BTreeSet<usize>,
+    running: usize,
+    failures: Vec<Error>,
+}
+
+/// Runs `f` for each node once all of its `deps` have succeeded. Returns the failures; without `keep_going`, nothing
+/// starts after the first.
+fn schedule(deps: &[Vec<usize>], jobs: usize, keep_going: bool, f: impl Fn(usize) -> Result<()> + Sync) -> Vec<Error> {
+    let mut users = vec![Vec::new(); deps.len()];
+    for (node, deps) in deps.iter().enumerate() {
+        deps.iter().for_each(|d| users[*d].push(node));
+    }
+    let waiting: Vec<usize> = deps.iter().map(|d| d.len()).collect();
+    let ready = (0..deps.len()).filter(|n| waiting[*n] == 0).collect();
+    let queue = Mutex::new(Queue { waiting, ready, running: 0, failures: Vec::new() });
+    let changed = Condvar::new();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(deps.len()) {
+            scope.spawn(|| {
+                let mut q = queue.lock().unwrap();
+                loop {
+                    let stop = !q.failures.is_empty() && !keep_going;
+                    match if stop { None } else { q.ready.pop_first() } {
+                        Some(node) => {
+                            q.running += 1;
+                            drop(q);
+                            let result = f(node);
+                            q = queue.lock().unwrap();
+                            q.running -= 1;
+                            match result {
+                                Ok(()) => {
+                                    for user in &users[node] {
+                                        q.waiting[*user] -= 1;
+                                        if q.waiting[*user] == 0 {
+                                            q.ready.insert(*user);
+                                        }
+                                    }
+                                }
+                                Err(e) => q.failures.push(e),
+                            }
+                            changed.notify_all();
+                        }
+                        None if q.running == 0 => return,
+                        None => q = changed.wait(q).unwrap(),
+                    }
+                }
+            });
+        }
+    });
+    queue.into_inner().unwrap().failures
+}
