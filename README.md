@@ -96,6 +96,11 @@ robin build debug
 The library is written to `.robin/out/debug/libgreet.a`. Robin keeps all its files for a workspace in `.robin`,
 which Git ignores.
 
+## Unity batches
+
+`unity = 8` in a library or preset compiles its C++ sources eight at a time, in their listed order. Module units and
+sources with settings of their own under `files` are still compiled one by one.
+
 ## Dependencies
 
 Robin can fetch code from elsewhere, pinned by its contents:

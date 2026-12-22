@@ -1,0 +1,26 @@
+
+# From here on: what Deluge's specs need besides the base libraries. cmake/deps.cmake has the same versions.
+
+[fetch.etl]
+git = "https://github.com/ETLCPP/etl"
+commit = "c882a9c5004d546bb23bd0f758ae40cd57d1b063" # 20.40.0
+manifest = "deps/etl.toml"
+
+[fetch.argon]
+git = "https://github.com/stellar-aria/argon"
+commit = "bab6ca9b4166d0b99b98bd22a59990e5400aaefd"
+manifest = "deps/argon.toml"
+
+[fetch.simde]
+git = "https://github.com/stellar-aria/simde"
+commit = "f8768bd93b7c2790937c83c05762ace78cbe4c7d"
+manifest = "deps/simde.toml"
+
+# deluge_library_target in cmake/deluge_library.cmake, for the host.
+[preset.deluge_library]
+use = ["library_warnings", "app_warnings"]
+flags = ["-fno-lto", "-finline-functions"]
+unity = 8
+when.debug.public.defines = ["IN_HARDWARE_DEBUG=1"]
+when.spec.public.defines = ["IN_HARDWARE_DEBUG=1"]
+when.spec.flags = ["-Wno-psabi", "-Wno-unused-parameter", "-Werror=write-strings"]
