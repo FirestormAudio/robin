@@ -307,21 +307,30 @@ mod tests {
         assert_eq!(f.cache.get::<u64>(Kind::Actions, key), None);
     }
 
-    #[cfg(unix)]
+    // Permissions would be simpler, but they do not stop root, and CI runs as root.
     #[test]
     fn failed_write_publishes_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         let f = fixture();
-        let key = Hash::of_bytes(b"key");
+        let (key, tmp, aside) = (Hash::of_bytes(b"key"), f.cache.dir.join("tmp"), f.cache.dir.join("aside"));
         f.cache.put(Kind::Actions, key, &1).unwrap();
-        let folder = stored(&f.cache, "\n1").parent().unwrap().to_path_buf();
-        let set = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
-        set(0o500);
+
+        // The unfinished file cannot be written: its folder is a file.
+        fs::rename(&tmp, &aside).unwrap();
+        fs::write(&tmp, "").unwrap();
         let failed = f.cache.put(Kind::Actions, key, &2);
-        set(0o700);
+        fs::remove_file(&tmp).unwrap();
+        fs::rename(&aside, &tmp).unwrap();
         assert!(failed.is_err());
         assert_eq!(f.cache.get::<u64>(Kind::Actions, key), Some(1));
-        assert!(files_under(&f.cache.dir.join("tmp")).is_empty());
+
+        // The finished file cannot be moved into place: a folder is there.
+        let entry = stored(&f.cache, "\n1");
+        fs::remove_file(&entry).unwrap();
+        fs::create_dir(&entry).unwrap();
+        fs::write(entry.join("full"), "").unwrap();
+        assert!(f.cache.put(Kind::Actions, key, &2).is_err());
+        assert_eq!(f.cache.get::<u64>(Kind::Actions, key), None);
+        assert!(files_under(&tmp).is_empty());
     }
 
     #[test]
