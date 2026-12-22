@@ -1,6 +1,6 @@
 # src/dsp/CMakeLists.txt and the folders' own.
 
-[library.neon]
+[library.neon.when.neon.simde]
 public.include_dirs = ["../platform/host/compat"]
 deps = ["simde"]
 

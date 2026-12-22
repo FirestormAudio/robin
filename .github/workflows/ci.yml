@@ -91,3 +91,7 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then robin=$robin.exe; fi
           "$python" examples/deluge-base/check.py target/deluge target --robin "$PWD/$robin" --toolchain "$DBT" \
             --no-cmake --builds $BUILDS
+      - name: Deluge's specs
+        if: ${{ !cancelled() && env.DBT && matrix.name != 'windows' }} # also after a failed test
+        run: |
+          python3 examples/deluge-specs/check.py target/deluge target --toolchain "$DBT" --no-cmake --plain-clang

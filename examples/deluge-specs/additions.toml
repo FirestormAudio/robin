@@ -16,6 +16,39 @@ git = "https://github.com/stellar-aria/simde"
 commit = "f8768bd93b7c2790937c83c05762ace78cbe4c7d"
 manifest = "deps/simde.toml"
 
+[fetch.cppspec]
+url = "https://github.com/toroidal-code/cppspec/archive/refs/tags/v2.0.0.tar.gz"
+sha256 = "09b934526649f40dc6ece96f1ebff5d653260f04aaf2a8f13b6289123c9f39c9"
+manifest = "deps/cppspec.toml"
+
+# What CppSpec uses. Its CMake takes the newest commit of the second.
+[fetch.argparse]
+git = "https://github.com/p-ranav/argparse"
+commit = "3eda91b2e1ce7d569f84ba295507c4cd8fd96910" # 3.2
+manifest = "deps/argparse.toml"
+
+[fetch.prettyprint]
+git = "https://github.com/louisdx/cxx-prettyprint"
+commit = "9ab26d228f2960f50b38ad37fe0159b7381f7533"
+manifest = "deps/prettyprint.toml"
+
+# How processors without NEON get it: from SIMDe.
+[option.neon]
+values = ["simde", "native"]
+default = "simde"
+
+# The specs on Linux.
+[build.specs]
+platform = "native"
+profile = "spec"
+options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "on" }
+
+# The specs on a Mac with an ARM processor.
+[build.specs-mac]
+platform = "native"
+profile = "spec"
+options = { sink = "host", log_floor = "trace", renderer = "on", neon = "native" }
+
 # deluge_library_target in cmake/deluge_library.cmake, for the host.
 [preset.deluge_library]
 use = ["library_warnings", "app_warnings"]
@@ -23,4 +56,3 @@ flags = ["-fno-lto", "-finline-functions"]
 unity = 8
 when.debug.public.defines = ["IN_HARDWARE_DEBUG=1"]
 when.spec.public.defines = ["IN_HARDWARE_DEBUG=1"]
-when.spec.flags = ["-Wno-psabi", "-Wno-unused-parameter", "-Werror=write-strings"]

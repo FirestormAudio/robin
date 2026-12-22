@@ -1,0 +1,16 @@
+# What every spec program has. CMake links the base and fixed DSP libraries into each as well; here, a folder's
+# robin.toml names those it uses.
+[library.spec_main]
+sources = ["spec_main.cpp"]
+include_dirs = [".."]
+flags = ["-Wno-missing-template-arg-list-after-template-kw", "-Wno-dollar-in-identifier-extension"]
+deps = ["cppspec"]
+link_deps = ["deluge_test_rust"]
+# The library of std::stacktrace.
+when.stacktrace.on.system_libs = ["stdc++exp"]
+
+# deluge_test_dsp_closure in cmake/libs.cmake: what the DSP libraries use of the app.
+[library.dsp_closure]
+sources = ["../../src/deluge/util/lookuptables/lookuptables.cpp", "../../src/deluge/util/synth_noise.cpp"]
+include_dirs = ["../../src/deluge", "../../src", "mocks"]
+private_deps = ["dsp_fixed", "music"]

@@ -102,6 +102,11 @@ default = "debug"
 values = ["off", "on"]
 default = "off"
 
+# Whether a host abort can use the events' renderer, a Rust library that whoever turns this on must link.
+[option.renderer]
+values = ["off", "on"]
+default = "off"
+
 [build.device-debug]
 platform = "device"
 profile = "debug"
@@ -134,3 +139,4 @@ flags = [
 [preset.app_warnings]
 flags = ["-Wnull-dereference", "-Wparentheses", "-Wsequence-point", "-Werror=switch"]
 when.debug.flags = ["-Wno-psabi", "-Wno-unused-parameter", "-Werror=write-strings"]
+when.spec.flags = ["-Wno-psabi", "-Wno-unused-parameter", "-Werror=write-strings"]

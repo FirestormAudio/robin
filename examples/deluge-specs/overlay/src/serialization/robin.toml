@@ -1,0 +1,11 @@
+[library.serialization]
+use = ["library_warnings"]
+sources = ["*.cpp", "schema/*.cpp", "*.cppm"]
+public.include_dirs = ["..", "{release_version}"]
+deps = ["contract"]
+
+# What cmake/release_version.cmake does for a build without a version.
+[command.release_version]
+run = ["{python}", "release_version.py", "src/serialization/release_version.h.in", "{out}/serialization/release_version.h"]
+inputs = ["../../release_version.py", "release_version.h.in"]
+outputs = ["serialization/release_version.h"]

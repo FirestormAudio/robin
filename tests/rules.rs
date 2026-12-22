@@ -226,3 +226,22 @@ each = rule(implementation = _each, attrs = {"option": attr.option(), "sources":
     s.build(&["debug:lib", "--option", "greeting=goodbye"]);
     assert!(!s.try_build(&["debug:lib"]).status.success());
 }
+
+#[test]
+fn an_unused_file_that_a_rule_claims_is_an_error() {
+    let rule = r#"
+def _checks(ctx):
+    ctx.library(ctx.name, sources = ctx.attrs.sources)
+
+checks = rule(implementation = _checks, attrs = {"sources": attr.sources()}, must_be_claimed = ["**/*_check.cpp"])
+"#;
+    let s = space(rule, "[checks.lib]\nsources = [\"a_check.cpp\"]\n");
+    s.put("use_it/a_check.cpp", "int a;\n");
+    s.build(&["debug:lib"]);
+    s.put("elsewhere/b_check.cpp", "int b;\n");
+    let said = fails(&s, &["debug:lib"]);
+    assert!(said.contains("elsewhere/b_check.cpp") && said.contains("`checks`"), "{said}");
+    // Any target will do, even one that has it only in some builds.
+    s.put("elsewhere/robin.toml", "[library.other]\nwhen.debug.sources = [\"b_check.cpp\"]\n");
+    s.build(&["debug:lib"]);
+}
