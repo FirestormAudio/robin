@@ -253,7 +253,7 @@ impl Runner<'_> {
             }
             if !SOURCES.contains(&extension(&unit.source)) {
                 fail!(
-                    "{} (library `{}`): only C++ sources are supported; C and assembly are not supported yet",
+                    "{} (library `{}`): this is not a C++ source; C and assembly are not supported yet",
                     unit.source,
                     unit.library
                 );
@@ -620,7 +620,7 @@ impl Commands<'_> {
         let mut args = Vec::new();
         for arg in &command.run {
             if arg == "{flags}" {
-                args.extend(self.resolved.platform_flags.iter().cloned());
+                args.extend(self.toolchain.base_flags.iter().chain(&self.resolved.platform_flags).cloned());
             } else {
                 args.push(self.fill(arg)?);
             }

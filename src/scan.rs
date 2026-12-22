@@ -250,31 +250,40 @@ fn skip_blank(mut rest: &str) -> &str {
     }
 }
 
-/// The files a make-style depfile lists, with `/` separators.
+/// The files a make-style depfile lists, with `/` separators. There may be several rules.
 pub fn parse_depfile(text: &str) -> Vec<String> {
-    let text = text.split_once(": ").or(text.split_once(":\n")).map_or("", |(_, deps)| deps);
     let mut found = Vec::new();
     let mut path = String::new();
-    let mut chars = text.chars().peekable();
+    // Whether the current rule's targets are behind us.
+    let mut listing = false;
+    let mut chars = text.chars().chain(['\n']).peekable();
     while let Some(c) = chars.next() {
+        let mut continued = false;
         match c {
             '\\' => match chars.peek() {
                 Some(' ' | '#') => path.extend(chars.next()),
-                Some('\n') => {}
-                Some('\r') => {}
+                Some('\n' | '\r') => {
+                    chars.next_if_eq(&'\r');
+                    chars.next_if_eq(&'\n');
+                    continued = true;
+                }
                 _ => path.push('/'),
             },
             '$' if chars.peek() == Some(&'$') => path.extend(chars.next()),
-            c if c.is_whitespace() => {
-                if !path.is_empty() {
-                    found.push(std::mem::take(&mut path));
-                }
-            }
-            c => path.push(c),
+            c if !c.is_whitespace() => path.push(c),
+            _ => {}
         }
-    }
-    if !path.is_empty() {
-        found.push(path);
+        if continued || c.is_whitespace() {
+            let word = std::mem::take(&mut path);
+            if listing && !word.is_empty() {
+                found.push(word);
+            } else if word.ends_with(':') {
+                listing = true;
+            }
+        }
+        if c == '\n' {
+            listing = false;
+        }
     }
     found
 }
@@ -367,6 +376,8 @@ mod tests {
         let text = "x: a.cpp \\\n  with\\ space.h \\\r\n  h\\#sh.h d$$r.h src\\win\\x.h C:/abs/y.h\n";
         assert_eq!(parse_depfile(text), ["a.cpp", "with space.h", "h#sh.h", "d$r.h", "src/win/x.h", "C:/abs/y.h"]);
         assert!(parse_depfile("x:\n").is_empty());
+        let several = "C:/out/a.o b.o: a.cpp \\\n  a.h\r\n\na.h:\n\n# env-dep:X=1\nC:/out/c.o: c.cpp\n";
+        assert_eq!(parse_depfile(several), ["a.cpp", "a.h", "c.cpp"]);
     }
 
     #[test]

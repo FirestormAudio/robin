@@ -1,0 +1,134 @@
+# Deluge's base libraries: the device image's two main configurations, and the host's.
+
+[toolchain.device]
+root = "toolchain/atfe"
+links = { runtimes = "toolchain/llvm-runtimes" }
+sysroot = "{runtimes}"
+
+[toolchain.device.std]
+command = "std"
+include_first = "{std}/prelude.h"
+module_unit_defines = ["DELUGE_MODULE_UNIT"]
+# The fixed headers, and the folder of the std/*.inc files that std.cppm includes.
+include_dirs = ["{std}/overlay", "{runtimes}/share/libc++/v1"]
+
+[toolchain.host]
+root = "/usr"
+root_env = "DELUGE_HOST_LLVM"
+
+[toolchain.host.std]
+command = "std"
+include_first = "{std}/prelude.h"
+module_unit_defines = ["DELUGE_MODULE_UNIT"]
+include_dirs = ["{std}/overlay"]
+
+[tool.python]
+find = ["python3", "python"]
+
+# What _deluge_std_module_sources in cmake/deluge_std_module.cmake does.
+[command.std]
+run = ["{python}", "robin_std.py", "{out}", "{clang}", "{flags}"]
+inputs = ["robin_std.py", "scripts/std_module_source.py", "scripts/std_prelude.py"]
+outputs = [
+    "std.cppm",
+    "std.body.h",
+    "std.compat.cppm",
+    "std.compat.body.h",
+    "prelude.h",
+    "overlay/fstream",
+    "overlay/setjmp.h",
+    "overlay/bits/indirect.h",
+]
+depfile = "std.d"
+
+[platform.device]
+toolchain = "device"
+flags = [
+    "-std=gnu++26",
+    "--target=armv7a-none-eabihf",
+    "-mcpu=cortex-a9",
+    "-mfpu=neon-fp16",
+    "-mfloat-abi=hard",
+    "-mthumb",
+    "-mlittle-endian",
+    "-mno-unaligned-access",
+    "-stdlib=libc++",
+    "-Wno-unknown-warning-option",
+    "-fconstexpr-steps=100000000",
+    "-fsigned-char",
+    "-ggdb3",
+    "-finline-functions",
+    "-mllvm=-inline-threshold=5",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-funwind-tables",
+    "-fno-rtti",
+    "-fno-use-cxa-atexit",
+    "-fno-threadsafe-statics",
+]
+defines = ["_GNU_SOURCE"]
+
+[platform.native]
+toolchain = "host"
+flags = ["-std=gnu++26", "-Wno-unknown-warning-option", "-ggdb3"]
+
+[profile.debug]
+speed = ["-Og"]
+defines = ["DELUGE_NO_LOOP_VECTORIZER"]
+
+[profile.release]
+speed = ["-O2"]
+defines = ["NDEBUG"]
+lto = "thin"
+
+[profile.spec]
+speed = ["-Og"]
+defines = ["_GLIBCXX_ASSERTIONS"]
+
+# Where events and contract violations go. CMake's DELUGE_LOG_HOST_SINK and DELUGE_SITE_RECORDS.
+[option.sink]
+values = ["host", "device"]
+default = "device"
+
+# The lowest log level compiled in. CMake's DELUGE_LOG_FLOOR.
+[option.log_floor]
+values = ["trace", "debug", "info", "warn", "error", "off"]
+default = "debug"
+
+# Whether the host's standard library has std::stacktrace: libstdc++ does, and libc++ does not.
+[option.stacktrace]
+values = ["off", "on"]
+default = "off"
+
+[build.device-debug]
+platform = "device"
+profile = "debug"
+
+[build.device-release]
+platform = "device"
+profile = "release"
+options = { log_floor = "off" }
+
+[build.host]
+platform = "native"
+profile = "spec"
+options = { sink = "host", log_floor = "trace" }
+
+# cmake/library_warnings.cmake
+[preset.library_warnings]
+flags = [
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "-Wshadow",
+    "-Wundef",
+    "-Wdouble-promotion",
+    "-Wimplicit-fallthrough",
+    "-Wno-missing-designated-field-initializers",
+    "-Werror",
+]
+
+# DELUGE_COMMON_COMPILE_OPTIONS, which src/base/notify takes from the app.
+[preset.app_warnings]
+flags = ["-Wnull-dereference", "-Wparentheses", "-Wsequence-point", "-Werror=switch"]
+when.debug.flags = ["-Wno-psabi", "-Wno-unused-parameter", "-Werror=write-strings"]

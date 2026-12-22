@@ -222,3 +222,17 @@ fn headers_beside_sources_are_not_compiled() {
     let units = |r: common::Report| r.units;
     assert_eq!(units(s.build(&["debug:text"])), 3);
 }
+
+#[test]
+fn a_command_gets_the_flags_every_compile_starts_with() {
+    let s = Space::small();
+    let rules = "\n[tool.python]\nfind = [\"python3\", \"python\"]\n\n[command.gen]\nrun = [\"{python}\", \"gen.py\", \"{out}\", \"{flags}\"]\ninputs = [\"gen.py\"]\noutputs = [\"flags.h\"]\n";
+    s.put("robin.toml", &(s.read("robin.toml") + rules));
+    s.put("gen.py", "import sys\nopen(sys.argv[1] + '/flags.h', 'w').write('// ' + ' '.join(sys.argv[2:]))\n");
+    s.edit("app/robin.toml", "deps =", "include_dirs = [\"{gen}\"]\ndeps =");
+    s.edit("app/other.cpp", "int other", "#include \"flags.h\"\nint other");
+    s.build(&["debug"]);
+    let made = common::files(&s.root.join(".robin/gen"));
+    let text = fs::read_to_string(&made[0]).unwrap();
+    assert!(text.contains("-resource-dir") && text.contains("-std=c++23"), "{text}");
+}

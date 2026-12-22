@@ -279,7 +279,8 @@ impl<'a> Active<'a> {
     }
 }
 
-/// Placeholders the executor fills in: the compiler, a command's scratch output folder, and the platform's flags.
+/// Placeholders the executor fills in: the compiler, a command's scratch output folder, and the flags every
+/// compile starts with: the toolchain's, the platform's and the profile's.
 pub const BUILT_IN: [&str; 3] = ["clang", "out", "flags"];
 
 /// Where the workspace reaches folder `name` of a toolchain, the same in every checkout.
