@@ -63,7 +63,7 @@ jobs:
           curl -fsSL --retry 3 -O "$url" -O "$url.sha256"
           test "$(openssl dgst -sha256 "$ARCHIVE" | awk '{print $NF}')" = "$(awk '{print $1}' "$ARCHIVE.sha256")"
           case "$ARCHIVE" in
-            *.zip) unzip -q "$ARCHIVE" ;;
+            *.zip) /c/Windows/System32/tar.exe -xf "$ARCHIVE" ;;
             *) tar -xzf "$ARCHIVE" ;;
           esac
           rm "$ARCHIVE"
