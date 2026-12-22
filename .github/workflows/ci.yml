@@ -20,7 +20,7 @@ jobs:
             toolchain: dbt-toolchain-30-linux-x86_64.tar.gz
             builds: device-debug device-release host
           - name: macos
-            runner: macos-15
+            runner: macos-26 # the specs read a double with std::from_chars, which needs it
             toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
             builds: device-debug device-release host
           # On Windows, Robin only cross-compiles.

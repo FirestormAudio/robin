@@ -9,7 +9,7 @@ are only for Linux, as in Deluge's own build, so there are 67 on a Mac.
 python3 stage.py <deluge checkout> /tmp/specs    # copies the sources and adds the Robin files
 cd /tmp/specs
 robin test specs                                 # on Linux
-robin test specs-mac --exclude-label linux       # on a Mac with an ARM processor
+robin test specs-mac --exclude-label linux       # on a Mac with an ARM processor and macOS 26 or newer
 ```
 
 `stage.py` only reads the checkout. It needs the checkout's own toolchain (`toolchain/current`), or another through
