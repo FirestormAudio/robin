@@ -31,7 +31,7 @@ impl Language {
 }
 
 /// One source, and the flags its own build gives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub library: String,
     pub source: String,
@@ -40,6 +40,8 @@ pub struct Unit {
     pub context_flags: Vec<String>,
     /// Defines and include folders: they stay with the source, whoever it is compiled for.
     pub local_flags: Vec<String>,
+    /// Whether it has settings of its own, which keep it out of batches.
+    pub special: bool,
 }
 
 /// A target made of units: a library or an executable.
@@ -56,6 +58,8 @@ pub struct Library {
     pub links: Vec<String>,
     pub link_flags: Vec<String>,
     pub system_libs: Vec<String>,
+    /// How many sources go in a batch, if any do.
+    pub unity: Option<usize>,
 }
 
 /// `{name}` for a command, a tool or `{clang}` is still in the strings here: its value is known only once it has run.
@@ -265,9 +269,11 @@ impl<'a> Active<'a> {
         let mut units = Vec::new();
         for source in sources {
             let mut intent = intent;
+            let mut special = false;
             let (mut file_flags, mut file_defines) = (Vec::new(), Vec::new());
             for (pattern, file) in blocks.iter().flat_map(|b| &b.files) {
                 if glob(pattern)?.is_match(&source) {
+                    special = true;
                     intent = file.optimize.unwrap_or(intent);
                     file_flags.extend(file.flags.iter().cloned());
                     file_defines.extend(file.defines.iter().cloned());
@@ -287,6 +293,7 @@ impl<'a> Active<'a> {
                 language,
                 context_flags: context,
                 local_flags: self.expand_all(&own.flags())?,
+                special,
             });
         }
         let visible = self.dependencies(name)?.into_iter().map(|(dep, _)| dep.to_string()).collect();
@@ -302,6 +309,7 @@ impl<'a> Active<'a> {
             links: self.links(name)?.into_iter().map(String::from).collect(),
             link_flags: list(|b| &b.link_flags)?,
             system_libs: list(|b| &b.system_libs)?,
+            unity: blocks.iter().filter_map(|b| b.unity).next_back().filter(|n| *n > 1),
         })
     }
 

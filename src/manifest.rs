@@ -202,6 +202,8 @@ pub struct Settings {
     /// Libraries of the system's, without the `lib` and the ending.
     pub system_libs: Vec<String>,
     pub optimize: Option<Intent>,
+    /// How many C++ sources to compile as one. 0 or 1 compiles each by itself.
+    pub unity: Option<usize>,
     pub public: Public,
     pub files: Map<FileSettings>,
     #[serde(rename = "when")]

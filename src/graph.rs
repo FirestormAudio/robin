@@ -416,6 +416,7 @@ mod tests {
                     language: Language::Cxx,
                     context_flags,
                     local_flags: vec![format!("-D{name}")],
+                    ..Default::default()
                 });
                 scans.insert(file.to_string(), scan(provides, imports));
             }
@@ -456,6 +457,7 @@ mod tests {
             language: Language::Cxx,
             context_flags: vec![],
             local_flags: vec!["-Wno-reserved-module-identifier".into()],
+            ..Default::default()
         };
         StdModules { modules: vec![("std".into(), unit("std.cppm")), ("std.compat".into(), unit("compat.cppm"))] }
     }

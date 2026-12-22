@@ -49,6 +49,7 @@ pub fn find(
             language: Language::Cxx,
             context_flags: resolved.std_flags.clone(),
             local_flags,
+            ..Unit::default()
         };
         modules.push((name.to_string(), unit));
     };

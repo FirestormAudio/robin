@@ -288,6 +288,9 @@ impl Runner<'_> {
             }
         }
         for library in &mut libraries {
+            if let Some(size) = library.unity {
+                library.units = self.batch(&library.name, std::mem::take(&mut library.units), size)?;
+            }
             for flag in library.link_flags.iter_mut() {
                 *flag = commands.fill(flag)?;
                 refuse_indirect(flag).map_err(|e| Error(format!("{} `{}`: {e}", library.kind, library.name)))?;
@@ -362,6 +365,33 @@ impl Runner<'_> {
         let links = nodes.iter().any(|n| n.action == Action::Link);
         let linker = links.then(|| toolchain::linker(&resolved.toolchain, &self.ws.root, &self.files)).transpose()?;
         Ok(Planned { build, toolchain, common, nodes, linker, resolved, wanted: request.targets.clone() })
+    }
+
+    /// Puts the C++ units of a library in batches of `size`, in their order and after those that have to stay by
+    /// themselves. Each batch is a file that includes its sources.
+    fn batch(&self, library: &str, units: Vec<Unit>, size: usize) -> Result<Vec<Unit>> {
+        let (mut alone, mut together) = (Vec::new(), Vec::new());
+        for unit in units {
+            // A module's declaration has to come first in its file.
+            let joins = unit.language == Language::Cxx && !unit.special && !self.is_module_unit(&unit.source)?;
+            if joins { together.push(unit) } else { alone.push(unit) }
+        }
+        for (number, batch) in together.chunks(size).enumerate() {
+            let text: String = batch.iter().map(|unit| format!("#include \"{}\"\n", unit.source)).collect();
+            let hash = Hash::of_bytes(text.as_bytes()).to_string();
+            let source = format!(".robin/gen/{}/{library}_unity_{number}.cpp", &hash[..16]);
+            let path = self.ws.root.join(&source);
+            if !std::fs::read(&path).is_ok_and(|there| there == text.as_bytes()) {
+                self.files.forget(&source);
+                let aside = self.ws.root.join(&self.scratch).join(self.cache.scratch_name());
+                crate::cache::write_whole(&path, text.as_bytes(), &aside)?;
+            }
+            // The sources are named from the root. It comes last, so that it hides no header.
+            let mut unit = Unit { source, ..batch[0].clone() };
+            unit.local_flags.push("-I.".into());
+            alone.push(unit);
+        }
+        Ok(alone)
     }
 
     /// All that a compile or scan of `source` is given but the source itself, the BMIs and the outputs.
