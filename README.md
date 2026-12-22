@@ -96,6 +96,26 @@ robin build debug
 The library is written to `.robin/out/debug/libgreet.a`. Robin keeps all its files for a workspace in `.robin`,
 which Git ignores.
 
+## Tests
+
+A test runs an executable, in the workspace's root folder. It fails if the program does not exit with 0, takes longer
+than its timeout, or leaves other processes running:
+
+```toml
+[test.greet]
+run = "hello"                    # an executable of the workspace
+args = ["--check"]
+env = { LANG = "C" }
+labels = ["fast"]
+timeout = 60                     # in seconds; the default is 300
+```
+
+```sh
+robin test debug                 # build and run all tests with the build `debug`
+robin test debug greet 'net*'    # those whose names contain `greet` or start with `net`
+robin test debug --label fast --junit results.xml
+```
+
 ## Unity batches
 
 `unity = 8` in a library or preset compiles its C++ sources eight at a time, in their listed order. Module units and
@@ -160,6 +180,7 @@ folder whenever no build is running.
 
 ## Limitations
 
+- `robin test` does not work on Windows, where Robin only cross-compiles.
 - Libraries are static. Robin does not link shared libraries.
 - Linking needs `ld.lld` beside Clang, except on macOS, where Robin uses the system's linker.
 - Two Cargo targets in one program can clash, since each holds a copy of Rust's standard library. One package that

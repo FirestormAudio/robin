@@ -20,6 +20,7 @@ pub struct Workspace {
     pub tools: Map<Tool>,
     /// The names of the dependencies it can fetch.
     pub fetches: BTreeSet<String>,
+    pub tests: Map<Test>,
     pub commands: Map<Command>,
     pub libraries: Map<Library>,
 }
@@ -152,6 +153,30 @@ pub struct Fetch {
     pub manifest: Option<String>,
 }
 
+/// A run of an executable that shows whether something works.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Test {
+    /// The executable to run.
+    pub run: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Map<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// How many seconds it may take.
+    #[serde(default = "five_minutes")]
+    pub timeout: u64,
+    /// The robin.toml it came from, for messages.
+    #[serde(skip)]
+    pub file: String,
+}
+
+fn five_minutes() -> u64 {
+    300
+}
+
 /// What becomes of a target's objects.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -261,6 +286,7 @@ struct RootFile {
     library: Map<Settings>,
     executable: Map<Settings>,
     cargo: Map<Settings>,
+    test: Map<Test>,
 }
 
 #[derive(Default, Deserialize)]
@@ -270,10 +296,11 @@ struct NestedFile {
     library: Map<Settings>,
     executable: Map<Settings>,
     cargo: Map<Settings>,
+    test: Map<Test>,
 }
 
 const NAME: &str = "robin.toml";
-const UNSUPPORTED: [&str; 3] = ["test", "plugin", "rule"];
+const UNSUPPORTED: [&str; 2] = ["plugin", "rule"];
 
 /// Loads the workspace at `root`, without any dependencies it would fetch.
 pub fn load(root: &Path) -> Result<Workspace> {
@@ -350,9 +377,10 @@ pub fn load_with(
     let mut texts: Map<String> = BTreeMap::new();
     let mut libraries = BTreeMap::new();
     let mut commands = BTreeMap::new();
+    let mut tests: Map<Test> = BTreeMap::new();
     for manifest in manifests {
         let Manifest { dir, file, text, targets, tree, from } = manifest;
-        let NestedFile { command, library, executable, cargo } = targets;
+        let NestedFile { command, library, executable, cargo, test } = targets;
         for name in command.keys().chain(library.keys()).chain(executable.keys()).chain(cargo.keys()) {
             if let Some(other) = owners.insert(name.clone(), file.clone()) {
                 fail!("target `{name}` is declared in both {other} and {file}");
@@ -367,6 +395,12 @@ pub fn load_with(
             for (name, settings) in targets {
                 let library = Library { kind, dir: dir.clone(), file: file.clone(), fetched: from.is_some(), settings };
                 libraries.insert(name, (library, tree));
+            }
+        }
+        // A dependency's own tests are not ours to run.
+        for (name, test) in test.into_iter().filter(|_| from.is_none()) {
+            if let Some(other) = tests.insert(name.clone(), Test { file: file.clone(), ..test }) {
+                fail!("test `{name}` is declared in both {} and {file}", other.file);
             }
         }
         texts.insert(file, text);
@@ -408,6 +442,7 @@ pub fn load_with(
         builds: top.build,
         tools: top.tool,
         fetches: top.fetch.into_keys().collect(),
+        tests,
         commands,
         libraries: BTreeMap::new(),
     };
@@ -538,6 +573,7 @@ impl RootFile {
             library: std::mem::take(&mut self.library),
             executable: std::mem::take(&mut self.executable),
             cargo: std::mem::take(&mut self.cargo),
+            test: std::mem::take(&mut self.test),
         }
     }
 
@@ -781,6 +817,11 @@ impl Workspace {
         for (name, toolchain) in &self.toolchains {
             if let Some(command) = toolchain.std.as_ref().and_then(|s| s.command.as_ref()) {
                 known(&self.commands, "command", command, NAME, &format!("toolchain `{name}`"))?;
+            }
+        }
+        for (name, test) in &self.tests {
+            if !self.libraries.get(&test.run).is_some_and(|l| l.kind == Kind::Executable) {
+                fail!("{}: test `{name}`: there is no executable `{}`", test.file, test.run);
             }
         }
         let owners = self.presets.iter().map(|(n, s)| (NAME, format!("preset `{n}`"), s));

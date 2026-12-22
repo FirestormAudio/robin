@@ -1,0 +1,178 @@
+//! Runs tests and reports on them. Their results are never kept: every request runs them again.
+use crate::budget::Budget;
+use crate::cache::{Cache, Kind};
+use crate::exec::{Options, SMALL, Turn, schedule};
+use crate::files::Hash;
+use crate::manifest::{Test, glob};
+use crate::process::{Cmd, watch};
+use crate::{Error, Result, fail};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+type Tests = BTreeMap<String, Test>;
+type Matcher = Box<dyn Fn(&str) -> bool>;
+
+/// Keeps the tests asked for. A filter or label that fits none is a mistake.
+pub fn choose(tests: &mut Tests, filters: &[String], labels: &[String], excluded: &[String]) -> Result<()> {
+    if tests.is_empty() {
+        fail!("no robin.toml declares a test");
+    }
+    let mut matchers: Vec<Matcher> = Vec::new();
+    for filter in filters {
+        let matcher: Matcher = if filter.contains('*') {
+            let glob = glob(filter)?;
+            Box::new(move |name| glob.is_match(name))
+        } else {
+            let filter = filter.clone();
+            Box::new(move |name| name.contains(&filter))
+        };
+        if !tests.keys().any(|name| matcher(name)) {
+            fail!("there is no test like `{filter}`");
+        }
+        matchers.push(matcher);
+    }
+    for label in labels.iter().chain(excluded) {
+        if !tests.values().any(|t| t.labels.contains(label)) {
+            fail!("no test has the label `{label}`");
+        }
+    }
+    let has = |test: &Test, labels: &[String]| labels.iter().any(|l| test.labels.contains(l));
+    tests.retain(|name, test| {
+        (matchers.is_empty() || matchers.iter().any(|m| m(name)))
+            && (labels.is_empty() || has(test, labels))
+            && !has(test, excluded)
+    });
+    if tests.is_empty() {
+        fail!("no test fits all of these filters and labels");
+    }
+    Ok(())
+}
+
+struct Ran {
+    problem: Option<String>,
+    said: String,
+    seconds: f64,
+}
+
+/// Runs the tests of `build`, whose programs are built. True if all of them passed.
+pub fn run(root: &Path, build: &str, tests: &Tests, options: &Options, junit: Option<&Path>) -> Result<bool> {
+    let begun = Instant::now();
+    let cache = Cache::open(&options.cache)?;
+    let budget = Budget::new(&cache, options.limits);
+    let scratch = root.join(format!(".robin/tmp/{}", cache.scratch_name()));
+    std::fs::create_dir_all(&scratch).map_err(|e| Error(format!("cannot create {}: {e}", scratch.display())))?;
+    let all: Vec<(&String, &Test)> = tests.iter().collect();
+    let results: Vec<Mutex<Option<Ran>>> = all.iter().map(|_| Mutex::new(None)).collect();
+    let errors = schedule(&vec![vec![]; all.len()], options.jobs, true, |i| {
+        let (name, test) = all[i];
+        let stat = Hash::of(&[b"test", name.as_bytes()]);
+        let last = cache.get::<u64>(Kind::Stats, stat);
+        let Some(_slot) = budget.try_take(last.map_or(SMALL, |peak| peak + peak / 10))? else {
+            return Ok(Turn::Full);
+        };
+        let output = scratch.join(i.to_string());
+        let failed = |e| Error(format!("cannot keep what test {name} says: {e}"));
+        let file = std::fs::File::create(&output).map_err(failed)?;
+        let program = Path::new(".robin/out").join(build).join(&test.run);
+        let cmd = Cmd { program, args: test.args.clone(), cwd: root.into(), env: test.env.clone() };
+        if options.verbose {
+            eprintln!("{} {}", cmd.program.display(), cmd.args.join(" "));
+        }
+        let start = Instant::now();
+        let (problem, peak) = match watch(&cmd, file, Duration::from_secs(test.timeout)) {
+            Ok(ended) => (ended.problem, Some(ended.peak_bytes)),
+            Err(e) => (Some(e.0), None),
+        };
+        let seconds = start.elapsed().as_secs_f64();
+        if let Some(peak) = peak.filter(|peak| last != Some(*peak)) {
+            cache.put(Kind::Stats, stat, &peak)?;
+        }
+        let said = tail(&output).map_err(failed)?;
+        let _ = std::fs::remove_file(&output);
+        match &problem {
+            Some(problem) => eprintln!("test {name} failed ({problem}):\n{said}\n"),
+            None if options.verbose => eprintln!("test {name} passed in {seconds:.2} s:\n{said}\n"),
+            None => {}
+        }
+        *results[i].lock().unwrap() = Some(Ran { problem, said, seconds });
+        Ok(Turn::Done(()))
+    });
+    let _ = std::fs::remove_dir_all(&scratch);
+    if let Some(e) = errors.into_iter().next() {
+        return Err(e);
+    }
+    let results: Vec<(&String, Ran)> = all
+        .iter()
+        .zip(results)
+        .map(|((name, _), ran)| (*name, ran.into_inner().unwrap().expect("each test has run")))
+        .collect();
+    if let Some(path) = junit {
+        let text = report(build, &results, begun.elapsed().as_secs_f64());
+        std::fs::write(path, text).map_err(|e| Error(format!("cannot write {}: {e}", path.display())))?;
+    }
+    let failed: Vec<&str> = results.iter().filter(|(_, r)| r.problem.is_some()).map(|(n, _)| n.as_str()).collect();
+    let (count, seconds) = (results.len(), begun.elapsed().as_secs_f64());
+    let tests = if count == 1 { "test" } else { "tests" };
+    if failed.is_empty() {
+        eprintln!("{count} {tests} passed in {seconds:.2} s");
+    } else {
+        eprintln!("{} of {count} {tests} failed: {}", failed.len(), failed.join(", "));
+    }
+    Ok(failed.is_empty())
+}
+
+/// The end of a file, which is where a test says what went wrong.
+fn tail(path: &Path) -> std::io::Result<String> {
+    const MOST: u64 = 100_000;
+    let mut file = std::fs::File::open(path)?;
+    let skipped = file.metadata()?.len().saturating_sub(MOST);
+    file.seek(SeekFrom::Start(skipped))?;
+    let mut bytes = Vec::new();
+    file.take(MOST).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let note = if skipped > 0 { format!("({skipped} earlier bytes left out)\n") } else { String::new() };
+    Ok(format!("{note}{}", text.trim_end()))
+}
+
+/// The results as JUnit's XML, which CI services read.
+fn report(build: &str, results: &[(&String, Ran)], seconds: f64) -> String {
+    let failures = results.iter().filter(|(_, r)| r.problem.is_some()).count();
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n");
+    let (build, count) = (escape(build), results.len());
+    let _ = writeln!(
+        out,
+        "<testsuite name=\"{build}\" tests=\"{count}\" failures=\"{failures}\" errors=\"0\" time=\"{seconds:.3}\">"
+    );
+    for (name, ran) in results {
+        let _ = write!(out, "<testcase name=\"{}\" classname=\"{build}\" time=\"{:.3}\"", escape(name), ran.seconds);
+        let _ = match &ran.problem {
+            None => writeln!(out, "/>"),
+            Some(problem) => {
+                writeln!(out, "><failure message=\"{}\">{}</failure></testcase>", escape(problem), escape(&ran.said))
+            }
+        };
+    }
+    out.push_str("</testsuite>\n</testsuites>\n");
+    out
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' | '\t' => out.push(c),
+            // XML has no way to write these.
+            c if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+    out
+}

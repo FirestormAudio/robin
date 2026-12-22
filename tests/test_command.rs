@@ -1,0 +1,262 @@
+//! `robin test`. Robin only cross-compiles on Windows, so there is nothing to run there.
+#![cfg(unix)]
+mod common;
+use common::{Space, stderr};
+use std::process::Output;
+use std::time::{Duration, Instant};
+
+const PROGRAM: &str = r#"
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
+
+using namespace std::chrono_literals;
+
+int main(int argc, char** argv) {
+	std::string what = argc > 1 ? argv[1] : "pass";
+	if (what == "pass") {
+		std::puts("all is well");
+		return 0;
+	}
+	if (what == "fail") {
+		std::puts("expected 5, got <6> & more");
+		std::fflush(stdout);
+		std::fputs("said on stderr\n", stderr);
+		return 3;
+	}
+	if (what == "crash") {
+		std::raise(SIGSEGV);
+	}
+	if (what == "env") {
+		const char* value = std::getenv("GREETING");
+		return value && std::strcmp(value, "hello") == 0 && std::filesystem::exists("robin.toml") ? 0 : 1;
+	}
+	if (what == "share") {
+		// How many run at once, counted by their files.
+		std::string own = std::string("running/") + std::to_string(getpid());
+		std::ofstream(own).put('x');
+		std::this_thread::sleep_for(100ms);
+		auto all = std::distance(std::filesystem::directory_iterator("running"), {});
+		std::filesystem::remove(own);
+		return all > 2;
+	}
+	// `hang` waits for its child, and `leave` does not. A daemon also has a session of its own.
+	if (fork() == 0) {
+		if (what == "daemon") {
+			setsid();
+		}
+		std::ofstream("child") << getpid() << std::flush;
+		std::this_thread::sleep_for(what == "daemon" ? 5s : 100s);
+		return 0;
+	}
+	while (!std::filesystem::exists("child") || std::filesystem::file_size("child") == 0) {
+		std::this_thread::sleep_for(1ms);
+	}
+	std::this_thread::sleep_for(what == "hang" ? 100s : 0s);
+}
+"#;
+
+/// The fixture with a program `tester`, and `tests` in its robin.toml.
+fn space(tests: &str) -> Space {
+    let s = Space::small();
+    let program = "[executable.tester]\nsources = [\"main.cpp\"]\n";
+    s.put("checks/robin.toml", &format!("{program}{tests}"));
+    s.put("checks/main.cpp", PROGRAM);
+    s
+}
+
+fn test(what: &str) -> String {
+    format!("[test.{what}]\nrun = \"tester\"\nargs = [\"{what}\"]\n")
+}
+
+fn run(s: &Space, args: &[&str]) -> Output {
+    command(s, args).output().unwrap()
+}
+
+fn command(s: &Space, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_robin"));
+    command.args(["test", "-C"]).arg(&s.root).args(args).env("ROBIN_CACHE", &s.cache);
+    command
+}
+
+fn passes(s: &Space, args: &[&str]) -> String {
+    let out = run(s, args);
+    assert!(out.status.success(), "{}", stderr(&out));
+    stderr(&out)
+}
+
+fn fails(s: &Space, args: &[&str]) -> String {
+    let out = run(s, args);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    stderr(&out)
+}
+
+/// Whether the child that a test started is gone soon.
+fn child_is_gone(s: &Space) -> bool {
+    let pid: i32 = s.read("child").parse().unwrap();
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(2) {
+        // SAFETY: signal 0 only asks whether the process is there.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[test]
+fn builds_and_runs_tests() {
+    let s = space(&format!("{}{}env = {{ GREETING = \"{{greeting}}\" }}\n", test("pass"), test("env")));
+    let said = passes(&s, &["debug"]);
+    assert!(said.contains("2 tests passed"), "{said}");
+    assert!(!said.contains("all is well"), "{said}");
+    assert!(passes(&s, &["debug", "-v"]).contains("all is well"));
+    // Only what the tests need is built.
+    assert!(!s.root.join(".robin/out/debug/libtext.a").exists());
+    // The next run builds nothing, but runs them again.
+    let said = passes(&s, &["debug"]);
+    assert!(said.contains(" 0 actions run") && said.contains("2 tests passed"), "{said}");
+}
+
+#[test]
+fn a_failed_build_runs_no_tests() {
+    let s = space(&test("pass"));
+    s.put("checks/main.cpp", "int main() { return nonsense; }\n");
+    let said = fails(&s, &["debug"]);
+    assert!(said.contains("nonsense") && !said.contains("tests"), "{said}");
+}
+
+#[test]
+fn failure_shows_output_and_exits_1() {
+    let s = space(&format!("{}{}", test("pass"), test("fail")));
+    let said = fails(&s, &["debug"]);
+    assert!(said.contains("test fail failed (exit status: 3)"), "{said}");
+    assert!(said.contains("expected 5, got <6> & more\nsaid on stderr"), "{said}");
+    assert!(said.contains("1 of 2 tests failed: fail"), "{said}");
+}
+
+#[test]
+fn crash_names_the_signal() {
+    let s = space(&test("crash"));
+    assert!(fails(&s, &["debug"]).contains("SIGSEGV"));
+}
+
+#[test]
+fn timeout_stops_the_whole_tree() {
+    let s = space(&format!("{}timeout = 1\n", test("hang")));
+    let begun = Instant::now();
+    let said = fails(&s, &["debug"]);
+    assert!(said.contains("test hang failed (still running after 1 s)"), "{said}");
+    assert!(begun.elapsed() < Duration::from_secs(60));
+    assert!(child_is_gone(&s));
+}
+
+#[test]
+fn leaving_a_process_behind_is_a_failure() {
+    let s = space(&test("leave"));
+    let said = fails(&s, &["debug"]);
+    assert!(said.contains("left processes running"), "{said}");
+    assert!(child_is_gone(&s));
+}
+
+#[test]
+fn a_process_of_its_own_session_does_not_hold_the_run_up() {
+    let s = space(&test("daemon"));
+    s.build(&["debug:tester"]);
+    let begun = Instant::now();
+    passes(&s, &["debug"]);
+    assert!(begun.elapsed() < Duration::from_secs(4), "{:?}", begun.elapsed());
+}
+
+#[test]
+fn filters_and_labels_choose_tests() {
+    let labelled = |name: &str, labels: &str| format!("[test.{name}]\nrun = \"tester\"\nlabels = [{labels}]\n");
+    let s =
+        space(&[labelled("one", "\"fast\""), labelled("two", "\"fast\", \"dsp\""), labelled("onetwo", "")].concat());
+    for (args, count) in [
+        (&["debug"][..], "3 tests"),
+        (&["debug", "one"], "2 tests"),
+        (&["debug", "one*"], "2 tests"),
+        (&["debug", "*two"], "2 tests"),
+        (&["debug", "two", "onetwo"], "2 tests"),
+        (&["debug", "--label", "fast"], "2 tests"),
+        (&["debug", "--label", "fast", "--exclude-label", "dsp"], "1 test "),
+        (&["debug", "one", "--label", "fast"], "1 test "),
+    ] {
+        let said = passes(&s, args);
+        assert!(said.contains(count), "{args:?}: {said}");
+    }
+}
+
+#[test]
+fn filter_matching_nothing_is_an_error() {
+    let s = space(&test("pass"));
+    for (args, name) in [(["debug", "other"], "`other`"), (["debug", "--label=slow"], "`slow`")] {
+        let out = run(&s, &args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(stderr(&out).contains(name), "{}", stderr(&out));
+    }
+    let none = Space::small();
+    assert_eq!(run(&none, &["debug"]).status.code(), Some(2));
+}
+
+#[test]
+fn a_test_of_something_that_does_not_run_is_refused() {
+    let s = space("[test.wrong]\nrun = \"text\"\n");
+    let out = run(&s, &["debug"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).contains("checks/robin.toml: test `wrong`: there is no executable `text`"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn junit_lists_every_test() {
+    let s = space(&format!("{}{}", test("pass"), test("fail")));
+    let file = s.dir.path().join("results.xml");
+    fails(&s, &["debug", "--junit", file.to_str().unwrap()]);
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("<testsuite name=\"debug\" tests=\"2\" failures=\"1\""), "{text}");
+    assert!(text.contains("<testcase name=\"pass\"") && text.contains("<testcase name=\"fail\""), "{text}");
+    assert!(text.contains("<failure message=\"exit status: 3\">expected 5, got &lt;6&gt; &amp; more"), "{text}");
+}
+
+#[test]
+fn tests_share_the_core_limit() {
+    let tests: String = (0..6).map(|n| format!("[test.t{n}]\nrun = \"tester\"\nargs = [\"share\"]\n")).collect();
+    let s = space(&tests);
+    std::fs::create_dir(s.root.join("running")).unwrap();
+    s.build(&["debug:tester"]);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let out = command(&s, &["debug"]).env("ROBIN_CORES", "2").output().unwrap();
+                assert!(out.status.success(), "{}", stderr(&out));
+            });
+        }
+    });
+}
+
+#[test]
+fn ctrl_c_stops_the_tests() {
+    let s = space(&test("hang"));
+    let mut robin = command(&s, &["debug"]).spawn().unwrap();
+    while !std::fs::read_to_string(s.root.join("child")).is_ok_and(|text| !text.is_empty()) {
+        assert!(robin.try_wait().unwrap().is_none(), "it ended early");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // SAFETY: it only sends a signal, to a child we have not waited for.
+    unsafe { libc::kill(robin.id() as i32, libc::SIGINT) };
+    assert_eq!(robin.wait().unwrap().code(), Some(130));
+    assert!(child_is_gone(&s));
+}

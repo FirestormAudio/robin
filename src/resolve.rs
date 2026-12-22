@@ -1,5 +1,5 @@
 //! Turns the manifests and a build name into compile units with their flags.
-use crate::manifest::{Command, Intent, Kind, Lto, Public, Settings, Std, When, Workspace, glob};
+use crate::manifest::{Command, Intent, Kind, Lto, Public, Settings, Std, Test, When, Workspace, glob};
 use crate::{Error, Result, fail, fetch, files};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -89,6 +89,7 @@ pub struct Resolved {
     pub std_flags: Vec<String>,
     /// The platform's and profile's flags for linking.
     pub link_flags: Vec<String>,
+    pub tests: BTreeMap<String, Test>,
 }
 
 impl Resolved {
@@ -179,7 +180,21 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
             include_dirs: active.expand_all(&std.include_dirs)?,
         }),
     };
+    let mut tests = BTreeMap::new();
+    for (name, test) in &ws.tests {
+        // What is only known during a build is of no use to a test.
+        let fill = |text: &String| expand(&active.expand(text)?, |_| None);
+        let expanded = || -> Result<Test> {
+            Ok(Test {
+                args: test.args.iter().map(fill).collect::<Result<_>>()?,
+                env: test.env.iter().map(|(k, v)| Ok((k.clone(), fill(v)?))).collect::<Result<_>>()?,
+                ..test.clone()
+            })
+        };
+        tests.insert(name.clone(), expanded().map_err(|e| in_file(&test.file, &format!("test `{name}`"), e))?);
+    }
     Ok(Resolved {
+        tests,
         build: build.into(),
         toolchain: platform.toolchain.clone(),
         libraries,

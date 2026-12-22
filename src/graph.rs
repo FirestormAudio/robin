@@ -448,6 +448,7 @@ mod tests {
             platform_flags: vec![],
             std_flags: vec![],
             link_flags: vec![],
+            tests: BTreeMap::new(),
         };
         (resolved, scans)
     }

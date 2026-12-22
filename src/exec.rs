@@ -177,7 +177,7 @@ struct Generated {
 }
 
 /// How an attempt at some work went.
-enum Turn<T> {
+pub(crate) enum Turn<T> {
     Done(T),
     /// Someone else is doing it.
     Claimed,
@@ -189,7 +189,7 @@ enum Turn<T> {
 const AGAIN: Duration = Duration::from_millis(20);
 
 /// What an action that has not run before is taken to need.
-const SMALL: u64 = 200 << 20;
+pub(crate) const SMALL: u64 = 200 << 20;
 const LARGE: u64 = 1 << 30;
 
 const HEADERS: [&str; 11] = ["h", "hh", "hpp", "hxx", "h++", "inc", "inl", "ipp", "tpp", "txx", "tcc"];
@@ -971,7 +971,7 @@ struct Queue {
 
 /// Runs `f` for each node once all of its `deps` are done, trying again those that are not to be had yet. Returns the
 /// failures in the order of their nodes; without `keep_going`, nothing starts after the first.
-fn schedule(
+pub(crate) fn schedule(
     deps: &[Vec<usize>],
     jobs: usize,
     keep_going: bool,

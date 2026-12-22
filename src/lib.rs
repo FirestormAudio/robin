@@ -10,6 +10,7 @@ pub mod process;
 pub mod resolve;
 pub mod scan;
 pub mod std_provider;
+pub mod test;
 pub mod toolchain;
 
 /// A failure, worded for the person running the build.

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct Cmd {
@@ -70,6 +71,24 @@ pub fn run(cmd: &Cmd, response_dir: &Path) -> Result<Done> {
     done
 }
 
+/// How a program ended that ran under a time limit.
+pub struct Ended {
+    /// What went wrong, if anything did.
+    pub problem: Option<String>,
+    pub peak_bytes: u64,
+}
+
+/// Runs `cmd` with Robin's own environment and `cmd.env`, sending all it says to `output`. It has failed if it is
+/// still running after `limit`, or leaves other processes behind, and then all of them are stopped.
+pub fn watch(cmd: &Cmd, output: std::fs::File, limit: Duration) -> Result<Ended> {
+    let mut command = Command::new(cmd.cwd.join(&cmd.program));
+    command.args(&cmd.args).current_dir(&cmd.cwd).envs(&cmd.env);
+    let failed = |e| Error(format!("cannot run {}: {e}", cmd.program.display()));
+    // A file, since a process that got away could keep a pipe open.
+    command.stdin(Stdio::null()).stdout(output.try_clone().map_err(failed)?).stderr(output);
+    system::watch(command, limit).map_err(failed)
+}
+
 /// Stops everything `run` has started, and lets it start nothing more.
 pub fn kill_all() {
     system::kill_all();
@@ -103,11 +122,13 @@ fn stopped() -> std::io::Error {
 mod system {
     use super::*;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::time::Instant;
 
     /// The process groups now running, or None once `kill_all` has been called.
     static RUNNING: Mutex<Option<BTreeSet<i32>>> = Mutex::new(Some(BTreeSet::new()));
 
-    pub fn run(mut command: Command) -> std::io::Result<Done> {
+    /// Starts `command` as the leader of a group of its own, which `kill_all` knows of.
+    fn start(command: &mut Command) -> std::io::Result<Child> {
         command.process_group(0);
         #[cfg(target_os = "linux")]
         // SAFETY: prctl is safe to call between fork and exec.
@@ -118,25 +139,37 @@ mod system {
                 Ok(())
             });
         }
-        let mut child = {
-            let mut running = RUNNING.lock().unwrap();
-            let Some(running) = running.as_mut() else { return Err(stopped()) };
-            let child = command.spawn()?;
-            running.insert(child.id() as i32);
-            child
-        };
-        let pid = child.id() as i32;
-        let (stdout, stderr) = drain(&mut child);
-        // Wait without reaping, so that `kill_all` never signals a pid the system has given to someone else.
-        // SAFETY: both calls only write to the structures passed in, which are valid when zeroed.
-        let (status, usage) = unsafe {
+        let mut running = RUNNING.lock().unwrap();
+        let Some(running) = running.as_mut() else { return Err(stopped()) };
+        let child = command.spawn()?;
+        running.insert(child.id() as i32);
+        Ok(child)
+    }
+
+    fn forget(pid: i32) {
+        if let Some(running) = RUNNING.lock().unwrap().as_mut() {
+            running.remove(&pid);
+        }
+    }
+
+    /// Whether `pid` has ended. It is not reaped, so that nothing else can get its number yet.
+    fn has_ended(pid: i32, options: i32) -> bool {
+        // SAFETY: it only writes to `info`, which is valid when zeroed.
+        unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
-            while libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) < 0
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {}
-            if let Some(running) = RUNNING.lock().unwrap().as_mut() {
-                running.remove(&pid);
+            while libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT | options) < 0 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return true;
+                }
             }
+            info.si_pid() != 0
+        }
+    }
+
+    /// How `pid` ended, and the most memory it used.
+    fn reap(pid: i32) -> std::io::Result<(std::process::ExitStatus, u64)> {
+        // SAFETY: it only writes to the two variables passed in.
+        let (status, usage) = unsafe {
             let (mut status, mut usage) = (0, std::mem::zeroed::<libc::rusage>());
             while libc::wait4(pid, &mut status, 0, &mut usage) < 0 {
                 let e = std::io::Error::last_os_error();
@@ -147,13 +180,62 @@ mod system {
             (std::process::ExitStatus::from_raw(status), usage)
         };
         let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
-        Ok(Done {
-            ok: status.success(),
-            status: status.to_string(),
-            stdout,
-            stderr,
-            peak_bytes: usage.ru_maxrss as u64 * unit,
-        })
+        Ok((status, usage.ru_maxrss as u64 * unit))
+    }
+
+    pub fn run(mut command: Command) -> std::io::Result<Done> {
+        let mut child = start(&mut command)?;
+        let pid = child.id() as i32;
+        let (stdout, stderr) = drain(&mut child);
+        // Forgotten before it is reaped, so that `kill_all` never signals a pid the system has given to someone else.
+        has_ended(pid, 0);
+        forget(pid);
+        let (status, peak_bytes) = reap(pid)?;
+        Ok(Done { ok: status.success(), status: status.to_string(), stdout, stderr, peak_bytes })
+    }
+
+    /// How long the processes a program has left behind get to end by themselves.
+    const GRACE: Duration = Duration::from_millis(200);
+
+    pub fn watch(mut command: Command, limit: Duration) -> std::io::Result<Ended> {
+        let begun = Instant::now();
+        let pid = start(&mut command)?.id() as i32;
+        let mut pause = Duration::from_micros(500);
+        let mut late = false;
+        while !has_ended(pid, libc::WNOHANG) {
+            if begun.elapsed() >= limit {
+                late = true;
+                // SAFETY: the group's leader is not reaped yet.
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+                has_ended(pid, 0);
+                break;
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(10));
+        }
+        let reaped = reap(pid);
+        // While any of the group is left, no other process can get its number.
+        // SAFETY: signal 0 only asks whether there are any.
+        let others = || unsafe { libc::killpg(pid, 0) } == 0;
+        let ended = Instant::now();
+        while others() && ended.elapsed() < GRACE && !late {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let left = others();
+        if left {
+            // SAFETY: as above.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+        forget(pid);
+        let (status, peak_bytes) = reaped?;
+        let problem = if late {
+            Some(format!("still running after {} s", limit.as_secs()))
+        } else if !status.success() {
+            Some(status.to_string())
+        } else {
+            left.then(|| "it left processes running".to_string())
+        };
+        Ok(Ended { problem, peak_bytes })
     }
 
     pub fn kill_all() {
@@ -224,6 +306,10 @@ mod system {
         };
         let status = status?;
         Ok(Done { ok: status.success(), status: status.to_string(), stdout, stderr, peak_bytes })
+    }
+
+    pub fn watch(_: Command, _: Duration) -> std::io::Result<Ended> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     pub fn kill_all() {
