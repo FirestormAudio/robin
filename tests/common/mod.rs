@@ -137,6 +137,12 @@ pub fn copy_llvm(to: &Path) {
     let out = Command::new(llvm("clang++")).args(["--no-default-config", "-print-resource-dir"]).output().unwrap();
     let resources = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
     copy(&resources.join("include"), &to.join("lib/clang").join(resources.file_name().unwrap()).join("include"));
+    // Homebrew's has a C++ library of its own.
+    for part in
+        ["lib/c++", "include/c++", "share/libc++"].iter().filter(|p| root != Path::new("/usr") && root.join(p).is_dir())
+    {
+        copy(&root.join(part), &to.join(part));
+    }
     // A release's programs look for their libraries beside them; a distribution's, where the system does.
     if root != Path::new("/usr") {
         for entry in fs::read_dir(root.join("lib")).into_iter().flatten().flatten() {

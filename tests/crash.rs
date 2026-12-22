@@ -79,6 +79,13 @@ fn next_run_clears_a_dead_runs_scratch() {
     let killed = || Some(Space::small()).filter(|s| kill_at(s, 12, Duration::ZERO) && !scratch(s).is_empty());
     let s = (0..50).find_map(|_| killed()).expect("no kill interrupted an action");
     s.build(&["debug"]);
+    // A Mac cannot tie compilers to Robin, so a killed run's go on for a while, and may write as the next run tidies.
+    let mut tries = if cfg!(target_os = "macos") { 40 } else { 0 };
+    while tries > 0 && !scratch(&s).is_empty() {
+        std::thread::sleep(Duration::from_millis(500));
+        s.build(&["debug"]);
+        tries -= 1;
+    }
     assert_eq!(scratch(&s), [""; 0]);
 }
 

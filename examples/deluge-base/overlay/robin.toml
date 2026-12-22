@@ -21,7 +21,8 @@ sysroot = "xcrun"
 command = "std"
 include_first = "{std}/prelude.h"
 module_unit_defines = ["DELUGE_MODULE_UNIT"]
-include_dirs = ["{std}/overlay"]
+# The second is for a Mac, whose library is LLVM's; elsewhere it is not used.
+include_dirs = ["{std}/overlay", "{root}/share/libc++/v1"]
 
 [tool.python]
 find = ["python3", "python"]
