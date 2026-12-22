@@ -7,9 +7,6 @@ description = "A build system for C++23 and C++26 modules"
 license = "GPL-3.0-or-later"
 publish = false
 
-[workspace]
-exclude = ["spikes"]
-
 [dependencies]
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
