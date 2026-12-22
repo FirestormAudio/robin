@@ -158,6 +158,8 @@ pub enum Kind {
     #[default]
     Library,
     Executable,
+    /// A static library that Cargo builds.
+    Cargo,
 }
 
 pub struct Library {
@@ -204,6 +206,11 @@ pub struct Settings {
     pub optimize: Option<Intent>,
     /// How many C++ sources to compile as one. 0 or 1 compiles each by itself.
     pub unity: Option<usize>,
+    /// For Cargo's targets: which package, if it is not named like the target, and how to build it.
+    pub package: Option<String>,
+    pub profile: Option<String>,
+    pub features: Vec<String>,
+    pub target: Option<String>,
     pub public: Public,
     pub files: Map<FileSettings>,
     #[serde(rename = "when")]
@@ -253,6 +260,7 @@ struct RootFile {
     command: Map<Command>,
     library: Map<Settings>,
     executable: Map<Settings>,
+    cargo: Map<Settings>,
 }
 
 #[derive(Default, Deserialize)]
@@ -261,10 +269,11 @@ struct NestedFile {
     command: Map<Command>,
     library: Map<Settings>,
     executable: Map<Settings>,
+    cargo: Map<Settings>,
 }
 
 const NAME: &str = "robin.toml";
-const UNSUPPORTED: [&str; 4] = ["test", "plugin", "cargo", "rule"];
+const UNSUPPORTED: [&str; 3] = ["test", "plugin", "rule"];
 
 /// Loads the workspace at `root`, without any dependencies it would fetch.
 pub fn load(root: &Path) -> Result<Workspace> {
@@ -343,8 +352,8 @@ pub fn load_with(
     let mut commands = BTreeMap::new();
     for manifest in manifests {
         let Manifest { dir, file, text, targets, tree, from } = manifest;
-        let NestedFile { command, library, executable } = targets;
-        for name in command.keys().chain(library.keys()).chain(executable.keys()) {
+        let NestedFile { command, library, executable, cargo } = targets;
+        for name in command.keys().chain(library.keys()).chain(executable.keys()).chain(cargo.keys()) {
             if let Some(other) = owners.insert(name.clone(), file.clone()) {
                 fail!("target `{name}` is declared in both {other} and {file}");
             }
@@ -354,7 +363,7 @@ pub fn load_with(
             command.inputs = trees[tree].expand(&dir, &command.inputs).map_err(at)?;
             commands.insert(name, command);
         }
-        for (kind, targets) in [(Kind::Library, library), (Kind::Executable, executable)] {
+        for (kind, targets) in [(Kind::Library, library), (Kind::Executable, executable), (Kind::Cargo, cargo)] {
             for (name, settings) in targets {
                 let library = Library { kind, dir: dir.clone(), file: file.clone(), fetched: from.is_some(), settings };
                 libraries.insert(name, (library, tree));
@@ -416,6 +425,12 @@ pub fn load_with(
             text: &texts[&library.file],
         };
         ws.finish(&trees[tree], &place, &mut library.settings)?;
+        let settings = &library.settings;
+        for block in std::iter::once(settings).chain(settings.when.iter().map(|(_, s)| s)) {
+            if let Some(field) = block.misplaced(library.kind) {
+                return Err(place.error(format!("`{field}` means nothing here")));
+            }
+        }
         ws.libraries.insert(name, library);
     }
     ws.check_references()?;
@@ -465,7 +480,8 @@ impl<'a> Mentions<'a> {
             self.deps.extend(deps.iter().map(|t| t.as_str()));
         }
         let folders = [&s.include_dirs, &s.system_include_dirs, &s.public.include_dirs, &s.public.system_include_dirs];
-        let flags = [&s.sources, &s.flags, &s.cxx_flags, &s.c_flags, &s.defines, &s.public.defines, &s.link_flags];
+        let flags =
+            [&s.sources, &s.features, &s.flags, &s.cxx_flags, &s.c_flags, &s.defines, &s.public.defines, &s.link_flags];
         for texts in folders.into_iter().chain(flags) {
             self.texts.extend(texts.iter().map(|t| t.as_str()));
         }
@@ -489,12 +505,39 @@ impl<'a> Mentions<'a> {
     }
 }
 
+impl Settings {
+    /// The first setting given that a target of this kind has no use for.
+    fn misplaced(&self, kind: Kind) -> Option<&'static str> {
+        let cargo = [
+            ("package", self.package.is_some()),
+            ("profile", self.profile.is_some()),
+            ("features", !self.features.is_empty()),
+            ("target", self.target.is_some()),
+        ];
+        let sources = [
+            ("sources", !self.sources.is_empty()),
+            ("flags", !self.flags.is_empty()),
+            ("cxx_flags", !self.cxx_flags.is_empty()),
+            ("c_flags", !self.c_flags.is_empty()),
+            ("defines", !self.defines.is_empty()),
+            ("include_dirs", !self.include_dirs.is_empty()),
+            ("system_include_dirs", !self.system_include_dirs.is_empty()),
+            ("optimize", self.optimize.is_some()),
+            ("unity", self.unity.is_some()),
+            ("files", !self.files.is_empty()),
+        ];
+        let misplaced = if kind == Kind::Cargo { &sources[..] } else { &cargo[..] };
+        misplaced.iter().find(|(_, given)| *given).map(|(name, _)| *name)
+    }
+}
+
 impl RootFile {
     fn targets(&mut self) -> NestedFile {
         NestedFile {
             command: std::mem::take(&mut self.command),
             library: std::mem::take(&mut self.library),
             executable: std::mem::take(&mut self.executable),
+            cargo: std::mem::take(&mut self.cargo),
         }
     }
 
@@ -509,7 +552,8 @@ impl RootFile {
         let mut targets: BTreeMap<&str, (&Manifest, &Settings)> = BTreeMap::new();
         let mut commands: BTreeMap<&str, (&Manifest, &Command)> = BTreeMap::new();
         for manifest in manifests.iter().chain(described.values()) {
-            let own = manifest.targets.library.iter().chain(&manifest.targets.executable);
+            let own =
+                manifest.targets.library.iter().chain(&manifest.targets.executable).chain(&manifest.targets.cargo);
             targets.extend(own.map(|(name, settings)| (name.as_str(), (manifest, settings))));
             commands.extend(manifest.targets.command.iter().map(|(name, c)| (name.as_str(), (manifest, c))));
         }
@@ -632,6 +676,7 @@ impl std::fmt::Display for Kind {
         f.write_str(match self {
             Kind::Library => "library",
             Kind::Executable => "executable",
+            Kind::Cargo => "cargo target",
         })
     }
 }
@@ -751,7 +796,7 @@ impl Workspace {
                 let deps = block.deps.iter().chain(&block.private_deps);
                 for dep in deps.chain(&block.compile_deps).chain(&block.link_deps) {
                     known(&self.libraries, "library", dep, file, &what)?;
-                    if self.libraries[dep].kind != Kind::Library {
+                    if self.libraries[dep].kind == Kind::Executable {
                         fail!("{file}: {what}: `{dep}` is an executable, which nothing can depend on");
                     }
                 }

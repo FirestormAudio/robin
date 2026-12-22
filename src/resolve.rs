@@ -60,6 +60,18 @@ pub struct Library {
     pub system_libs: Vec<String>,
     /// How many sources go in a batch, if any do.
     pub unity: Option<usize>,
+    /// How Cargo builds it, if it does.
+    pub cargo: Option<Cargo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cargo {
+    /// Where to run Cargo, relative to the root.
+    pub dir: String,
+    pub package: String,
+    pub profile: String,
+    pub features: Vec<String>,
+    pub target: Option<String>,
 }
 
 /// `{name}` for a command, a tool or `{clang}` is still in the strings here: its value is known only once it has run.
@@ -300,7 +312,21 @@ impl<'a> Active<'a> {
         let list = |pick: fn(&Settings) -> &Vec<String>| -> Result<Vec<String>> {
             self.expand_all(&blocks.iter().flat_map(|b| pick(b)).cloned().collect::<Vec<_>>())
         };
+        let last = |pick: fn(&Settings) -> &Option<String>| -> Result<Option<String>> {
+            blocks.iter().filter_map(|b| pick(b).as_ref()).next_back().map(|text| self.expand(text)).transpose()
+        };
+        let cargo = match library.kind {
+            Kind::Cargo => Some(Cargo {
+                dir: library.dir.clone(),
+                package: last(|b| &b.package)?.unwrap_or(name.into()),
+                profile: last(|b| &b.profile)?.unwrap_or("release".into()),
+                features: list(|b| &b.features)?,
+                target: last(|b| &b.target)?,
+            }),
+            _ => None,
+        };
         Ok(Library {
+            cargo,
             name: name.into(),
             kind: library.kind,
             units,

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+mod cargo;
 mod link;
 
 pub struct Options {
@@ -219,6 +220,7 @@ impl Runner<'_> {
             let turn = match node.action {
                 Action::Archive => self.archive(plan, node, &inputs)?,
                 Action::Link => self.link(plan, node, &inputs)?,
+                Action::Cargo => self.cargo(plan, node)?,
                 _ => self.compile(plan, node, &inputs)?,
             };
             Ok(match turn {

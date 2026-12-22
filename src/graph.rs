@@ -21,6 +21,8 @@ pub enum Action {
     Bmi,
     /// A library's objects in one file.
     Archive,
+    /// A library that Cargo builds.
+    Cargo,
     /// An executable: its own objects, then its libraries, then the objects of `std`.
     Link,
 }
@@ -300,12 +302,29 @@ impl<'a> Planner<'a> {
         for start in 0..self.jobs.len() {
             self.visit(start, &mut state, &mut order, &mut Vec::new())?;
         }
+        let target = |action, name: &str, deps| Node {
+            action,
+            subject: name.into(),
+            library: name.into(),
+            language: Language::Cxx,
+            flags: vec![],
+            context: context(self.toolchain, &[]),
+            scan: None,
+            deps,
+        };
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut archives: HashMap<&str, usize> = HashMap::new();
+        // Cargo comes first, since it may take long and waits for nothing.
+        let wanted = || self.resolved.libraries.iter().filter(|l| wanted.contains(l.name.as_str()));
+        for library in wanted().filter(|l| l.kind == Kind::Cargo) {
+            archives.insert(&library.name, nodes.len());
+            nodes.push(target(Action::Cargo, &library.name, vec![]));
+        }
         let mut place = vec![0; order.len()];
         for (at, job) in order.iter().enumerate() {
-            place[*job] = at;
+            place[*job] = nodes.len() + at;
         }
         let mut jobs: Vec<Option<Job>> = self.jobs.into_iter().map(Some).collect();
-        let mut nodes: Vec<Node> = Vec::new();
         for index in order {
             let job = jobs[index].take().expect("each job is ordered once");
             let mut deps: Vec<usize> = job.imports.iter().map(|(_, i)| place[*i]).collect();
@@ -323,12 +342,12 @@ impl<'a> Planner<'a> {
             });
         }
         // Dependencies come first, so a program's libraries are known by then.
-        let mut archives: HashMap<&str, usize> = HashMap::new();
-        for library in self.resolved.libraries.iter().filter(|l| wanted.contains(l.name.as_str())) {
+        for library in wanted() {
             // In the order the library lists its sources.
             let object = |unit: &'a Unit| self.index.get(&(unit.library.as_str(), unit.source.as_str(), None));
             let mut deps: Vec<usize> = library.units.iter().filter_map(object).map(|job| place[*job]).collect();
             let action = match library.kind {
+                Kind::Cargo => continue,
                 Kind::Library if deps.is_empty() => continue,
                 Kind::Library => Action::Archive,
                 Kind::Executable => {
@@ -343,16 +362,7 @@ impl<'a> Planner<'a> {
                 }
             };
             archives.insert(&library.name, nodes.len());
-            nodes.push(Node {
-                action,
-                subject: library.name.clone(),
-                library: library.name.clone(),
-                language: Language::Cxx,
-                flags: vec![],
-                context: context(self.toolchain, &[]),
-                scan: None,
-                deps,
-            });
+            nodes.push(target(action, &library.name, deps));
         }
         Ok(nodes)
     }
@@ -484,6 +494,7 @@ mod tests {
                 Action::Bmi => format!("bmi {} {}", n.subject, n.flags.join(" ")),
                 Action::Archive => format!("archive {}", n.subject),
                 Action::Link => format!("link {}", n.subject),
+                Action::Cargo => format!("cargo {}", n.subject),
             })
             .collect();
         all.sort();

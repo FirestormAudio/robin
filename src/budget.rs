@@ -124,6 +124,11 @@ impl<'a> Budget<'a> {
         .map(|taken| taken.then_some(Slot { budget: self, id }))
     }
 
+    /// How many cores all builds share.
+    pub fn cores(&self) -> usize {
+        self.limits.cores
+    }
+
     /// The cores and bytes in use, by every process.
     pub fn in_use(&self) -> Result<(usize, u64)> {
         self.change(|entries| {

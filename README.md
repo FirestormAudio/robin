@@ -101,6 +101,23 @@ which Git ignores.
 `unity = 8` in a library or preset compiles its C++ sources eight at a time, in their listed order. Module units and
 sources with settings of their own under `files` are still compiled one by one.
 
+## Rust
+
+Robin runs Cargo for the Rust parts of a program. The package must be a static library:
+
+```toml
+# parser/robin.toml, beside the package's Cargo.toml
+[cargo.parser]
+package = "my-parser"                  # if it is not named like the target
+profile = "release"                    # the default
+features = ["simd"]
+system_libs = ["pthread", "dl", "m"]   # what Rust's standard library needs on Linux
+public.include_dirs = ["include"]      # its C headers
+```
+
+A library or executable lists it in `deps` like any other. Cargo decides whether there is anything to compile, and
+programs are linked again only if the library has changed. Robin's cache does not hold the results of Cargo.
+
 ## Dependencies
 
 Robin can fetch code from elsewhere, pinned by its contents:
@@ -145,7 +162,8 @@ folder whenever no build is running.
 
 - Libraries are static. Robin does not link shared libraries.
 - Linking needs `ld.lld` beside Clang, except on macOS, where Robin uses the system's linker.
-- Rust sources are not supported.
+- Two Cargo targets in one program can clash, since each holds a copy of Rust's standard library. One package that
+  uses both avoids that.
 - Flags that read more flags from a file (`@file` and `--config`) are refused.
 - Changing a generated header recompiles every source that has the header's folder on its include path.
 
