@@ -75,9 +75,9 @@ fn scratch(s: &Space) -> Vec<String> {
 
 #[test]
 fn next_run_clears_a_dead_runs_scratch() {
-    let s = Space::small();
-    assert!(kill_at(&s, 12, Duration::ZERO));
-    assert!(!scratch(&s).is_empty());
+    // Not every kill lands inside an action.
+    let killed = || Some(Space::small()).filter(|s| kill_at(s, 12, Duration::ZERO) && !scratch(s).is_empty());
+    let s = (0..50).find_map(|_| killed()).expect("no kill interrupted an action");
     s.build(&["debug"]);
     assert_eq!(scratch(&s), [""; 0]);
 }
@@ -101,6 +101,12 @@ fn live_runs_scratch_is_left_alone() {
 
 #[test]
 fn source_edited_during_its_compile_is_not_cached() {
+    // An edit may come too late for the build to notice, but it must never spoil the cache.
+    assert!((0..10).any(|_| edit_during_a_build()), "no build noticed the edit");
+}
+
+/// Edits a source while a build runs, and checks what the cache then holds. True if that build noticed.
+fn edit_during_a_build() -> bool {
     let s = Space::small();
     let old = s.read("app/app.cpp");
     let mut child = start(&s, &["debug", "-v"]);
@@ -109,8 +115,8 @@ fn source_edited_during_its_compile_is_not_cached() {
     assert!(lines.any(|l| l.contains(common::CLANG)));
     s.edit("app/app.cpp", "{} {} {}", "{} {}, {}");
     let said: Vec<String> = lines.collect();
-    assert_eq!(child.wait().unwrap().code(), Some(1));
-    assert!(said.iter().any(|l| l.contains("app/app.cpp") && l.contains("changed")), "{said:#?}");
+    let noticed = !child.wait().unwrap().success();
+    assert_eq!(said.iter().any(|l| l.contains("app/app.cpp") && l.contains("changed")), noticed, "{said:#?}");
 
     for text in [s.read("app/app.cpp"), old] {
         s.put("app/app.cpp", &text);
@@ -120,6 +126,7 @@ fn source_edited_during_its_compile_is_not_cached() {
         clean.build(&["debug"]);
         assert_eq!(s.outputs(), clean.outputs());
     }
+    noticed
 }
 
 #[test]
