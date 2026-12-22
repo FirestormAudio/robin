@@ -1,6 +1,6 @@
 //! Turns the manifests and a build name into compile units with their flags.
 use crate::manifest::{Command, Intent, Kind, Lto, Public, Settings, Std, When, Workspace, glob};
-use crate::{Error, Result, fail, files};
+use crate::{Error, Result, fail, fetch, files};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a source is written in.
@@ -384,6 +384,9 @@ impl<'a> Active<'a> {
             }
             if name == "root" || self.ws.toolchains[self.toolchain].links.contains_key(name) {
                 return Some(link(self.toolchain, name));
+            }
+            if self.ws.fetches.contains(name) {
+                return Some(fetch::folder(name));
             }
             let later =
                 self.ws.commands.contains_key(name) || self.ws.tools.contains_key(name) || BUILT_IN.contains(&name);

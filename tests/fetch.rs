@@ -1,0 +1,274 @@
+//! Dependencies that are fetched. Everything here comes from this disk.
+mod common;
+use common::{Space, stderr};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn run(program: &str, args: &[&str], dir: &Path) -> String {
+    let mut command = Command::new(program);
+    command.args(args).current_dir(dir).env("GIT_CONFIG_GLOBAL", dir.join("none")).env("GIT_CONFIG_NOSYSTEM", "1");
+    for who in ["AUTHOR", "COMMITTER"] {
+        command.env(format!("GIT_{who}_NAME"), "t").env(format!("GIT_{who}_EMAIL"), "t@example.com");
+    }
+    let out = command.output().unwrap();
+    assert!(out.status.success(), "{program} {args:?}: {}", stderr(&out));
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn write(dir: &Path, files: &[(&str, &str)]) {
+    for (name, text) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+const LIBRARY: [(&str, &str); 3] = [
+    ("include/dep.h", "#pragma once\nint dep();\n"),
+    ("src/dep.cpp", "#include \"dep.h\"\nint dep() { return 7; }\n"),
+    ("docs/.hidden/notes.txt", "not code\n"),
+];
+const MANIFEST: &str = "[library.dep]\nsources = [\"src/*.cpp\"]\npublic.include_dirs = [\"include\"]\n";
+
+/// A repository with a small library, its folder and its commit.
+fn repository(s: &Space) -> (PathBuf, String) {
+    let dir = s.dir.path().join("dep.git");
+    write(&dir, &LIBRARY);
+    run("git", &["init", "-q", "-b", "main"], &dir);
+    run("git", &["add", "."], &dir);
+    run("git", &["commit", "-q", "-m", "one"], &dir);
+    let commit = run("git", &["rev-parse", "HEAD"], &dir);
+    (dir, commit)
+}
+
+/// The fixture, whose `app` uses the library that `fetch` says how to get.
+fn user(s: &Space, fetch: &str) {
+    s.put("robin.toml", &format!("{}\n[fetch.dep]\nmanifest = \"deps/dep.toml\"\n{fetch}\n", s.read("robin.toml")));
+    s.put("deps/dep.toml", MANIFEST);
+    s.edit("app/robin.toml", "deps = [\"text\"]", "deps = [\"text\", \"dep\"]");
+    s.put("app/other.cpp", "#include <dep.h>\nint other() { return dep(); }\n");
+}
+
+fn git(dir: &Path, commit: &str) -> String {
+    format!("git = {:?}\ncommit = \"{commit}\"", dir.display().to_string())
+}
+
+fn from_git() -> (Space, PathBuf) {
+    let s = Space::small();
+    let (dir, commit) = repository(&s);
+    user(&s, &git(&dir, &commit));
+    (s, dir)
+}
+
+/// Robin has its programs' names from PATH, so another `git` or `curl` can stand in for the real one.
+fn failure(s: &Space, args: &[&str]) -> String {
+    let out = s.try_build(args);
+    assert!(!out.status.success(), "it built");
+    stderr(&out)
+}
+
+#[test]
+fn builds_a_fetched_library() {
+    let (s, _) = from_git();
+    s.build(&["debug"]);
+    assert_eq!(s.read(".robin/fetch/dep/docs/.hidden/notes.txt"), "not code\n");
+    let again = s.build(&["debug"]);
+    assert_eq!((again.list(), again.scans), (vec![], 0));
+    // Only what was asked for is put out.
+    assert!(!s.outputs().contains_key("debug/libdep.a"));
+    assert_eq!(s.build(&["debug:dep"]).list(), ["archive dep", "compile .robin/fetch/dep/src/dep.cpp"]);
+    assert!(s.outputs().contains_key("debug/libdep.a"));
+}
+
+#[test]
+fn its_own_manifest_is_used_if_none_is_given() {
+    let s = Space::small();
+    let dir = s.dir.path().join("dep.git");
+    write(&dir, &[("robin.toml", MANIFEST)]);
+    let (dir, commit) = repository(&s);
+    user(&s, &git(&dir, &commit));
+    s.edit("robin.toml", "manifest = \"deps/dep.toml\"\n", "");
+    s.build(&["debug"]);
+}
+
+#[test]
+fn a_placeholder_names_its_folder() {
+    let (s, _) = from_git();
+    s.edit("app/robin.toml", ", \"dep\"]", "]\ninclude_dirs = [\"{dep}/include\"]");
+    s.build(&["debug"]);
+}
+
+#[test]
+fn branch_name_is_refused() {
+    let s = Space::small();
+    let (dir, commit) = repository(&s);
+    for name in ["main", &commit[..12]] {
+        let s = Space::small();
+        user(&s, &git(&dir, name));
+        let out = s.try_build(&["debug"]);
+        assert!(out.status.code() == Some(2) && stderr(&out).contains("full commit"), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn unused_dependencies_are_not_fetched() {
+    let (s, dir) = from_git();
+    std::fs::remove_dir_all(dir).unwrap();
+    for described in [true, false] {
+        if !described {
+            s.edit("robin.toml", "manifest = \"deps/dep.toml\"\n", "");
+        }
+        s.build(&["debug:text"]);
+        assert!(!s.root.join(".robin/fetch").exists());
+        assert!(failure(&s, &["debug:app"]).contains("cannot fetch `dep`"));
+    }
+}
+
+#[test]
+fn a_program_links_a_fetched_library() {
+    let (s, _) = from_git();
+    s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\ndeps = [\"dep\"]\n");
+    s.put("prog/main.cpp", "#include <dep.h>\nint main() { return dep() - 7; }\n");
+    // A program for Windows itself is beyond Robin.
+    if cfg!(unix) {
+        s.build(&["debug:prog"]);
+        assert!(Command::new(s.root.join(".robin/out/debug/prog")).status().unwrap().success());
+    }
+}
+
+#[test]
+fn second_build_needs_no_network() {
+    let (s, dir) = from_git();
+    s.build(&["debug"]);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(s.root.join(".robin")).unwrap();
+    let again = s.build(&["debug"]);
+    assert_eq!((again.list(), again.scans), (vec![], 0));
+}
+
+#[test]
+fn edited_copy_is_restored() {
+    let (s, _) = from_git();
+    s.build(&["debug"]);
+    s.edit(".robin/fetch/dep/src/dep.cpp", "7", "8");
+    s.put(".robin/fetch/dep/src/more.cpp", "#error not theirs\n");
+    std::fs::remove_file(s.root.join(".robin/fetch/dep/include/dep.h")).unwrap();
+    assert_eq!(s.build(&["debug"]).list(), Vec::<String>::new());
+    assert!(s.read(".robin/fetch/dep/src/dep.cpp").contains('7'));
+    assert!(!s.root.join(".robin/fetch/dep/src/more.cpp").exists());
+}
+
+/// One file of an archive: its name as it is in there, and its contents, or what it links to.
+enum Entry<'a> {
+    File(&'a str, &'a str),
+    Link(&'a str, &'a str),
+}
+
+fn archive(entries: &[Entry]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    for entry in entries {
+        let (Entry::File(name, text) | Entry::Link(name, text)) = entry;
+        let mut header = tar::Header::new_gnu();
+        // The crate itself refuses to write some of these names.
+        header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_mode(0o644);
+        match entry {
+            Entry::File(..) => {
+                header.set_size(text.len() as u64);
+                header.set_cksum();
+                tar.append(&header, text.as_bytes()).unwrap();
+            }
+            Entry::Link(..) => {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_link_name(text).unwrap();
+                header.set_cksum();
+                tar.append(&header, &[][..]).unwrap();
+            }
+        }
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_archive(entries: &[Entry]) -> Space {
+    let s = Space::small();
+    let bytes = archive(entries);
+    let file = s.dir.path().join("dep.tar.gz");
+    std::fs::write(&file, &bytes).unwrap();
+    user(&s, &format!("url = \"{}\"\nsha256 = \"{}\"", url(&file), sha256(&bytes)));
+    s
+}
+
+fn url(file: &Path) -> String {
+    let path = file.display().to_string().replace('\\', "/");
+    format!("file://{}{path}", if path.starts_with('/') { "" } else { "/" })
+}
+
+fn good() -> Vec<Entry<'static>> {
+    vec![
+        Entry::File("dep-1.0/include/dep.h", LIBRARY[0].1),
+        Entry::File("dep-1.0/real/dep.cpp", LIBRARY[1].1),
+        Entry::Link("dep-1.0/src", "real"),
+    ]
+}
+
+#[test]
+fn builds_from_an_archive() {
+    let s = from_archive(&good());
+    assert_eq!(s.build(&["debug:dep"]).list(), ["archive dep", "compile .robin/fetch/dep/src/dep.cpp"]);
+}
+
+#[test]
+fn wrong_hash_is_refused() {
+    let s = from_archive(&good());
+    let text = s.read("robin.toml");
+    let at = text.find("sha256 = \"").unwrap() + 10;
+    let real = &text[at..at + 64];
+    let wrong = "0".repeat(64);
+    s.put("robin.toml", &text.replace(real, &wrong));
+    let said = failure(&s, &["debug"]);
+    assert!(said.contains(real) && said.contains(&wrong) && said.contains("dep"), "{said}");
+    assert!(!s.root.join(".robin/fetch/dep").exists());
+}
+
+#[test]
+fn archive_cannot_write_outside_its_folder() {
+    for bad in [
+        Entry::File("dep-1.0/../../../../escaped.txt", "x"),
+        Entry::File("/tmp/robin-escaped.txt", "x"),
+        Entry::Link("dep-1.0/link", "../../../../../secret"),
+        Entry::Link("dep-1.0/link", "/etc/passwd"),
+    ] {
+        let mut entries = good();
+        entries.push(bad);
+        let s = from_archive(&entries);
+        let said = failure(&s, &["debug"]);
+        assert!(said.contains("outside"), "{said}");
+        assert!(!s.dir.path().join("escaped.txt").exists() && !s.root.join("escaped.txt").exists());
+        assert!(!Path::new("/tmp/robin-escaped.txt").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_fetch_is_not_used() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = from_archive(&good());
+    // A `curl` that writes half of the file and then loses the connection.
+    let bin = s.dir.path().join("bin");
+    write(
+        &bin,
+        &[("curl", "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\necho half > \"$2\"\necho lost >&2\nexit 56\n")],
+    );
+    std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = s.command(&["debug"]).env("PATH", path).output().unwrap();
+    assert!(out.status.code() == Some(1) && stderr(&out).contains("lost"), "{}", stderr(&out));
+    assert!(!s.root.join(".robin/fetch/dep").exists());
+    s.build(&["debug"]);
+}

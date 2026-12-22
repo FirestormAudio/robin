@@ -150,7 +150,7 @@ const SETTLED: Duration = Duration::from_secs(2);
 /// How far the clock behind timestamps may lag the one programs read.
 const COARSE: Duration = Duration::from_millis(20);
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Known {
     stat: Stat,
     hash: Hash,
@@ -302,8 +302,8 @@ impl Files {
         all.iter().filter(|f| dirs.iter().any(|d| inside(f, d).is_some())).cloned().collect()
     }
 
-    /// Remembers this run's hashes for the next one, except those of files too new to trust.
-    /// Keeps what is known for the next run. `aside` is a path for the unfinished file.
+    /// Remembers this run's hashes for the next one, except those of files too new to trust. `aside` is a path for the
+    /// unfinished file.
     pub fn save(&self, aside: &Path) -> Result<()> {
         let mut all = self.before.clone();
         for (path, known) in self.now.lock().unwrap().iter() {
@@ -313,6 +313,9 @@ impl Files {
                 all.remove(path)
             };
         }
+        if all == self.before {
+            return Ok(());
+        }
         let text = serde_json::to_vec(&all).map_err(|e| crate::Error(e.to_string()))?;
         crate::cache::write_whole(&self.root.join(STATE), &text, aside)
     }
@@ -321,6 +324,22 @@ impl Files {
     fn remembered(&self) -> Vec<String> {
         self.before.keys().cloned().collect()
     }
+}
+
+/// Lets a file be run, where the system asks for that.
+pub fn make_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let failed = |e| crate::Error(format!("cannot make {} executable: {e}", path.display()));
+        let mut mode = std::fs::metadata(path).map_err(failed)?.permissions();
+        if mode.mode() & 0o111 == 0 {
+            mode.set_mode(mode.mode() | 0o755);
+            std::fs::set_permissions(path, mode).map_err(failed)?;
+        }
+    }
+    let _ = path;
+    Ok(())
 }
 
 /// The last part of a path.

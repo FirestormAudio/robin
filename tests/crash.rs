@@ -186,9 +186,15 @@ fn ctrl_c_exits_promptly_and_leaves_no_children() {
     let status = child.wait().unwrap();
     assert!(pressed.elapsed() < Duration::from_secs(2), "{:?}", pressed.elapsed());
     assert_eq!(status.code(), Some(130));
-    std::thread::sleep(Duration::from_millis(50));
-    for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        assert_ne!(fs::read_link(process.path().join("cwd")).unwrap_or_default(), s.root);
+    // A killed process takes a moment to go, and longer on a busy machine.
+    let left = || {
+        let all = fs::read_dir("/proc").into_iter().flatten().flatten();
+        all.filter(|p| fs::read_link(p.path().join("cwd")).is_ok_and(|dir| dir == s.root)).count()
+    };
+    let killed = std::time::Instant::now();
+    while left() > 0 {
+        assert!(killed.elapsed() < Duration::from_secs(1), "{} still run", left());
+        std::thread::sleep(Duration::from_millis(10));
     }
     s.build(&["debug"]);
 }

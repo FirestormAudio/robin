@@ -1,8 +1,10 @@
 //! The command line.
+use crate::cache::Cache;
 use crate::exec::{self, Options, Request};
+use crate::fetch::Fetcher;
 use crate::{Error, Result, budget, fail, manifest, resolve};
 use clap::{Parser, Subcommand};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -50,13 +52,6 @@ struct BuildArgs {
 /// 0 is success, 1 a failed build, and 2 a mistake in the request or the manifests.
 pub fn main() -> ExitCode {
     let Command::Build(args) = Cli::parse().command;
-    let ready = match prepare(&args) {
-        Ok(ready) => ready,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(2);
-        }
-    };
     // What it leaves behind is a dead run's, which the next one clears.
     let stop = ctrlc::set_handler(|| {
         crate::process::kill_all();
@@ -66,20 +61,41 @@ pub fn main() -> ExitCode {
     if let Err(e) = stop {
         eprintln!("warning: cannot handle Ctrl-C: {e}");
     }
-    match build(&args, ready) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        }
-    }
+    let code = match prepare(&args) {
+        Ok(ready) => match build(&args, ready) {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => return ExitCode::from(1),
+            Err(e) => (e, 1),
+        },
+        Err(e) => e,
+    };
+    eprintln!("error: {}", code.0);
+    ExitCode::from(code.1)
 }
 
 type Ready = (manifest::Workspace, Vec<Request>, budget::Limits);
 
-fn prepare(args: &BuildArgs) -> Result<Ready> {
-    let ws = manifest::load(&args.directory)?;
+/// An error comes with the exit code it calls for.
+fn prepare(args: &BuildArgs) -> std::result::Result<Ready, (Error, u8)> {
+    let mistake = |e| (e, 2);
+    let root = manifest::open(&args.directory).map_err(mistake)?;
+    let cache = Cache::open(&cache_folder().map_err(mistake)?).map_err(|e| (e, 1))?;
+    let fetcher = Fetcher::new(&root, &cache);
+    let targets: Option<BTreeSet<String>> =
+        args.requests.iter().map(|r| Some(r.split_once(':')?.1.to_string())).collect();
+    let (mut fetched, mut failed) = (false, false);
+    let ws = manifest::load_with(&root, targets.as_ref(), &mut |name, what| {
+        fetched = true;
+        fetcher.fetch(name, what).inspect_err(|_| failed = true)
+    });
+    let ws = ws.map_err(|e| (e, if failed { 1 } else { 2 }))?;
+    if fetched {
+        fetcher.save().map_err(|e| (e, 1))?;
+    }
+    requests(args, ws).map_err(mistake)
+}
+
+fn requests(args: &BuildArgs, ws: manifest::Workspace) -> Result<Ready> {
     let mut options = BTreeMap::new();
     for option in &args.options {
         let Some((name, value)) = option.split_once('=') else {
@@ -109,8 +125,15 @@ fn prepare(args: &BuildArgs) -> Result<Ready> {
         }
     }
     let mut requests = Vec::new();
+    // All of a build is all of the workspace's own.
+    let own = || ws.libraries.iter().filter(|(_, l)| !l.fetched).map(|(name, _)| name.clone()).collect();
+    let has_others = ws.libraries.values().any(|l| l.fetched);
     for (build, targets, all) in builds {
-        let targets = if all { vec![] } else { targets };
+        let targets = match (all, has_others) {
+            (true, true) => own(),
+            (true, false) => vec![],
+            (false, _) => targets,
+        };
         requests.push(Request { resolved: resolve::resolve(&ws, build, &options)?, targets });
     }
     Ok((ws, requests, budget::limits()?))

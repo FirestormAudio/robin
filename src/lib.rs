@@ -2,6 +2,7 @@ pub mod budget;
 pub mod cache;
 pub mod cli;
 pub mod exec;
+pub mod fetch;
 pub mod files;
 pub mod graph;
 pub mod manifest;

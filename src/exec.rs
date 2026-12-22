@@ -4,7 +4,7 @@ use crate::cache::{Cache, Kind};
 use crate::files::{self, Files, Hash};
 use crate::graph::{self, Action, Node, Wanted};
 use crate::manifest::Workspace;
-use crate::process::{Cmd, Done, run};
+use crate::process::{Cmd, Done, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, is_module_unit, parse_depfile};
 use crate::toolchain::{self, Toolchain};
@@ -707,6 +707,7 @@ impl Runner<'_> {
 /// An archive member's name: the source's path, so that files with the same name can be told apart.
 fn member(source: &str) -> String {
     // Without the changing part of a generated file's path.
+    let source = source.strip_prefix(".robin/fetch/").unwrap_or(source);
     let source = source.strip_prefix(".robin/gen/").and_then(|s| Some(s.split_once('/')?.1)).unwrap_or(source);
     source.replace(['/', ':'], "__")
 }
@@ -921,14 +922,8 @@ fn within(root: &Path, path: &str) -> String {
 }
 
 fn find_tool(tool: &str, names: &[String]) -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for name in names {
-        for folder in std::env::split_paths(&path) {
-            let file = folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-            if file.is_file() {
-                return std::path::absolute(file).map_err(|e| Error(e.to_string()));
-            }
-        }
+    if let Some(found) = names.iter().find_map(|name| find_program(name)) {
+        return Ok(found);
     }
     fail!("no program for `{{{tool}}}` on PATH (looked for {})", names.join(", "))
 }

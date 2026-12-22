@@ -10,13 +10,13 @@ impl Runner<'_> {
         let name = &node.subject;
         let (linker, linker_id) = plan.linker.as_ref().expect("found if anything is linked");
         // Named by their contents, so that no other build changes them, and the same in every checkout.
-        let mut files = Vec::new();
+        let mut objects = Vec::new();
         for input in inputs {
             let (blob, ending) = match (input.archive, input.object) {
                 (Some(archive), _) => (archive, "a"),
                 (None, object) => (object.expect("a link's inputs are objects and archives"), "o"),
             };
-            files.push((blob, format!(".robin/link/{blob}.{ending}")));
+            objects.push((blob, format!(".robin/link/{blob}.{ending}")));
         }
         let program = plan.resolved.library(name);
         let parts: Vec<_> = std::iter::once(program).chain(plan.resolved.linked(name)).collect();
@@ -28,7 +28,7 @@ impl Runner<'_> {
         args.extend(plan.resolved.link_flags.iter().cloned());
         args.extend(parts.iter().flat_map(|p| &p.link_flags).cloned());
         let flags = args.clone();
-        args.extend(files.iter().map(|(_, path)| path.clone()));
+        args.extend(objects.iter().map(|(_, path)| path.clone()));
         args.extend(parts.iter().flat_map(|p| &p.system_libs).map(|l| format!("-l{l}")));
 
         let mut key = Key::new("link 1");
@@ -40,7 +40,7 @@ impl Runner<'_> {
         let what = format!("link {name}");
         let known = || self.recorded(key, &what);
         let run = || {
-            for (blob, path) in &files {
+            for (blob, path) in &objects {
                 self.place(*blob, path)?;
             }
             let mut tries = 0;
@@ -115,18 +115,7 @@ impl Runner<'_> {
 
     fn place_program(&self, blob: Hash, path: &str) -> Result<()> {
         self.place(blob, path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let file = self.ws.root.join(path);
-            let failed = |e| Error(format!("cannot make {path} executable: {e}"));
-            let mut mode = std::fs::metadata(&file).map_err(failed)?.permissions();
-            if mode.mode() & 0o111 == 0 {
-                mode.set_mode(mode.mode() | 0o755);
-                std::fs::set_permissions(&file, mode).map_err(failed)?;
-            }
-        }
-        Ok(())
+        files::make_executable(&self.ws.root.join(path))
     }
 }
 

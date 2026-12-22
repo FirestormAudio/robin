@@ -31,6 +31,13 @@ pub struct Done {
 /// The longest command line passed directly; Windows allows 32,767 characters.
 const LONGEST: usize = 30_000;
 
+/// Where PATH has the program `name`.
+pub fn find_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let places = std::env::split_paths(&path).map(|f| f.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)));
+    places.filter(|file| file.is_file()).find_map(|file| std::path::absolute(file).ok())
+}
+
 /// Runs `cmd` to the end. A long argument list goes through a file in `response_dir`.
 pub fn run(cmd: &Cmd, response_dir: &Path) -> Result<Done> {
     let mut command = Command::new(cmd.cwd.join(&cmd.program));
