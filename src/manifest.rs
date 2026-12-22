@@ -1,5 +1,5 @@
 //! `robin.toml`: its types, and loading every one in a workspace.
-use crate::rules::{Rule, Rules, Type};
+use crate::rules::{Call, Rule, Rules, Type};
 use crate::{Error, Result, fail, fetch, files};
 use globset::GlobBuilder;
 use serde::Deserialize;
@@ -342,12 +342,13 @@ pub fn load_with(
         manifests.push(Manifest { dir: dir.clone(), file, text, targets, tree: 0, from: None });
     }
     // Without rule files there is no need to start the interpreter.
-    let rules = if top.rules.is_empty() { None } else { Some(Rules::load(&root, &top.rules)?) };
+    let mut rules = if top.rules.is_empty() { None } else { Some(Rules::load(&root, &top.rules)?) };
     for (dir, file, instance) in instances {
-        let Some((rules, rule)) = rules.as_ref().and_then(|r| Some((r, r.all.get(&instance.kind)?))) else {
+        let known = rules.as_mut().and_then(|r| Some((r.all.get(&instance.kind)?.clone(), r)));
+        let Some((rule, rules)) = known else {
             fail!("{}", no_rule(&file, &instance));
         };
-        manifests.push(top.made(&root, &trees[0], (&dir, &file), instance, rules, rule)?);
+        manifests.push(top.made(&root, &trees[0], (&dir, &file), instance, rules, &rule)?);
     }
     // The manifests that say what is in a dependency can be read before it is there.
     let mut described = BTreeMap::new();
@@ -611,7 +612,7 @@ impl RootFile {
         tree: &Tree,
         (dir, file): (&str, &str),
         instance: Instance,
-        rules: &Rules,
+        rules: &mut Rules,
         rule: &Rule,
     ) -> Result<Manifest> {
         let Instance { kind, name, line, attributes } = instance;
@@ -635,15 +636,16 @@ impl RootFile {
         let is_option = |key: &String| rule.attributes[key].kind == Type::Option;
         let options = values.keys().filter(|key| is_option(key)).cloned().collect();
         let at = |e: Error| Error(format!("{file}: {what}: {e}"));
-        let made = rules.call(rule, &name, dir, values, options).map_err(at)?;
-        for (path, text) in made.files.into_inner() {
+        let call = Call { rule: kind, name, folder: dir.into(), attributes: values, options };
+        let made = rules.call(&call).map_err(at)?;
+        for (path, text) in made.files {
             let path = root.join(path);
             if !std::fs::read(&path).is_ok_and(|there| there == text.as_bytes()) {
                 let aside = path.with_added_extension(std::process::id().to_string());
                 crate::cache::write_whole(&path, text.as_bytes(), &aside).map_err(at)?;
             }
         }
-        let text = toml::to_string(&made.targets.into_inner()).map_err(|e| at(Error(e.to_string())))?;
+        let text = toml::to_string(&made.targets).map_err(|e| at(Error(e.to_string())))?;
         let targets = toml::from_str(&text).map_err(|e| at(Error(e.message().to_string())))?;
         // Its paths are from the root, whatever folder the robin.toml is in.
         Ok(Manifest { dir: String::new(), file: format!("{file} ({what})"), text, targets, tree: 0, from: None })

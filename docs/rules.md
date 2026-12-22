@@ -36,8 +36,7 @@ checks = rule(
 ```
 
 The `robin.toml` in the workspace's root names the file, above all its tables. Any `robin.toml` of the workspace can
-then
-use the rule like a kind of target:
+then use the rule like a kind of target:
 
 ```toml
 # robin.toml
@@ -57,9 +56,8 @@ Defines a rule. Its name is that of the variable it is assigned to.
 
 - `implementation` is a function that takes one argument, `ctx`.
 - `attrs` has the rule's attributes.
-- `must_be_claimed` has patterns of files. It is an error if a file in the workspace matches one and is not a source
-  of any
-  target.
+- `must_be_claimed` has patterns of files. It is an error if a file in the workspace matches one and is not a source of
+  any target.
 
 ## Attributes
 
@@ -106,7 +104,7 @@ it.
   with `ctx.run`; Robin runs it when it is needed.
 - `load("other.star", "name")` takes a name from another rule file. The path starts from the folder of the file that has
   the `load`.
-- Each target's rule may take 5 million steps, where a step is a call or a round of a loop. Robin stops a rule that
-  takes
-  more. A rule that uses a lot of memory is stopped too, but not always in time.
+- Each rule file, and each target that a rule makes, may take 5 million steps, where a step is a call or a round of a
+  loop, and 20 seconds. All of them together may use 1 GB of memory. Robin stops what goes beyond that and fails the
+  build.
 - Dependencies that Robin fetches cannot use rules.

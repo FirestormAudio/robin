@@ -245,3 +245,42 @@ checks = rule(implementation = _checks, attrs = {"sources": attr.sources()}, mus
     s.put("elsewhere/robin.toml", "[library.other]\nwhen.debug.sources = [\"b_check.cpp\"]\n");
     s.build(&["debug:lib"]);
 }
+
+#[test]
+fn a_rule_file_from_outside_is_refused() {
+    let s = table();
+    let outside = s.dir.path().join("outside.star");
+    std::fs::write(&outside, "SECRET = \"x\"\n").unwrap();
+    let outside = outside.to_str().unwrap().replace('\\', "/");
+    let text = s.read("rules/x.star");
+    for path in [outside.as_str(), "{root}/x.star"] {
+        s.put("rules/x.star", &format!("load(\"{path}\", \"SECRET\")\n{text}"));
+        let said = fails(&s, &["debug:words"]);
+        assert!(said.contains("is outside the workspace"), "{said}");
+        s.put("rules/x.star", &text);
+        s.edit("robin.toml", "rules = [\"rules/x.star\"]", &format!("rules = [\"{path}\"]"));
+        let said = fails(&s, &["debug:words"]);
+        assert!(said.contains("is outside the workspace"), "{said}");
+        s.edit("robin.toml", &format!("rules = [\"{path}\"]"), "rules = [\"rules/x.star\"]");
+    }
+}
+
+/// These fail at their first allocation, so they never use the memory they ask for.
+#[test]
+fn a_rule_cannot_ask_for_all_memory() {
+    // The second is worked out as the file is loaded.
+    for (greedy, place) in [("ctx.name * 400000000", "table `words`"), ("\"x\" * 2000000000", "rules/x.star")] {
+        let s = table();
+        s.edit("rules/x.star", "    lines = [", &format!("    big = {greedy}\n    lines = ["));
+        let said = fails(&s, &["debug:words"]);
+        assert!(said.contains(place) && said.contains("memory"), "{said}");
+    }
+}
+
+#[test]
+fn a_limit_hit_in_a_file_names_the_file() {
+    let s = table();
+    s.put("rules/x.star", &format!("x = [i for i in range(1000000000) if i < 0]\n{TABLE}"));
+    let said = fails(&s, &["debug:words"]);
+    assert!(said.contains("rules/x.star"), "{said}");
+}
