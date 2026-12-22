@@ -29,6 +29,13 @@ struct Item {
     executable: bool,
 }
 
+/// How many seconds a server may stay silent.
+fn patience() -> Result<u32> {
+    let Some(set) = std::env::var_os("ROBIN_FETCH_TIMEOUT") else { return Ok(60) };
+    let seconds = set.to_str().and_then(|text| text.parse().ok()).filter(|seconds| *seconds > 0);
+    seconds.ok_or_else(|| Error("ROBIN_FETCH_TIMEOUT must be a number of seconds".into()))
+}
+
 /// Every file by its path.
 type Tree = BTreeMap<String, Item>;
 
@@ -53,8 +60,13 @@ impl<'a> Fetcher<'a> {
             let known = self.cache.get::<Tree>(Kind::Actions, key);
             known.map_or(Ok(false), |tree| self.place(name, &tree))
         };
+        let mut waiting = false;
         while !place()? {
             let Some(_claim) = claims.try_claim(key)? else {
+                if !waiting {
+                    eprintln!("waiting for another Robin to fetch {name}");
+                    waiting = true;
+                }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             };
@@ -86,6 +98,8 @@ impl<'a> Fetcher<'a> {
         let file = scratch.join("archive");
         let args = ["-fsSL", "--retry", "2", "--proto", "=https,http,file", "--proto-redir", "=https,http", "-o"];
         let mut args: Vec<String> = args.map(String::from).into();
+        let limits = [("--connect-timeout", patience()?), ("--speed-limit", 1), ("--speed-time", patience()?)];
+        args.splice(0..0, limits.into_iter().flat_map(|(name, value)| [name.to_string(), value.to_string()]));
         args.extend([file.display().to_string(), "--url".into(), url.clone()]);
         let done = self.run("curl", args, scratch)?;
         if !done.ok {
@@ -100,9 +114,21 @@ impl<'a> Fetcher<'a> {
     }
 
     fn clone_git(&self, url: &str, commit: &str, scratch: &Path) -> Result<Packed> {
+        let patient = format!("http.lowSpeedTime={}", patience()?);
         // Settings of the user's could change the files.
         let git = |args: &[&str]| {
-            let fixed = ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "core.hooksPath=/dev/null"];
+            let fixed = [
+                "-c",
+                "http.lowSpeedLimit=1",
+                "-c",
+                &patient,
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ];
             self.run("git", fixed.iter().chain(args).map(|a| a.to_string()).collect(), scratch)
         };
         let must = |done: Done| if done.ok { Ok(()) } else { Err(Error(format!("{url}: {}", said(&done)))) };
@@ -195,21 +221,40 @@ impl<'a> Fetcher<'a> {
         let scratch = self.root.join(".robin/tmp");
         std::fs::create_dir_all(&scratch).map_err(|e| Error(format!("cannot create .robin/tmp: {e}")))?;
         let mut extra: BTreeSet<String> = BTreeSet::new();
+        // The folders it needs, by which others are found.
+        let above = |path: &str| path.match_indices('/').map(|(at, _)| path[..at].to_string()).collect::<Vec<_>>();
+        let needed: BTreeSet<String> = tree.keys().flat_map(|path| above(&format!("{folder}/{path}"))).collect();
+        let mut folders = Vec::new();
         let mut pending = vec![folder.clone()];
         while let Some(dir) = pending.pop() {
             for entry in std::fs::read_dir(self.root.join(&dir)).into_iter().flatten().flatten() {
                 let path = format!("{dir}/{}", entry.file_name().display());
                 let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
                 if is_folder {
+                    folders.extend(Some(path.clone()).filter(|path| !needed.contains(path)));
                     pending.push(path);
                 } else {
                     extra.insert(path);
                 }
             }
         }
+        let wanted: BTreeSet<String> = tree.keys().map(|path| format!("{folder}/{path}")).collect();
+        // These go first, since a file can be where a folder is needed, and the other way round. Another Robin may be
+        // doing the same.
+        let gone = |done: std::io::Result<()>, path: &str| match done {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error(format!("cannot remove {path}: {e}"))),
+            _ => Ok(()),
+        };
+        for path in extra.difference(&wanted) {
+            gone(std::fs::remove_file(self.root.join(path)), path)?;
+        }
+        // The inner ones were found after those around them.
+        for path in folders.iter().rev() {
+            gone(std::fs::remove_dir(self.root.join(path)), path)?;
+        }
         for (path, item) in tree {
             let path = format!("{folder}/{path}");
-            let there = extra.remove(&path);
+            let there = extra.contains(&path);
             if there && self.files.hash(&path).is_ok_and(|hash| hash == item.blob) {
                 continue;
             }
@@ -221,9 +266,6 @@ impl<'a> Fetcher<'a> {
             if item.executable {
                 files::make_executable(&to)?;
             }
-        }
-        for path in extra {
-            std::fs::remove_file(self.root.join(&path)).map_err(|e| Error(format!("cannot remove {path}: {e}")))?;
         }
         Ok(true)
     }

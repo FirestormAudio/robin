@@ -272,3 +272,53 @@ fn interrupted_fetch_is_not_used() {
     assert!(!s.root.join(".robin/fetch/dep").exists());
     s.build(&["debug"]);
 }
+
+#[test]
+fn a_new_commit_can_swap_a_file_and_a_folder() {
+    let (s, dir) = from_git();
+    s.build(&["debug"]);
+    let old = run("git", &["rev-parse", "HEAD"], &dir);
+    std::fs::remove_dir_all(dir.join("docs")).unwrap();
+    write(&dir, &[("docs", "a file now\n"), ("include/more/x.h", "\n")]);
+    run("git", &["add", "-A"], &dir);
+    run("git", &["commit", "-q", "-m", "two"], &dir);
+    let new = run("git", &["rev-parse", "HEAD"], &dir);
+    s.edit("robin.toml", &old, &new);
+    s.build(&["debug"]);
+    assert_eq!(s.read(".robin/fetch/dep/docs"), "a file now\n");
+    s.edit("robin.toml", &new, &old);
+    s.build(&["debug"]);
+    assert_eq!(s.read(".robin/fetch/dep/docs/.hidden/notes.txt"), "not code\n");
+    assert!(!s.root.join(".robin/fetch/dep/include/more").exists());
+}
+
+#[test]
+fn a_silent_server_is_given_up_on() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || server.incoming().collect::<Vec<_>>());
+    let from = [
+        format!("url = \"http://127.0.0.1:{port}/a.tar\"\nsha256 = \"{}\"", "0".repeat(64)),
+        format!("git = \"http://127.0.0.1:{port}/a\"\ncommit = \"{}\"", "0".repeat(40)),
+    ];
+    for from in from {
+        let s = Space::small();
+        user(&s, &from);
+        let mut robin = Command::new(env!("CARGO_BIN_EXE_robin"));
+        robin.args(["build", "debug", "-C"]).arg(&s.root).env("ROBIN_CACHE", &s.cache);
+        let mut robin = robin.env("ROBIN_FETCH_TIMEOUT", "1").stderr(std::process::Stdio::null()).spawn().unwrap();
+        let begun = std::time::Instant::now();
+        let ended = loop {
+            if let Some(status) = robin.try_wait().unwrap() {
+                break Some(status);
+            }
+            if begun.elapsed().as_secs() > 40 {
+                robin.kill().unwrap();
+                robin.wait().unwrap();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(ended.is_some_and(|status| !status.success()), "{from}: {ended:?}");
+    }
+}

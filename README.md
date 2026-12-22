@@ -178,6 +178,7 @@ robin build debug --option log=trace   # set an option that robin.toml declares,
 |---|---|---|
 | `ROBIN_CORES` | Cores that all running builds share | All cores |
 | `ROBIN_MEMORY` | Memory that all running builds share, such as `16G` | 75% of the machine's memory |
+| `ROBIN_FETCH_TIMEOUT` | Seconds that a server may stay silent during a fetch | 60 |
 | `ROBIN_CACHE` | The cache folder | `~/.cache/robin`, `~/Library/Caches/robin` or `%LOCALAPPDATA%\robin` |
 
 On Linux, the cache follows `XDG_CACHE_HOME` if that is set. Robin does not limit the cache's size. You can delete the
