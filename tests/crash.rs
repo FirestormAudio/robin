@@ -36,26 +36,30 @@ fn kill_at(s: &Space, amount: usize, delay: Duration) -> bool {
 
 #[test]
 fn killed_builds_resume_to_clean_bytes() {
+    // How many kills land inside an action depends on the machine, so go on until enough have.
     const KILLS: usize = 20;
+    const HITS: usize = 15;
+    const MOST_KILLS: usize = 100;
     let clean = Space::small();
     clean.build(&["debug", "release"]);
     let (all, wanted) = (progress(&clean), clean.outputs());
-    let one = |kill: usize| {
+    let one = &|kill: usize| {
         let s = Space::small();
-        let hit = kill_at(&s, all * kill / KILLS, Duration::from_millis(kill as u64 * 5 % 8));
+        let hit = kill_at(&s, all * (kill % KILLS) / KILLS, Duration::from_millis(kill as u64 * 5 % 8));
         s.build(&["debug", "release"]);
         assert_eq!(s.outputs(), wanted, "after kill {kill}");
         hit
     };
-    let mut hits = 0;
-    // A few at a time, so that they do not only wait for each other.
-    for group in (0..KILLS).collect::<Vec<_>>().chunks(7) {
+    let (mut kills, mut hits) = (0, 0);
+    while kills < KILLS || (hits < HITS && kills < MOST_KILLS) {
+        // A few at a time, so that they do not only wait for each other.
         std::thread::scope(|scope| {
-            let running: Vec<_> = group.iter().map(|kill| scope.spawn(|| one(*kill))).collect();
+            let running: Vec<_> = (kills..kills + 5).map(|kill| scope.spawn(move || one(kill))).collect();
             hits += running.into_iter().map(|r| r.join().unwrap() as usize).sum::<usize>();
         });
+        kills += 5;
     }
-    assert!(hits >= 15, "only {hits} kills interrupted an action");
+    assert!(hits >= HITS, "only {hits} of {kills} kills interrupted an action");
 }
 
 /// The unfinished files of any run.
