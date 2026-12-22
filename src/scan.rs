@@ -339,8 +339,9 @@ mod tests {
         }
     }
 
+    /// The workspace's files. On a Mac, clang reads one of the SDK's too.
     fn deps(scan: &Scan) -> Vec<&str> {
-        scan.deps.iter().map(|(p, _)| p.as_str()).collect()
+        scan.deps.iter().map(|(p, _)| p.as_str()).filter(|p| is_project(p)).collect()
     }
 
     #[test]

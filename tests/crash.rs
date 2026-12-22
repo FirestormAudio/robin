@@ -170,6 +170,7 @@ fn ctrl_c_exits_promptly_and_leaves_no_children() {
     let s = Space::small();
     let mut child = start(&s, &["debug", "release"]);
     while progress(&s) < 12 {
+        assert!(child.try_wait().unwrap().is_none(), "the build ended early");
         std::thread::sleep(Duration::from_millis(1));
     }
     let pressed = std::time::Instant::now();

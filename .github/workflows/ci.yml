@@ -76,6 +76,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --no-fail-fast
+        timeout-minutes: 20
       - name: A build with nothing to do
         if: ${{ !cancelled() && env.DBT }} # also after a failed test
         run: cargo test --release --test noop -- --ignored --nocapture
