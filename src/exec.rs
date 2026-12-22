@@ -161,6 +161,11 @@ const SMALL: u64 = 200 << 20;
 const LARGE: u64 = 1 << 30;
 
 const SOURCES: [&str; 7] = ["cpp", "cc", "cxx", "c++", "cppm", "ccm", "cxxm"];
+const HEADERS: [&str; 11] = ["h", "hh", "hpp", "hxx", "h++", "inc", "inl", "ipp", "tpp", "txx", "tcc"];
+
+fn extension(path: &str) -> &str {
+    files::name(path).rsplit_once('.').map_or("", |(_, extension)| extension)
+}
 
 impl Runner<'_> {
     fn build(&self, requests: &[Request]) -> Result<(usize, Vec<String>)> {
@@ -237,13 +242,16 @@ impl Runner<'_> {
         // Commands run first: their outputs may be sources, headers, or `std` itself.
         let mut commands = Commands { runner: self, resolved: &resolved, toolchain: &toolchain, made: BTreeMap::new() };
         let mut libraries = resolved.libraries.clone();
+        for library in &mut libraries {
+            // `src/**` finds headers too. Those are read by whoever includes them.
+            library.units.retain(|u| !HEADERS.contains(&extension(&u.source)));
+        }
         for unit in libraries.iter_mut().flat_map(|l| &mut l.units) {
             unit.source = commands.fill(&unit.source)?;
             for flag in unit.context_flags.iter_mut().chain(&mut unit.local_flags) {
                 *flag = commands.fill(flag)?;
             }
-            let extension = unit.source.rsplit('.').next().unwrap_or("");
-            if !SOURCES.contains(&extension) {
+            if !SOURCES.contains(&extension(&unit.source)) {
                 fail!(
                     "{} (library `{}`): only C++ sources are supported; C and assembly are not supported yet",
                     unit.source,

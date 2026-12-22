@@ -42,18 +42,8 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
         }
     }
 
-    // A distribution's clang is a small program around shared libraries, so those are part of what it is.
     let mut parts = vec![clang.clone(), scan_deps.clone(), ar.clone()];
-    if let Ok(entries) = std::fs::read_dir(root.join("lib")) {
-        let library = |n: &str| {
-            (n.starts_with("libLLVM") || n.starts_with("libclang-cpp")) && (n.contains(".so") || n.ends_with(".dylib"))
-        };
-        let mut found: Vec<PathBuf> =
-            entries.flatten().filter(|e| e.file_name().to_str().is_some_and(library)).map(|e| e.path()).collect();
-        found.retain(|p| p.is_file());
-        found.sort();
-        parts.extend(found);
-    }
+    parts.extend(libraries(&root.join("lib"), &parts));
     let mut id = Vec::new();
     for part in &parts {
         id.push(files.hash(text(part)?)?.to_string());
@@ -102,6 +92,33 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
         base_flags.push(folder(flag)?);
     }
     Ok(Toolchain { id, clang, scan_deps, ar, base_flags })
+}
+
+/// The LLVM libraries in `folder` that `programs` load. A distribution's clang is a small program around shared
+/// libraries, so those are part of what it is; but it can have several versions installed side by side.
+fn libraries(folder: &Path, programs: &[PathBuf]) -> Vec<PathBuf> {
+    let is_library = |n: &str| {
+        (n.starts_with("libLLVM") || n.starts_with("libclang-cpp")) && (n.contains(".so") || n.ends_with(".dylib"))
+    };
+    let mut all: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_library(&name) && entry.path().is_file() {
+            all.push((name, entry.path()));
+        }
+    }
+    // A program names each library it loads. A large one has most of LLVM inside, and is not worth searching.
+    let small = |p: &&PathBuf| std::fs::metadata(p).is_ok_and(|m| m.len() < 10 << 20);
+    let texts: Vec<Vec<u8>> = programs.iter().filter(small).filter_map(|p| std::fs::read(p).ok()).collect();
+    let named =
+        |name: &str| texts.iter().any(|t| t.windows(name.len() + 1).any(|w| w == format!("{name}\0").as_bytes()));
+    let loaded: Vec<_> = all.iter().filter(|(name, _)| named(name)).cloned().collect();
+    // If none is named, it is unclear which matter, so all do.
+    let used = if loaded.is_empty() { all } else { loaded };
+    let mut found: Vec<PathBuf> = used.into_iter().filter_map(|(_, path)| real(&path).ok()).collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 fn mac_sdk(cwd: &Path) -> Result<String> {
@@ -164,4 +181,31 @@ fn make_link(at: &Path, target: &Path) -> Result<()> {
         }
     };
     make().map_err(|e| Error(format!("cannot link {} to {}: {e}", at.display(), target.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_libraries_a_program_loads_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["libLLVM.so.22.1", "libLLVM.so.23.1", "libLLVM.so.23.10", "libclang-cpp.so.23.1", "libz.so"] {
+            std::fs::write(at(name), name).unwrap();
+        }
+        std::fs::write(at("clang"), "\x7fELF\0libclang-cpp.so.23.1\0libLLVM.so.23.1\0libz.so\0").unwrap();
+        std::fs::write(at("static"), "\x7fELF\0").unwrap();
+        let names = |program: &str| -> Vec<String> {
+            let found = libraries(dir.path(), &[at(program)]);
+            found.iter().map(|p| p.file_name().unwrap().to_str().unwrap().into()).collect()
+        };
+        assert_eq!(names("clang"), ["libLLVM.so.23.1", "libclang-cpp.so.23.1"]);
+        assert_eq!(names("static").len(), 4, "in doubt, all count");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("libLLVM.so.22.1", at("libLLVM-22.so")).unwrap();
+            assert_eq!(names("static").len(), 4, "a link is not another library");
+        }
+    }
 }

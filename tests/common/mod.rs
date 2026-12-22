@@ -44,6 +44,13 @@ impl Space {
         Space { dir, root, cache }
     }
 
+    pub fn empty() -> Space {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, cache) = (dir.path().join("w"), dir.path().join("cache"));
+        fs::create_dir(&root).unwrap();
+        Space { dir, root, cache }
+    }
+
     pub fn put(&self, path: &str, text: &str) {
         let path = self.root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -107,6 +114,28 @@ pub fn copy(from: &Path, to: &Path) {
 
 pub fn llvm(tool: &str) -> PathBuf {
     Path::new(&std::env::var("ROBIN_TEST_LLVM").unwrap_or("/usr".into())).join("bin").join(tool)
+}
+
+/// A copy of the toolchain, somewhere else.
+pub fn copy_llvm(to: &Path) {
+    let root = PathBuf::from(std::env::var("ROBIN_TEST_LLVM").unwrap_or("/usr".into()));
+    fs::create_dir_all(to.join("bin")).unwrap();
+    for tool in ["clang++", "clang-scan-deps", "llvm-ar"] {
+        let tool = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+        fs::copy(root.join("bin").join(&tool), to.join("bin").join(&tool)).unwrap();
+    }
+    let out = Command::new(llvm("clang++")).args(["--no-default-config", "-print-resource-dir"]).output().unwrap();
+    let resources = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+    copy(&resources.join("include"), &to.join("lib/clang").join(resources.file_name().unwrap()).join("include"));
+    // A release's programs look for their libraries beside them; a distribution's, where the system does.
+    if root != Path::new("/usr") {
+        for entry in fs::read_dir(root.join("lib")).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("lib") && (name.contains(".so") || name.ends_with(".dylib")) && entry.path().is_file() {
+                fs::copy(entry.path(), to.join("lib").join(name)).unwrap();
+            }
+        }
+    }
 }
 
 pub fn stderr(out: &Output) -> String {

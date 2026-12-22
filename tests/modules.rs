@@ -212,3 +212,13 @@ fn c_sources_are_refused() {
     let out = s.try_build(&["debug"]);
     assert!(stderr(&out).contains("app/x.c") && stderr(&out).contains("not supported yet"), "{}", stderr(&out));
 }
+
+#[test]
+fn headers_beside_sources_are_not_compiled() {
+    let s = Space::small();
+    s.put("text/src/deep/helper.hpp", "#pragma once\n");
+    s.edit("text/robin.toml", "src/*", "src/**");
+    s.build(&["debug:text"]);
+    let units = |r: common::Report| r.units;
+    assert_eq!(units(s.build(&["debug:text"])), 3);
+}

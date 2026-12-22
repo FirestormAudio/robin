@@ -163,6 +163,98 @@ fn memory_limit_holds_across_processes() {
     assert_eq!(budget.in_use().unwrap(), (0, 0));
 }
 
+#[test]
+fn second_checkout_runs_nothing() {
+    let first = Space::small();
+    let place = first.dir.path().join("other place #2 é");
+    let mut second = Space::small();
+    second.root = place.join("w");
+    common::copy(&first.root, &second.root);
+    second.cache = first.cache.clone();
+    let toolchains = [first.dir.path().join("llvm"), place.join("llvm")];
+    toolchains.iter().for_each(|t| common::copy_llvm(t));
+    let build = |s: &Space, toolchain: &Path| {
+        let report = s.dir.path().join("report.json");
+        let mut command = s.command(&["debug", "release", "--report"]);
+        let out = command.arg(&report).env("ROBIN_TEST_LLVM", toolchain).output().unwrap();
+        assert!(out.status.success(), "{}", common::stderr(&out));
+        serde_json::from_slice::<Report>(&std::fs::read(report).unwrap()).unwrap()
+    };
+    assert!(!build(&first, &toolchains[0]).ran.is_empty());
+    let report = build(&second, &toolchains[1]);
+    assert_eq!((report.list(), report.scans), (vec![], 0));
+    assert_eq!(second.outputs(), first.outputs());
+    // And it can build there, not only copy.
+    second.cache = place.join("cache");
+    assert!(!build(&second, &toolchains[1]).ran.is_empty());
+    assert_eq!(second.outputs(), first.outputs());
+}
+
+#[test]
+fn outputs_contain_no_checkout_path() {
+    let s = Space::small();
+    s.build(&["debug", "release"]);
+    let needle = s.dir.path().file_name().unwrap().to_str().unwrap().as_bytes().to_vec();
+    let mut looked = 0;
+    let folders = [s.root.join(".robin/out"), s.root.join(".robin/bmi"), s.cache.join("v1")];
+    for file in folders.iter().flat_map(|f| common::files(f)) {
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(!bytes.windows(needle.len()).any(|w| w == needle), "{}", file.display());
+        looked += 1;
+    }
+    assert!(looked > 20, "{looked}");
+}
+
+/// Flags that Robin lets a BMI and its importer differ in. Clang must agree, and the object must not depend on it.
+#[test]
+fn ignorable_flags_are_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let put = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    put(
+        "m.cppm",
+        "export module m;\nexport template <class T> struct S { T v; virtual ~S() {} };\nexport inline int f(int x) { return x + 1; }\n",
+    );
+    put("u.cpp", "import m;\nint g() { S<int> s{}; return f(s.v); }\n");
+    let clang = |args: &[&str]| {
+        let out = Command::new(common::llvm("clang++")).args(args).current_dir(dir.path()).output().unwrap();
+        // A module's templates are judged by the warnings its own BMI was built with, so -Weverything may speak up.
+        let quiet =
+            out.stderr.is_empty() || args.contains(&"-Weverything") || args.contains(&"-fmodule-file=m=with.pcm");
+        assert!(out.status.success() && quiet, "{args:?}: {}", common::stderr(&out));
+    };
+    let base = ["-std=c++23", "-g", "-O1", "-Werror"];
+    let bmi = |flag: &[&str], out: &str| {
+        clang(&[&base[..], flag, &["--precompile-reduced-bmi", "m.cppm", "-o", out]].concat());
+    };
+    let object = |flag: &[&str], bmi: &str| {
+        clang(&[&base[..], flag, &[&format!("-fmodule-file=m={bmi}"), "-c", "u.cpp", "-o", "u.o"]].concat());
+        std::fs::read(dir.path().join("u.o")).unwrap()
+    };
+    bmi(&[], "plain.pcm");
+    let wanted = object(&[], "plain.pcm");
+    for flag in [
+        "-Wall",
+        "-Wextra",
+        "-Weverything",
+        "-Wno-everything",
+        "-Wconversion",
+        "-Wno-error=shadow",
+        "-Wsystem-headers",
+        "-fcolor-diagnostics",
+        "-fdiagnostics-color=always",
+        "-fdiagnostics-absolute-paths",
+        "-fdiagnostics-show-template-tree",
+        "-fmessage-length=80",
+    ] {
+        assert!(robin::graph::context_flags(&[flag.into()]).is_empty(), "{flag} is not ignorable");
+        // -Weverything objects to the test itself.
+        let flag: &[&str] = if flag == "-Weverything" { &[flag, "-Wno-error"] } else { &[flag] };
+        bmi(flag, "with.pcm");
+        assert!(object(&[], "with.pcm") == wanted, "{flag:?} on the BMI");
+        assert!(object(flag, "plain.pcm").len() == wanted.len(), "{flag:?} on the importer");
+    }
+}
+
 /// How many compilers and scanners work in `roots` at one moment. Only Linux can tell. Asking clang for a path does
 /// not count: Robin does that once per toolchain, outside the budget, and it takes milliseconds.
 ///
