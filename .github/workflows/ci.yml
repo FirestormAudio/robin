@@ -39,7 +39,7 @@ jobs:
       - name: Install clang (Linux)
         if: matrix.name == 'linux'
         run: |
-          pacman -Syu --noconfirm --needed base-devel clang git llvm openssl python rustup
+          pacman -Syu --noconfirm --needed base-devel clang git lld llvm openssl python rustup
           git config --global --add safe.directory '*'
           echo ROBIN_TEST_LLVM=/usr >> "$GITHUB_ENV"
       - name: Install clang (macOS)
