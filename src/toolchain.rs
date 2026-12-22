@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub struct Toolchain {
     /// What the compiler is, wherever it is installed.
     pub id: Hash,
+    /// By way of the workspace's own link if possible.
     pub clang: PathBuf,
     pub scan_deps: PathBuf,
     pub ar: PathBuf,
@@ -93,6 +94,15 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
     for flag in &spec.flags {
         base_flags.push(folder(flag)?);
     }
+    // Clang looks for some libraries beside itself. Started by way of the link, and told not to resolve it, it names
+    // them by that too, which is the same in every checkout. Where bin/clang++ is a link to some other folder, clang
+    // has to resolve it to find anything. Windows cannot tell a program another path than its own.
+    let clang = if cfg!(unix) && real(&clang)?.parent() == Some(real(&root.join("bin"))?.as_path()) {
+        base_flags.push("-no-canonical-prefixes".into());
+        PathBuf::from(format!("{}/bin/clang++", link(name, "root")))
+    } else {
+        clang
+    };
     Ok(Toolchain { id, clang, scan_deps, ar, base_flags })
 }
 

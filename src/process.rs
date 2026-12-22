@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone)]
 pub struct Cmd {
+    /// Absolute, or relative to `cwd`; the program is told this very path.
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
@@ -32,7 +33,9 @@ const LONGEST: usize = 30_000;
 
 /// Runs `cmd` to the end. A long argument list goes through a file in `response_dir`.
 pub fn run(cmd: &Cmd, response_dir: &Path) -> Result<Done> {
-    let mut command = Command::new(&cmd.program);
+    let mut command = Command::new(cmd.cwd.join(&cmd.program));
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::arg0(&mut command, &cmd.program);
     let mut response = None;
     if cmd.args.iter().map(|a| a.len() + 1).sum::<usize>() > LONGEST {
         let path = response_dir.join(format!("{}-{}.rsp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));

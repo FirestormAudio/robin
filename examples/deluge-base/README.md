@@ -28,6 +28,7 @@ robin build device-debug device-release host
 | `--no-default-config` | Robin | The user's clang configuration must not change the result |
 | `-resource-dir *` | Robin | Clang's own headers, by a path that is the same in every checkout |
 | `-Xclang -fmodule-file-home-is-cwd` | Robin | Keeps absolute paths out of BMIs |
+| `-no-canonical-prefixes` | Robin | Clang names the libraries beside it by a path that is the same in every checkout |
 | `-fdebug-compilation-dir=.` | Robin | Keeps absolute paths out of debug information |
 | `-isystem runtimes/share/libc++/v1` | Robin | Holds the `std/*.inc` files; CMake gives it to the `std` modules only |
 | `-fmodule-file=*` | Robin | CMake passes these in a response file |

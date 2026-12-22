@@ -190,6 +190,31 @@ fn second_checkout_runs_nothing() {
     assert_eq!(second.outputs(), first.outputs());
 }
 
+/// Clang finds a C++ library beside itself, as in Homebrew's LLVM, without a flag that names it.
+#[cfg(unix)]
+#[test]
+fn checkouts_with_toolchains_of_their_own_share() {
+    let cache = tempfile::tempdir().unwrap();
+    let build = |_| {
+        let mut s = Space::empty();
+        s.cache = cache.path().into();
+        s.put(
+            "robin.toml",
+            "[toolchain.own]\nroot = \"llvm\"\n\n[platform.host]\ntoolchain = \"own\"\nflags = [\"-std=c++23\", \"-stdlib=libc++\"]\n\n[profile.dev]\nflags = [\"-g\"]\n\n[build.debug]\nplatform = \"host\"\nprofile = \"dev\"\n",
+        );
+        s.put("a/robin.toml", "[library.a]\nsources = [\"a.cpp\"]\n");
+        s.put("a/a.cpp", "#include <vector>\nint a = in_vector();\n");
+        common::copy_llvm(&s.root.join("llvm"));
+        s.put("llvm/include/c++/v1/vector", "#pragma once\ninline int in_vector() { return 1; }\n");
+        let report = s.build(&["debug"]);
+        (report.list(), report.scans, s.outputs(), s)
+    };
+    let [first, second] = [0, 1].map(build);
+    assert_eq!((first.0, first.1), (vec!["archive a".to_string(), "compile a/a.cpp".into()], 1));
+    assert_eq!((second.0, second.1), (vec![], 0));
+    assert_eq!(first.2, second.2);
+}
+
 #[test]
 fn outputs_contain_no_checkout_path() {
     let s = Space::small();
