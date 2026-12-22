@@ -1,13 +1,41 @@
 //! Turns the manifests and a build name into compile units with their flags.
 use crate::manifest::{Command, Intent, Lto, Public, Settings, Std, When, Workspace, glob};
-use crate::{Error, Result, fail};
+use crate::{Error, Result, fail, files};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// What a source is written in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Language {
+    #[default]
+    Cxx,
+    C,
+    /// Assembly, as the assembler reads it.
+    Asm,
+    /// Assembly that goes through the preprocessor first.
+    PreprocessedAsm,
+}
+
+impl Language {
+    pub const ALL: [Language; 4] = [Language::Cxx, Language::C, Language::Asm, Language::PreprocessedAsm];
+
+    /// Told from the file's extension, in which case counts.
+    pub fn of(path: &str) -> Option<Language> {
+        Some(match files::name(path).rsplit_once('.')?.1 {
+            "cpp" | "cc" | "cxx" | "c++" | "cppm" | "ccm" | "cxxm" => Language::Cxx,
+            "c" => Language::C,
+            "s" => Language::Asm,
+            "S" => Language::PreprocessedAsm,
+            _ => return None,
+        })
+    }
+}
 
 /// One source, and the flags its own build gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub library: String,
     pub source: String,
+    pub language: Language,
     /// Flags a module this unit imports must also be built with.
     pub context_flags: Vec<String>,
     /// Defines and include folders: they stay with the source, whoever it is compiled for.
@@ -33,7 +61,7 @@ pub struct Resolved {
     pub libraries: Vec<Library>,
     pub commands: BTreeMap<String, Command>,
     pub std: Option<Std>,
-    /// The platform's and profile's flags, which `import std` starts from.
+    /// The platform's and profile's flags for C++, which `import std` starts from.
     pub platform_flags: Vec<String>,
 }
 
@@ -60,16 +88,21 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     };
 
     let profile = &ws.profiles[&chosen.profile];
-    let mut platform_flags = platform.flags.clone();
-    platform_flags.extend(platform.defines.iter().map(|d| format!("-D{d}")));
-    platform_flags.extend(profile.flags.iter().cloned());
-    platform_flags.extend(profile.defines.iter().map(|d| format!("-D{d}")));
-    platform_flags.extend(profile.lto.map(|lto| match lto {
-        Lto::Thin => "-flto=thin".to_string(),
-        Lto::Full => "-flto=full".to_string(),
-    }));
-    let platform_flags =
-        active.expand_all(&platform_flags).map_err(|e| in_file("robin.toml", &format!("build `{build}`"), e))?;
+    let mut platform_flags = BTreeMap::new();
+    for language in Language::ALL {
+        let mut flags = platform.flags.clone();
+        flags.extend_from_slice(only(language, &platform.cxx_flags, &platform.c_flags));
+        flags.extend(platform.defines.iter().map(|d| format!("-D{d}")));
+        flags.extend(profile.flags.iter().cloned());
+        flags.extend_from_slice(only(language, &profile.cxx_flags, &profile.c_flags));
+        flags.extend(profile.defines.iter().map(|d| format!("-D{d}")));
+        flags.extend(profile.lto.map(|lto| match lto {
+            Lto::Thin => "-flto=thin".to_string(),
+            Lto::Full => "-flto=full".to_string(),
+        }));
+        let flags = active.expand_all(&flags).map_err(|e| in_file("robin.toml", &format!("build `{build}`"), e))?;
+        platform_flags.insert(language, flags);
+    }
 
     let mut libraries = Vec::new();
     for name in ordered(ws, &active)? {
@@ -103,9 +136,20 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         libraries,
         commands,
         std,
-        platform_flags,
+        platform_flags: platform_flags.remove(&Language::Cxx).expect("every language has some"),
     })
 }
+
+/// Those of the two lists that `language` gets.
+fn only<'a>(language: Language, cxx: &'a [String], c: &'a [String]) -> &'a [String] {
+    match language {
+        Language::Cxx => cxx,
+        Language::C => c,
+        Language::Asm | Language::PreprocessedAsm => &[],
+    }
+}
+
+type PlatformFlags = BTreeMap<Language, Vec<String>>;
 
 fn in_file(file: &str, what: &str, e: Error) -> Error {
     Error(format!("{file}: {what}: {e}"))
@@ -152,16 +196,22 @@ impl<'a> Active<'a> {
         Ok(())
     }
 
-    fn library(&self, name: &str, platform_flags: &[String]) -> Result<Library> {
+    fn library(&self, name: &str, platform_flags: &PlatformFlags) -> Result<Library> {
         let library = &self.ws.libraries[name];
         self.units(name, platform_flags).map_err(|e| in_file(&library.file, &format!("library `{name}`"), e))
     }
 
-    fn units(&self, name: &str, platform_flags: &[String]) -> Result<Library> {
+    fn units(&self, name: &str, platform_flags: &PlatformFlags) -> Result<Library> {
         let library = &self.ws.libraries[name];
         let blocks = self.all_blocks(&library.settings)?;
         let intent = blocks.iter().filter_map(|b| b.optimize).next_back().unwrap_or(Intent::Speed);
-        let flags: Vec<String> = blocks.iter().flat_map(|b| b.flags.iter().cloned()).collect();
+        let flags = |language| -> Vec<String> {
+            blocks
+                .iter()
+                .flat_map(|b| b.flags.iter().chain(only(language, &b.cxx_flags, &b.c_flags)))
+                .cloned()
+                .collect()
+        };
 
         let mut local = Local::default();
         for block in &blocks {
@@ -188,15 +238,18 @@ impl<'a> Active<'a> {
                     file_defines.extend(file.defines.iter().cloned());
                 }
             }
-            let mut context = platform_flags.to_vec();
+            // One of no known kind is refused later, once it is clear that it is wanted.
+            let language = Language::of(&source).unwrap_or_default();
+            let mut context = platform_flags[&language].clone();
             context.extend(self.expand_all(self.intent(intent))?);
-            context.extend(self.expand_all(&flags)?);
+            context.extend(self.expand_all(&flags(language))?);
             context.extend(self.expand_all(&file_flags)?);
             let mut own = local.clone();
             own.add(&file_defines, &[], &[]);
             units.push(Unit {
                 library: name.into(),
                 source: self.expand(&source)?,
+                language,
                 context_flags: context,
                 local_flags: self.expand_all(&own.flags())?,
             });

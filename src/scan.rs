@@ -2,6 +2,7 @@
 use crate::cache::{Cache, Kind};
 use crate::files::{self, Files, Hash};
 use crate::process::{Cmd, Done, run};
+use crate::resolve::Language;
 use crate::toolchain::Toolchain;
 use crate::{Error, Result, fail};
 use serde::{Deserialize, Serialize};
@@ -108,6 +109,15 @@ impl Scanner<'_> {
     }
 
     fn run(&self, args: &[String], source: &str) -> Result<(Scan, u64)> {
+        if Language::of(source) == Some(Language::Asm) {
+            // Only the assembler reads it.
+            loop {
+                let mut deps = Vec::new();
+                if self.add(&mut deps, source, SystemTime::now())? && self.assembled(&mut deps, args)? {
+                    return Ok((Scan { deps, provides: None, requires: vec![] }, 0));
+                }
+            }
+        }
         let depfile = self.scratch.join(format!("{}.d", self.cache.scratch_name()));
         let clang = self.toolchain.clang.display().to_string();
         let mut all: Vec<String> = ["-format=p1689", "--", &clang].map(String::from).into();
@@ -121,7 +131,7 @@ impl Scanner<'_> {
         loop {
             let start = SystemTime::now();
             let done = run(&cmd, self.scratch)?;
-            match self.read(source, &depfile, &done, start)? {
+            match self.read(args, source, &depfile, &done, start)? {
                 Some(scan) => return Ok((scan, done.peak_bytes)),
                 None if tries == 5 => fail!("the files {source} includes keep changing; build again"),
                 None => tries += 1,
@@ -131,11 +141,21 @@ impl Scanner<'_> {
     }
 
     /// The scan `done` printed, or None if a file changed while it ran.
-    fn read(&self, source: &str, depfile: &Path, done: &Done, start: SystemTime) -> Result<Option<Scan>> {
+    fn read(
+        &self,
+        args: &[String],
+        source: &str,
+        depfile: &Path,
+        done: &Done,
+        start: SystemTime,
+    ) -> Result<Option<Scan>> {
         let listed = std::fs::read_to_string(depfile);
         let _ = std::fs::remove_file(depfile);
         if !done.ok {
-            fail!("cannot scan {source}:\n{}", String::from_utf8_lossy(&done.stderr).trim_end());
+            let said = String::from_utf8_lossy(&done.stderr);
+            let hint =
+                if said.contains("not allowed with 'C'") { "\nput flags for C++ alone in `cxx_flags`" } else { "" };
+            fail!("cannot scan {source}:\n{}{hint}", said.trim_end());
         }
         let listed = listed.map_err(|e| Error(format!("the scan of {source} listed no files: {e}")))?;
         let answer: P1689 = serde_json::from_slice(&done.stdout)
@@ -144,13 +164,12 @@ impl Scanner<'_> {
 
         let mut deps = Vec::new();
         for path in parse_depfile(&listed) {
-            let Some(hash) = self.files.hash_read(&path, start)? else {
-                if self.files.is_known(&path) {
-                    fail!("{path} changed during the build; build again");
-                }
+            if !self.add(&mut deps, &path, start)? {
                 return Ok(None);
-            };
-            deps.push((path, hash));
+            }
+        }
+        if Language::of(source) == Some(Language::PreprocessedAsm) && !self.assembled(&mut deps, args)? {
+            return Ok(None);
         }
         deps.sort();
         deps.dedup();
@@ -159,6 +178,39 @@ impl Scanner<'_> {
         requires.dedup();
         let provides = rule.provides.into_iter().next().map(|m| m.logical_name);
         Ok(Some(Scan { deps, provides, requires }))
+    }
+
+    /// Adds a file that was read since `start` to `deps`. False if it has changed since.
+    fn add(&self, deps: &mut Vec<(String, Hash)>, path: &str, start: SystemTime) -> Result<bool> {
+        let Some(hash) = self.files.hash_read(path, start)? else {
+            if self.files.is_known(path) {
+                fail!("{path} changed during the build; build again");
+            }
+            return Ok(false);
+        };
+        deps.push((path.into(), hash));
+        Ok(true)
+    }
+
+    /// Adds the files that the assembler will read for those in `deps`, which no depfile lists. False if one changed.
+    fn assembled(&self, deps: &mut Vec<(String, Hash)>, args: &[String]) -> Result<bool> {
+        let folders = include_folders(args);
+        let mut next = 0;
+        while next < deps.len() {
+            let start = SystemTime::now();
+            let from = deps[next].0.clone();
+            let text = std::fs::read(self.root.join(&from)).map_err(|e| Error(format!("cannot read {from}: {e}")))?;
+            for name in assembler_files(&String::from_utf8_lossy(&text)).map_err(|e| Error(format!("{from}: {e}")))? {
+                // From the root, where clang runs, and then in the include folders.
+                let places = std::iter::once(name.clone()).chain(folders.iter().map(|f| format!("{f}/{name}")));
+                let Some(path) = places.map(|p| files::normal(&p)).find(|p| self.files.is_file(p)) else { continue };
+                if !deps.iter().any(|(known, _)| *known == path) && !self.add(deps, &path, start)? {
+                    return Ok(false);
+                }
+            }
+            next += 1;
+        }
+        Ok(true)
     }
 
     fn asks(&self, path: &str, hash: Hash) -> Arc<Asks> {
@@ -239,6 +291,27 @@ impl Asks {
         }
         asks
     }
+}
+
+/// The files named by the `.include` and `.incbin` directives in `text`.
+fn assembler_files(text: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for statement in text.lines().flat_map(|line| line.split(';')) {
+        // Labels may come first.
+        let mut statement = statement.trim_start();
+        while let Some((_, rest)) = statement.split_once(':').filter(|(label, _)| !label.contains(['"', ' ', '\t'])) {
+            statement = rest.trim_start();
+        }
+        let Some(name) = [".include", ".incbin"].iter().find_map(|d| statement.strip_prefix(d)) else { continue };
+        if !name.starts_with(['"', ' ', '\t']) {
+            continue;
+        }
+        match quoted(name.trim_start()).filter(|n| !n.contains('\\')) {
+            Some(name) => found.push(name.to_string()),
+            None => fail!("`{}`: name the file outright, so that Robin knows it", statement.trim_end()),
+        }
+    }
+    Ok(found)
 }
 
 /// The name in the `"…"` or `<…>` that `text` starts with.

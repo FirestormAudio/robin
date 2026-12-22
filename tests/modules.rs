@@ -205,12 +205,12 @@ fn a_target_builds_only_what_it_needs() {
 }
 
 #[test]
-fn c_sources_are_refused() {
+fn a_cxx_flag_on_c_says_where_it_belongs() {
     let s = Space::small();
-    s.put("app/x.c", "");
+    s.put("app/x.c", "int x;\n");
     s.edit("app/robin.toml", "\"other.cpp\"", "\"other.cpp\", \"x.c\"");
-    let out = s.try_build(&["debug"]);
-    assert!(stderr(&out).contains("app/x.c") && stderr(&out).contains("not supported"), "{}", stderr(&out));
+    let said = stderr(&s.try_build(&["debug"]));
+    assert!(said.contains("app/x.c") && said.contains("-std=c++23") && said.contains("cxx_flags"), "{said}");
 }
 
 #[test]

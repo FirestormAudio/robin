@@ -1,6 +1,6 @@
 //! Decides which compiles a build needs: every module, once for each set of flags its importers use.
 use crate::files::Hash;
-use crate::resolve::{Library, Resolved, Unit};
+use crate::resolve::{Language, Library, Resolved, Unit};
 use crate::scan::Scan;
 use crate::{Result, fail};
 use std::collections::{BTreeSet, HashMap};
@@ -28,6 +28,7 @@ pub struct Node {
     /// The source, or the library for an archive.
     pub subject: String,
     pub library: String,
+    pub language: Language,
     /// Everything but the toolchain's own flags, the BMIs and the outputs.
     pub flags: Vec<String>,
     pub context: Hash,
@@ -294,6 +295,7 @@ impl<'a> Planner<'a> {
             nodes.push(Node {
                 action: job.action,
                 subject: job.unit.source.clone(),
+                language: job.unit.language,
                 library: job.unit.library.clone(),
                 flags: job.flags,
                 context: job.context,
@@ -309,6 +311,7 @@ impl<'a> Planner<'a> {
                 nodes.push(Node {
                     action: Action::Archive,
                     subject: library.name.clone(),
+                    language: Language::Cxx,
                     library: library.name.clone(),
                     flags: vec![],
                     context: context(self.toolchain, &[]),
@@ -376,6 +379,7 @@ mod tests {
                 units.push(Unit {
                     library: name.into(),
                     source: file.into(),
+                    language: Language::Cxx,
                     context_flags,
                     local_flags: vec![format!("-D{name}")],
                 });
@@ -407,6 +411,7 @@ mod tests {
         let unit = |source: &str| Unit {
             library: "std".into(),
             source: source.into(),
+            language: Language::Cxx,
             context_flags: vec![],
             local_flags: vec!["-Wno-reserved-module-identifier".into()],
         };

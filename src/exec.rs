@@ -5,7 +5,7 @@ use crate::files::{self, Files, Hash};
 use crate::graph::{self, Action, Node, Wanted};
 use crate::manifest::Workspace;
 use crate::process::{Cmd, Done, run};
-use crate::resolve::{Resolved, Unit, expand};
+use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, is_module_unit, parse_depfile};
 use crate::toolchain::{self, Toolchain};
 use crate::{Error, Result, fail, std_provider};
@@ -129,10 +129,18 @@ struct Runner<'a> {
 struct Planned {
     build: String,
     toolchain: Toolchain,
-    /// Given to every compile: the toolchain's flags, and what makes `import std` work.
-    common: Vec<String>,
-    module_unit_flags: Vec<String>,
+    common: Common,
     nodes: Vec<Node>,
+}
+
+/// The flags that a build gives every compile.
+#[derive(Default)]
+struct Common {
+    /// The toolchain's.
+    all: Vec<String>,
+    /// What makes `import std` work, for C++ only.
+    cxx: Vec<String>,
+    module_unit: Vec<String>,
 }
 
 /// What an action leaves for those that depend on it.
@@ -175,7 +183,6 @@ const AGAIN: Duration = Duration::from_millis(20);
 const SMALL: u64 = 200 << 20;
 const LARGE: u64 = 1 << 30;
 
-const SOURCES: [&str; 7] = ["cpp", "cc", "cxx", "c++", "cppm", "ccm", "cxxm"];
 const HEADERS: [&str; 11] = ["h", "hh", "hpp", "hxx", "h++", "inc", "inl", "ipp", "tpp", "txx", "tcc"];
 
 fn extension(path: &str) -> &str {
@@ -267,19 +274,14 @@ impl Runner<'_> {
                 *flag = commands.fill(flag)?;
                 refuse_indirect(flag).map_err(|e| Error(format!("library `{}`: {e}", unit.library)))?;
             }
-            if !SOURCES.contains(&extension(&unit.source)) {
-                fail!(
-                    "{} (library `{}`): this is not a C++ source; C and assembly are not supported",
-                    unit.source,
-                    unit.library
-                );
+            if Language::of(&unit.source).is_none() {
+                fail!("{} (library `{}`): this is not a C++, C or assembly source", unit.source, unit.library);
             }
         }
         for flag in toolchain.base_flags.iter().chain(&resolved.platform_flags) {
             refuse_indirect(flag).map_err(|e| Error(format!("build `{}`: {e}", resolved.build)))?;
         }
-        let mut common = toolchain.base_flags.clone();
-        let mut module_unit_flags = Vec::new();
+        let mut common = Common { all: toolchain.base_flags.clone(), ..Common::default() };
         let mut std_outputs = Vec::new();
         if let Some(std) = &resolved.std {
             if let Some(command) = &std.command {
@@ -287,12 +289,12 @@ impl Runner<'_> {
                 std_outputs = resolved.commands[command].outputs.iter().map(|o| format!("{folder}/{o}")).collect();
             }
             for folder in &std.include_dirs {
-                common.extend(["-isystem".to_string(), commands.fill(folder)?]);
+                common.cxx.extend(["-isystem".to_string(), commands.fill(folder)?]);
             }
             if let Some(header) = &std.include_first {
-                common.extend(["-include".to_string(), commands.fill(header)?]);
+                common.cxx.extend(["-include".to_string(), commands.fill(header)?]);
             }
-            module_unit_flags.extend(std.module_unit_defines.iter().map(|d| format!("-D{d}")));
+            common.module_unit.extend(std.module_unit_defines.iter().map(|d| format!("-D{d}")));
         }
         resolved.libraries = libraries;
 
@@ -312,12 +314,9 @@ impl Runner<'_> {
         let mut scan_all = |wanted: &[Wanted]| -> Result<Vec<Scan>> {
             let found: Vec<Mutex<Option<Scan>>> = wanted.iter().map(|_| Mutex::new(None)).collect();
             let one = |i: usize| -> Result<Turn<()>> {
-                let Unit { source, local_flags, .. } = wanted[i].unit;
-                let mut args = common.clone();
-                args.extend(wanted[i].context_flags.iter().chain(local_flags).cloned());
-                if self.is_module_unit(source)? {
-                    args.extend(module_unit_flags.iter().cloned());
-                }
+                let Unit { source, language, local_flags, .. } = wanted[i].unit;
+                let flags = wanted[i].context_flags.iter().chain(local_flags);
+                let args = self.arguments(&common, *language, source, flags)?;
                 let key = self.with_flag_files(scanner.key(&args, source)?, &args)?;
                 let run = || {
                     let done = scanner.scan(key, &args, source)?;
@@ -343,7 +342,34 @@ impl Runner<'_> {
             }
         };
         let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)?;
-        Ok(Planned { build: resolved.build, toolchain, common, module_unit_flags, nodes })
+        Ok(Planned { build: resolved.build, toolchain, common, nodes })
+    }
+
+    /// All that a compile or scan of `source` is given but the source itself, the BMIs and the outputs.
+    fn arguments<'f>(
+        &self,
+        common: &Common,
+        language: Language,
+        source: &str,
+        flags: impl Iterator<Item = &'f String>,
+    ) -> Result<Vec<String>> {
+        let mut args = common.all.clone();
+        if language == Language::Cxx {
+            args.extend(common.cxx.iter().cloned());
+        }
+        args.extend(flags.cloned());
+        if language == Language::Cxx && self.is_module_unit(source)? {
+            args.extend(common.module_unit.iter().cloned());
+        }
+        // `clang++` would take C for C++. The assembler has no use for many flags, and that is no reason to warn.
+        let kind: &[&str] = match language {
+            Language::Cxx => &[],
+            Language::C => &["-x", "c"],
+            Language::Asm => &["-Wno-unused-command-line-argument", "-x", "assembler"],
+            Language::PreprocessedAsm => &["-Wno-unused-command-line-argument", "-x", "assembler-with-cpp"],
+        };
+        args.extend(kind.iter().map(|k| k.to_string()));
+        Ok(args)
     }
 
     /// Whether the cache has these contents.
@@ -378,11 +404,7 @@ impl Runner<'_> {
         for input in inputs {
             modules.extend(input.modules.iter().map(|(name, bmi)| (name.clone(), *bmi)));
         }
-        let mut args = plan.common.clone();
-        args.extend(node.flags.iter().cloned());
-        if self.is_module_unit(&node.subject)? {
-            args.extend(plan.module_unit_flags.iter().cloned());
-        }
+        let args = self.arguments(&plan.common, node.language, &node.subject, node.flags.iter())?;
         let bmi_only = node.action == Action::Bmi;
         let kind = if bmi_only { "bmi" } else { "compile" };
 
@@ -452,12 +474,17 @@ impl Runner<'_> {
                 args.extend(["-fmodules-reduced-bmi".to_string(), format!("-fmodule-output={bmi}")]);
             }
         }
-        args.extend(["-MD", "-MT", "x", "-MF", &depfile].map(String::from));
+        let lists_files = node.language != Language::Asm;
+        if lists_files {
+            args.extend(["-MD", "-MT", "x", "-MF", &depfile].map(String::from));
+        }
         let cmd =
             Cmd { program: plan.toolchain.clang.clone(), args, cwd: self.ws.root.clone(), env: Default::default() };
         let flag_files = self.flag_files(&cmd.args);
         let (done, said) = self.run(&cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
-        self.check_reads(&node.subject, &depfile, scan)?;
+        if lists_files {
+            self.check_reads(&node.subject, &depfile, scan)?;
+        }
         self.check_unchanged(scan.deps.iter().map(|(path, _)| path).chain(&flag_files))?;
         let keep = |path: &str| self.cache.put_file(&self.ws.root.join(path));
         let compiled = Compiled {

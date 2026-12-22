@@ -102,7 +102,7 @@ folder whenever no build is running.
 ## Limitations
 
 - Robin builds static libraries. It does not link executables.
-- C, assembly and Rust sources are not supported.
+- Rust sources are not supported.
 - Flags that read more flags from a file (`@file` and `--config`) are refused.
 - Changing a generated header recompiles every source that has the header's folder on its include path.
 

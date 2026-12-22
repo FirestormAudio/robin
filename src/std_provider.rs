@@ -4,7 +4,7 @@ use crate::files::{self, Hash};
 use crate::graph::StdModules;
 use crate::manifest::plain;
 use crate::process::{Cmd, run};
-use crate::resolve::{Resolved, Unit, link};
+use crate::resolve::{Language, Resolved, Unit, link};
 use crate::toolchain::Toolchain;
 use crate::{Error, Result, fail};
 use serde::Deserialize;
@@ -43,7 +43,7 @@ pub fn find(
     let mut add = |name: &str, source: String, folders: Vec<String>| {
         let mut local_flags = vec!["-Wno-reserved-module-identifier".to_string()];
         local_flags.extend(folders.into_iter().flat_map(|f| ["-isystem".to_string(), f]));
-        let unit = Unit { library: "std".into(), source, context_flags: vec![], local_flags };
+        let unit = Unit { library: "std".into(), source, language: Language::Cxx, context_flags: vec![], local_flags };
         modules.push((name.to_string(), unit));
     };
     if std.command.is_some() {

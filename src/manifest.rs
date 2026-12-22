@@ -59,6 +59,12 @@ pub struct Platform {
     pub toolchain: String,
     #[serde(default)]
     pub flags: Vec<String>,
+    /// Flags that only C++ sources get.
+    #[serde(default)]
+    pub cxx_flags: Vec<String>,
+    /// Flags that only C sources get.
+    #[serde(default)]
+    pub c_flags: Vec<String>,
     #[serde(default)]
     pub defines: Vec<String>,
 }
@@ -68,6 +74,12 @@ pub struct Platform {
 pub struct Profile {
     #[serde(default)]
     pub flags: Vec<String>,
+    /// Flags that only C++ sources get.
+    #[serde(default)]
+    pub cxx_flags: Vec<String>,
+    /// Flags that only C sources get.
+    #[serde(default)]
+    pub c_flags: Vec<String>,
     #[serde(default)]
     pub defines: Vec<String>,
     /// What each intent means in this profile.
@@ -144,6 +156,8 @@ pub struct Settings {
     pub use_: Vec<String>,
     pub sources: Vec<String>,
     pub flags: Vec<String>,
+    pub cxx_flags: Vec<String>,
+    pub c_flags: Vec<String>,
     pub defines: Vec<String>,
     pub include_dirs: Vec<String>,
     pub system_include_dirs: Vec<String>,
