@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod files;
 pub mod manifest;
+pub mod process;
 pub mod resolve;
 
 /// A failure, worded for the person running the build.
