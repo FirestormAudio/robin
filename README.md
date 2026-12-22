@@ -14,7 +14,7 @@ Robin is a build system for C++23 and C++26 modules, written in Rust and designe
 
 ## Requirements
 
-- Clang 23.1 or newer, with `clang-scan-deps` and `llvm-ar`
+- Clang 23.1 or newer, with `clang-scan-deps`, `llvm-ar` and `lld`
 - Linux, macOS or Windows (on Windows, for cross-compiling only)
 - Rust 1.97 or newer, to build Robin itself
 
@@ -69,10 +69,28 @@ export std::string greet(std::string_view name) {
 }
 ```
 
-Then build it:
+```toml
+# hello/robin.toml
+[executable.hello]
+sources = ["main.cpp"]
+deps = ["greet"]
+```
+
+```cpp
+// hello/main.cpp
+import std;
+import greet;
+
+int main() {
+	std::println("{}", greet("world"));
+}
+```
+
+Then build and run it:
 
 ```sh
 robin build debug
+.robin/out/debug/hello
 ```
 
 The library is written to `.robin/out/debug/libgreet.a`. Robin keeps all its files for a workspace in `.robin`,
@@ -101,7 +119,8 @@ folder whenever no build is running.
 
 ## Limitations
 
-- Robin builds static libraries. It does not link executables.
+- Libraries are static. Robin does not link shared libraries.
+- Linking needs `ld.lld` beside Clang, except on macOS, where Robin uses the system's linker.
 - Rust sources are not supported.
 - Flags that read more flags from a file (`@file` and `--config`) are refused.
 - Changing a generated header recompiles every source that has the header's folder on its include path.

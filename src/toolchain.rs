@@ -128,7 +128,8 @@ pub fn search_folders(toolchain: &Toolchain, flags: &[String], root: &Path) -> R
 /// libraries, so those are part of what it is; but it can have several versions installed side by side.
 fn libraries(folder: &Path, programs: &[PathBuf]) -> Vec<PathBuf> {
     let is_library = |n: &str| {
-        (n.starts_with("libLLVM") || n.starts_with("libclang-cpp")) && (n.contains(".so") || n.ends_with(".dylib"))
+        ["libLLVM", "libclang-cpp", "liblld"].iter().any(|l| n.starts_with(l))
+            && (n.contains(".so") || n.ends_with(".dylib"))
     };
     let mut all: Vec<(String, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -153,14 +154,40 @@ fn libraries(folder: &Path, programs: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
+/// The linker for a toolchain's programs, and what stands for its contents. A Mac's own is the one that knows its
+/// systems best.
+pub fn linker(name: &str, root: &Path, files: &Files) -> Result<(String, Hash)> {
+    let path = if cfg!(target_os = "macos") {
+        xcrun(&["--find", "ld"], root)?
+    } else {
+        format!("{}/bin/ld.lld{}", link(name, "root"), std::env::consts::EXE_SUFFIX)
+    };
+    let program = root.join(&path);
+    if !program.is_file() {
+        fail!("toolchain `{name}`: there is no {path} to link with");
+    }
+    let mut parts = vec![program];
+    parts.extend(libraries(&root.join(link(name, "root")).join("lib"), &parts));
+    let mut id = Vec::new();
+    for part in &parts {
+        id.push(files.hash(text(part)?)?.to_string());
+    }
+    Ok((path, Hash::of(&id.iter().map(|h| h.as_bytes()).collect::<Vec<_>>())))
+}
+
 fn mac_sdk(cwd: &Path) -> Result<String> {
-    let args = ["--sdk", "macosx", "--show-sdk-path"].map(String::from).into();
+    xcrun(&["--sdk", "macosx", "--show-sdk-path"], cwd)
+}
+
+/// Asks where something of Xcode's is.
+fn xcrun(question: &[&str], cwd: &Path) -> Result<String> {
+    let args = question.iter().map(|a| a.to_string()).collect();
     let mut env = std::collections::BTreeMap::new();
     env.extend(std::env::var("DEVELOPER_DIR").ok().map(|dir| ("DEVELOPER_DIR".to_string(), dir)));
     let done = run(&Cmd { program: "/usr/bin/xcrun".into(), args, cwd: cwd.into(), env }, cwd)?;
     let path = String::from_utf8_lossy(&done.stdout).trim().to_string();
     if !done.ok || path.is_empty() {
-        fail!("xcrun found no macOS SDK: {}", String::from_utf8_lossy(&done.stderr));
+        fail!("xcrun {} found nothing: {}", question.join(" "), String::from_utf8_lossy(&done.stderr));
     }
     Ok(path)
 }

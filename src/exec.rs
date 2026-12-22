@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+mod link;
+
 pub struct Options {
     pub jobs: usize,
     pub limits: Limits,
@@ -131,6 +133,11 @@ struct Planned {
     toolchain: Toolchain,
     common: Common,
     nodes: Vec<Node>,
+    /// Where the linker is and what stands for its contents, if anything is linked.
+    linker: Option<(String, Hash)>,
+    resolved: Resolved,
+    /// The targets asked for by name; all, if there are none.
+    wanted: Vec<String>,
 }
 
 /// The flags that a build gives every compile.
@@ -147,6 +154,7 @@ struct Common {
 #[derive(Default, Clone)]
 struct Made {
     object: Option<Hash>,
+    archive: Option<Hash>,
     /// Every module its importers reach through it, itself included, with its BMI.
     modules: BTreeMap<String, Hash>,
 }
@@ -159,8 +167,8 @@ struct Compiled {
     said: String,
 }
 
-/// What a command made, given the contents of the files its depfile listed.
-#[derive(Serialize, Deserialize)]
+/// What a command or a link made, given the contents of the files it listed as read.
+#[derive(Clone, Serialize, Deserialize)]
 struct Generated {
     deps: Vec<(String, Hash)>,
     outputs: Vec<(String, Hash)>,
@@ -210,6 +218,7 @@ impl Runner<'_> {
             let inputs: Vec<Made> = deps[i].iter().map(|d| made[*d].lock().unwrap().clone()).collect();
             let turn = match node.action {
                 Action::Archive => self.archive(plan, node, &inputs)?,
+                Action::Link => self.link(plan, node, &inputs)?,
                 _ => self.compile(plan, node, &inputs)?,
             };
             Ok(match turn {
@@ -278,7 +287,14 @@ impl Runner<'_> {
                 fail!("{} (library `{}`): this is not a C++, C or assembly source", unit.source, unit.library);
             }
         }
-        for flag in toolchain.base_flags.iter().chain(&resolved.platform_flags) {
+        for library in &mut libraries {
+            for flag in library.link_flags.iter_mut() {
+                *flag = commands.fill(flag)?;
+                refuse_indirect(flag).map_err(|e| Error(format!("{} `{}`: {e}", library.kind, library.name)))?;
+            }
+        }
+        let everywhere = toolchain.base_flags.iter().chain(&resolved.platform_flags).chain(&resolved.link_flags);
+        for flag in everywhere {
             refuse_indirect(flag).map_err(|e| Error(format!("build `{}`: {e}", resolved.build)))?;
         }
         let mut common = Common { all: toolchain.base_flags.clone(), ..Common::default() };
@@ -342,7 +358,10 @@ impl Runner<'_> {
             }
         };
         let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)?;
-        Ok(Planned { build: resolved.build, toolchain, common, nodes })
+        let build = resolved.build.clone();
+        let links = nodes.iter().any(|n| n.action == Action::Link);
+        let linker = links.then(|| toolchain::linker(&resolved.toolchain, &self.ws.root, &self.files)).transpose()?;
+        Ok(Planned { build, toolchain, common, nodes, linker, resolved, wanted: request.targets.clone() })
     }
 
     /// All that a compile or scan of `source` is given but the source itself, the BMIs and the outputs.
@@ -445,7 +464,7 @@ impl Runner<'_> {
         if let (Some(name), Some(bmi)) = (&scan.provides, compiled.bmi) {
             modules.insert(name.clone(), bmi);
         }
-        Ok(Turn::Done(Made { object: compiled.object, modules }))
+        Ok(Turn::Done(Made { object: compiled.object, modules, ..Made::default() }))
     }
 
     fn run_compile(
@@ -656,8 +675,28 @@ impl Runner<'_> {
             Turn::Claimed => return Ok(Turn::Claimed),
             Turn::Full => return Ok(Turn::Full),
         };
-        self.place(archive, &format!(".robin/out/{}/lib{}.a", plan.build, node.subject))?;
-        Ok(Turn::Done(Made::default()))
+        // One that is only linked into something wanted stays in the cache.
+        if plan.wanted.is_empty() || plan.wanted.contains(&node.subject) {
+            self.place(archive, &format!(".robin/out/{}/lib{}.a", plan.build, node.subject))?;
+        }
+        Ok(Turn::Done(Made { archive: Some(archive), ..Made::default() }))
+    }
+
+    /// What was made under `key` when the files found along the way were as they are now.
+    fn recorded(&self, key: Hash, what: &str) -> Option<Generated> {
+        let records: Vec<Generated> = self.cache.get(Kind::Actions, key)?;
+        let holds = |g: &Generated| {
+            g.deps.iter().all(|(path, hash)| self.files.hash(path).is_ok_and(|now| now == *hash))
+                && g.outputs.iter().all(|(_, blob)| self.has(*blob))
+        };
+        records.into_iter().find(holds).inspect(|g| self.show(key, what, &g.said))
+    }
+
+    fn record(&self, key: Hash, made: Generated) -> Result<()> {
+        let mut records: Vec<Generated> = self.cache.get(Kind::Actions, key).unwrap_or_default();
+        records.insert(0, made);
+        records.truncate(16);
+        self.cache.put(Kind::Actions, key, &records)
     }
 
     fn note(&self, kind: &'static str, node: &Node) {
@@ -673,10 +712,8 @@ fn member(source: &str) -> String {
 }
 
 fn uses_commands(library: &crate::resolve::Library) -> bool {
-    library
-        .units
-        .iter()
-        .any(|u| u.source.contains('{') || u.context_flags.iter().chain(&u.local_flags).any(|f| f.contains('{')))
+    let flags = library.units.iter().flat_map(|u| u.context_flags.iter().chain(&u.local_flags).chain([&u.source]));
+    flags.chain(&library.link_flags).any(|text| text.contains('{'))
 }
 
 /// Flags that stand for others would hide those from Robin, which has to know them to tell modules apart.
@@ -779,16 +816,8 @@ impl Commands<'_> {
         }
         let key = key.finish();
 
-        let records = || runner.cache.get::<Vec<Generated>>(Kind::Actions, key).unwrap_or_default();
-        let holds = |g: &Generated| {
-            g.deps.iter().all(|(path, hash)| runner.files.hash(path).is_ok_and(|now| now == *hash))
-                && g.outputs.iter().all(|(_, blob)| runner.has(*blob))
-        };
         let what = format!("command {name}");
-        let known = || {
-            let found = records().into_iter().find(|g| holds(g));
-            found.inspect(|g| runner.show(key, &what, &g.said)).map(|g| g.outputs)
-        };
+        let known = || runner.recorded(key, &what).map(|g| g.outputs);
         let run = || {
             let mut tries = 0;
             let (record, peak) = loop {
@@ -802,10 +831,7 @@ impl Commands<'_> {
             runner.check_unchanged(inputs.iter().map(|(path, _)| path))?;
             runner.show(key, &what, &record.said);
             let outputs = record.outputs.clone();
-            let mut records = records();
-            records.insert(0, record);
-            records.truncate(16);
-            runner.cache.put(Kind::Actions, key, &records)?;
+            runner.record(key, record)?;
             let context = graph::context(self.toolchain.id, &[]);
             runner.ran.lock().unwrap().push(Ran { kind: "command", subject: name.into(), context });
             Ok((outputs, peak))

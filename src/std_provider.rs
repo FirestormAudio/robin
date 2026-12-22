@@ -43,7 +43,13 @@ pub fn find(
     let mut add = |name: &str, source: String, folders: Vec<String>| {
         let mut local_flags = vec!["-Wno-reserved-module-identifier".to_string()];
         local_flags.extend(folders.into_iter().flat_map(|f| ["-isystem".to_string(), f]));
-        let unit = Unit { library: "std".into(), source, language: Language::Cxx, context_flags: vec![], local_flags };
+        let unit = Unit {
+            library: "std".into(),
+            source,
+            language: Language::Cxx,
+            context_flags: resolved.std_flags.clone(),
+            local_flags,
+        };
         modules.push((name.to_string(), unit));
     };
     if std.command.is_some() {

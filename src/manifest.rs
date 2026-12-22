@@ -67,6 +67,8 @@ pub struct Platform {
     pub c_flags: Vec<String>,
     #[serde(default)]
     pub defines: Vec<String>,
+    #[serde(default)]
+    pub link_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,6 +84,8 @@ pub struct Profile {
     pub c_flags: Vec<String>,
     #[serde(default)]
     pub defines: Vec<String>,
+    #[serde(default)]
+    pub link_flags: Vec<String>,
     /// What each intent means in this profile.
     #[serde(default)]
     pub speed: Vec<String>,
@@ -132,7 +136,16 @@ pub struct Command {
     pub depfile: Option<String>,
 }
 
+/// What becomes of a target's objects.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Library,
+    Executable,
+}
+
 pub struct Library {
+    pub kind: Kind,
     /// The folder of its robin.toml, relative to the root; empty at the root.
     pub dir: String,
     /// The robin.toml it came from, for messages.
@@ -164,6 +177,12 @@ pub struct Settings {
     pub deps: Vec<String>,
     pub private_deps: Vec<String>,
     pub compile_deps: Vec<String>,
+    /// Libraries it needs when linking only.
+    pub link_deps: Vec<String>,
+    /// Given to the link of every executable that this is part of.
+    pub link_flags: Vec<String>,
+    /// Libraries of the system's, without the `lib` and the ending.
+    pub system_libs: Vec<String>,
     pub optimize: Option<Intent>,
     pub public: Public,
     pub files: Map<FileSettings>,
@@ -212,6 +231,7 @@ struct RootFile {
     tool: Map<Tool>,
     command: Map<Command>,
     library: Map<Settings>,
+    executable: Map<Settings>,
 }
 
 #[derive(Default, Deserialize)]
@@ -219,10 +239,11 @@ struct RootFile {
 struct NestedFile {
     command: Map<Command>,
     library: Map<Settings>,
+    executable: Map<Settings>,
 }
 
 const NAME: &str = "robin.toml";
-const UNSUPPORTED: [&str; 6] = ["test", "executable", "plugin", "cargo", "fetch", "rule"];
+const UNSUPPORTED: [&str; 5] = ["test", "plugin", "cargo", "fetch", "rule"];
 
 pub fn load(root: &Path) -> Result<Workspace> {
     let root = match std::fs::canonicalize(root) {
@@ -246,11 +267,15 @@ pub fn load(root: &Path) -> Result<Workspace> {
         };
         let nested = if dir.is_empty() {
             top = parse(&file, &text)?;
-            NestedFile { command: std::mem::take(&mut top.command), library: std::mem::take(&mut top.library) }
+            NestedFile {
+                command: std::mem::take(&mut top.command),
+                library: std::mem::take(&mut top.library),
+                executable: std::mem::take(&mut top.executable),
+            }
         } else {
             parse(&file, &text)?
         };
-        for name in nested.command.keys().chain(nested.library.keys()) {
+        for name in nested.command.keys().chain(nested.library.keys()).chain(nested.executable.keys()) {
             if let Some(other) = targets.insert(name.clone(), file.clone()) {
                 fail!("target `{name}` is declared in both {other} and {file}");
             }
@@ -260,8 +285,10 @@ pub fn load(root: &Path) -> Result<Workspace> {
             command.inputs = tree.expand(dir, &command.inputs).map_err(at)?;
             commands.insert(name, command);
         }
-        for (name, settings) in nested.library {
-            libraries.insert(name, Library { dir: dir.clone(), file: file.clone(), settings });
+        for (kind, targets) in [(Kind::Library, nested.library), (Kind::Executable, nested.executable)] {
+            for (name, settings) in targets {
+                libraries.insert(name, Library { kind, dir: dir.clone(), file: file.clone(), settings });
+            }
         }
         texts.insert(file, text);
     }
@@ -287,7 +314,7 @@ pub fn load(root: &Path) -> Result<Workspace> {
         let place = Place {
             file: &library.file,
             dir: &library.dir,
-            what: format!("library `{name}`"),
+            what: format!("{} `{name}`", library.kind),
             text: &texts[&library.file],
         };
         ws.finish(&tree, &place, &mut library.settings)?;
@@ -335,6 +362,15 @@ struct Place<'a> {
 impl Place<'_> {
     fn error(&self, message: impl std::fmt::Display) -> Error {
         Error(format!("{}: {}: {message}", self.file, self.what))
+    }
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Kind::Library => "library",
+            Kind::Executable => "executable",
+        })
     }
 }
 
@@ -435,7 +471,7 @@ impl Workspace {
         }
         let owners = self.presets.iter().map(|(n, s)| (NAME, format!("preset `{n}`"), s));
         let owners = owners.chain(self.libraries.iter().map(|(n, l)| {
-            let what = format!("library `{n}`");
+            let what = format!("{} `{n}`", l.kind);
             (l.file.as_str(), what, &l.settings)
         }));
         for (file, what, settings) in owners {
@@ -443,8 +479,12 @@ impl Workspace {
                 known(&self.presets, "preset", preset, file, &what)?;
             }
             for block in std::iter::once(settings).chain(settings.when.iter().map(|(_, s)| s)) {
-                for dep in block.deps.iter().chain(&block.private_deps).chain(&block.compile_deps) {
+                let deps = block.deps.iter().chain(&block.private_deps);
+                for dep in deps.chain(&block.compile_deps).chain(&block.link_deps) {
                     known(&self.libraries, "library", dep, file, &what)?;
+                    if self.libraries[dep].kind != Kind::Library {
+                        fail!("{file}: {what}: `{dep}` is an executable, which nothing can depend on");
+                    }
                 }
             }
         }
