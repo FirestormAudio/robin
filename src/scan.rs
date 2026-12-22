@@ -302,7 +302,11 @@ fn assembler_files(text: &str) -> Result<Vec<String>> {
         while let Some((_, rest)) = statement.split_once(':').filter(|(label, _)| !label.contains(['"', ' ', '\t'])) {
             statement = rest.trim_start();
         }
-        let Some(name) = [".include", ".incbin"].iter().find_map(|d| statement.strip_prefix(d)) else { continue };
+        // The assembler takes capitals as well.
+        let directive = [".include", ".incbin"]
+            .into_iter()
+            .find(|d| statement.get(..d.len()).is_some_and(|start| start.eq_ignore_ascii_case(d)));
+        let Some(name) = directive.map(|d| &statement[d.len()..]) else { continue };
         if !name.starts_with(['"', ' ', '\t']) {
             continue;
         }

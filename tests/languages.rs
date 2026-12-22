@@ -77,6 +77,18 @@ fn files_the_assembler_reads_count() {
 }
 
 #[test]
+fn directives_in_capitals_count_too() {
+    let s = space(&[("small.s", ".INCLUDE \"low/part.inc\"\n")]);
+    s.put("low/part.inc", ".data\npart: .IncBin \"low/table.bin\"\n");
+    s.put("low/table.bin", "1");
+    s.build(&["debug:low"]);
+    s.put("low/table.bin", "2");
+    assert_eq!(s.build(&["debug:low"]).list(), ["archive low", "compile low/small.s"]);
+    s.edit("low/part.inc", "part:", "part2:\npart:");
+    assert_eq!(s.build(&["debug:low"]).list(), ["archive low", "compile low/small.s"]);
+}
+
+#[test]
 fn cxx_flags_do_not_split_c_results() {
     let s = space(&[("low.c", C), ("big.S", ".data\n.globl big\nbig: .long V\n")]);
     s.put("low/low.h", "#define LOW 1\n");
