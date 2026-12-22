@@ -75,7 +75,8 @@ Then build it:
 robin build debug
 ```
 
-The library is written to `.robin/out/debug/libgreet.a`.
+The library is written to `.robin/out/debug/libgreet.a`. Robin keeps all its files for a workspace in `.robin`, so add
+that folder to your `.gitignore`.
 
 ## Usage
 
@@ -95,7 +96,7 @@ robin build debug --option log=trace   # set an option that robin.toml declares,
 | `ROBIN_MEMORY` | Memory that all running builds share, such as `16G` | 75% of the machine's memory |
 | `ROBIN_CACHE` | The cache folder | `~/.cache/robin`, `~/Library/Caches/robin` or `%LOCALAPPDATA%\robin` |
 
-Robin does not limit the cache's size. You can delete the folder whenever no build is running.
+On Linux, the cache follows `XDG_CACHE_HOME` if that is set. Robin does not limit the cache's size. You can delete the folder whenever no build is running.
 
 ## Limitations
 

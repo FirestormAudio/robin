@@ -47,9 +47,16 @@ def main(out, clang, *flags):
     listing = [clang, *flags, "-w", "-Wno-reserved-module-identifier", *(f"-isystem{d}" for d in searched)]
     subprocess.run([*listing, "-M", "-MF", depfile, "-x", "c++", source], check=True)
 
-    listed = Path(depfile).read_text()
-    config = re.search(r"([^ \t\n\\]+)/__config[ \t\n\\]", listed)
-    include = config[1] if config else os.path.dirname(os.path.dirname(source))
+    # On Windows clang separates some of the names with `\\`. Elsewhere in a depfile that is an escape.
+    listed = re.sub(r"\\(?=[^\s#\\])", "/", Path(depfile).read_text())
+    Path(depfile).write_text(listed)
+    if os.path.basename(manifest).startswith("libc++"):
+        config = re.search(r"([^ \t\n\\]+)/__config[ \t\n\\]", listed)
+        if not config:
+            sys.exit(f"a compile of {source} reads no <__config>")
+        include = config[1]
+    else:
+        include = os.path.dirname(os.path.dirname(source))
 
     def script(name, *args):
         subprocess.run([sys.executable, f"scripts/{name}", *args], check=True)
