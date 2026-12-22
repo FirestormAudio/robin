@@ -3,6 +3,8 @@ pub mod files;
 pub mod manifest;
 pub mod process;
 pub mod resolve;
+pub mod scan;
+pub mod toolchain;
 
 /// A failure, worded for the person running the build.
 #[derive(Debug, Clone, PartialEq, Eq)]

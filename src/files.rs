@@ -222,7 +222,7 @@ impl Files {
             .iter()
             .filter_map(|n| listing.by_name.get(n))
             .flatten()
-            .filter(|f| dirs.iter().any(|d| is_under(f, d)))
+            .filter(|f| dirs.iter().any(|d| inside(f, d).is_some()))
             .cloned()
             .collect();
         found.sort();
@@ -231,7 +231,7 @@ impl Files {
 
     /// Every file of the workspace anywhere under `dirs`.
     pub fn under(&self, dirs: &[String]) -> Vec<String> {
-        self.listing().all.iter().filter(|f| dirs.iter().any(|d| is_under(f, d))).cloned().collect()
+        self.listing().all.iter().filter(|f| dirs.iter().any(|d| inside(f, d).is_some())).cloned().collect()
     }
 
     /// Remembers this run's hashes for the next one, except those of files too new to trust.
@@ -265,8 +265,9 @@ pub fn name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn is_under(file: &str, dir: &str) -> bool {
-    dir == "." || file.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+/// The path of `file` from the folder `dir`, if it is anywhere in it.
+pub fn inside<'a>(file: &'a str, dir: &str) -> Option<&'a str> {
+    if dir == "." { Some(file) } else { file.strip_prefix(dir)?.strip_prefix('/') }
 }
 
 const STATE: &str = ".robin/hashes.json";

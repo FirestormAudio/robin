@@ -284,7 +284,7 @@ pub fn load(root: &Path) -> Result<Workspace> {
 }
 
 /// Windows' canonical paths start with `\\?\`, which clang does not accept.
-fn plain(path: PathBuf) -> PathBuf {
+pub fn plain(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
         Some(p) if !p.starts_with("UNC") => PathBuf::from(p),
         _ => path,
