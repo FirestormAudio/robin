@@ -1,0 +1,531 @@
+//! Turns the manifests and a build name into compile units with their flags.
+use crate::manifest::{Command, Intent, Lto, Public, Settings, Std, When, Workspace, glob};
+use crate::{Error, Result, fail};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// One source, and the flags its own build gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    pub library: String,
+    pub source: String,
+    /// Flags a module this unit imports must also be built with.
+    pub context_flags: Vec<String>,
+    /// Defines and include folders: they stay with the source, whoever it is compiled for.
+    pub local_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Library {
+    pub name: String,
+    pub units: Vec<Unit>,
+    /// The libraries it lists itself, whose modules it may import.
+    pub visible: BTreeSet<String>,
+    /// The robin.toml it came from, for messages.
+    pub file: String,
+}
+
+/// `{name}` for a command, a tool or `{clang}` is still in the strings here: its value is known only once it has run.
+#[derive(Debug)]
+pub struct Resolved {
+    pub build: String,
+    pub toolchain: String,
+    /// Dependencies come before the libraries that use them.
+    pub libraries: Vec<Library>,
+    pub commands: BTreeMap<String, Command>,
+    pub std: Option<Std>,
+    /// The platform's and profile's flags, which `import std` starts from.
+    pub platform_flags: Vec<String>,
+}
+
+pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>) -> Result<Resolved> {
+    let Some(chosen) = ws.builds.get(build) else {
+        let known = ws.builds.keys().cloned().collect::<Vec<_>>().join(", ");
+        fail!("there is no build `{build}` (there is {known})");
+    };
+    let mut options: BTreeMap<&str, &str> =
+        ws.options.iter().map(|(name, o)| (name.as_str(), o.default.as_str())).collect();
+    options.extend(chosen.options.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    for (name, value) in overrides {
+        ws.check_option(name, value)?;
+        options.insert(name, value);
+    }
+    let platform = &ws.platforms[&chosen.platform];
+    let active = Active {
+        ws,
+        build,
+        platform: &chosen.platform,
+        profile: &chosen.profile,
+        options,
+        toolchain: &platform.toolchain,
+    };
+
+    let profile = &ws.profiles[&chosen.profile];
+    let mut platform_flags = platform.flags.clone();
+    platform_flags.extend(platform.defines.iter().map(|d| format!("-D{d}")));
+    platform_flags.extend(profile.flags.iter().cloned());
+    platform_flags.extend(profile.defines.iter().map(|d| format!("-D{d}")));
+    platform_flags.extend(profile.lto.map(|lto| match lto {
+        Lto::Thin => "-flto=thin".to_string(),
+        Lto::Full => "-flto=full".to_string(),
+    }));
+    let platform_flags =
+        active.expand_all(&platform_flags).map_err(|e| in_file("robin.toml", &format!("build `{build}`"), e))?;
+
+    let mut libraries = Vec::new();
+    for name in ordered(ws, &active)? {
+        libraries.push(active.library(name, &platform_flags)?);
+    }
+    let mut commands = BTreeMap::new();
+    for (name, command) in &ws.commands {
+        let expanded = || -> Result<Command> {
+            Ok(Command {
+                run: active.expand_all(&command.run)?,
+                inputs: active.expand_all(&command.inputs)?,
+                outputs: command.outputs.clone(),
+                depfile: command.depfile.clone(),
+            })
+        };
+        commands.insert(name.clone(), expanded().map_err(|e| in_file("robin.toml", &format!("command `{name}`"), e))?);
+    }
+    let std = match &ws.toolchains[&platform.toolchain].std {
+        None => None,
+        Some(std) => Some(Std {
+            manifest: std.manifest.as_deref().map(|m| active.expand(m)).transpose()?,
+            command: std.command.clone(),
+            include_first: std.include_first.as_deref().map(|m| active.expand(m)).transpose()?,
+            module_unit_defines: std.module_unit_defines.clone(),
+            include_dirs: active.expand_all(&std.include_dirs)?,
+        }),
+    };
+    Ok(Resolved {
+        build: build.into(),
+        toolchain: platform.toolchain.clone(),
+        libraries,
+        commands,
+        std,
+        platform_flags,
+    })
+}
+
+fn in_file(file: &str, what: &str, e: Error) -> Error {
+    Error(format!("{file}: {what}: {e}"))
+}
+
+/// The choices one build makes.
+struct Active<'a> {
+    ws: &'a Workspace,
+    build: &'a str,
+    platform: &'a str,
+    profile: &'a str,
+    options: BTreeMap<&'a str, &'a str>,
+    toolchain: &'a str,
+}
+
+impl<'a> Active<'a> {
+    fn applies(&self, when: &When) -> bool {
+        match when {
+            When::Name(name) => [self.build, self.platform, self.profile].contains(&name.as_str()),
+            When::Option { name, value } => self.options.get(name.as_str()) == Some(&value.as_str()),
+        }
+    }
+
+    /// `settings`, then each of its `when` blocks that applies.
+    fn blocks(&self, settings: &'a Settings) -> impl Iterator<Item = &'a Settings> {
+        let when = settings.when.iter().filter(|(when, _)| self.applies(when)).map(|(_, s)| s);
+        std::iter::once(settings).chain(when)
+    }
+
+    /// The presets `settings` uses, each once and after the presets it uses itself.
+    fn presets(&self, settings: &'a Settings, found: &mut Vec<&'a str>, path: &mut Vec<&'a str>) -> Result<()> {
+        for name in &settings.use_ {
+            if path.contains(&name.as_str()) {
+                fail!("presets use each other: {} -> {name}", path.join(" -> "));
+            }
+            if found.contains(&name.as_str()) {
+                continue;
+            }
+            path.push(name);
+            self.presets(&self.ws.presets[name], found, path)?;
+            path.pop();
+            found.push(name);
+        }
+        Ok(())
+    }
+
+    fn library(&self, name: &str, platform_flags: &[String]) -> Result<Library> {
+        let library = &self.ws.libraries[name];
+        self.units(name, platform_flags).map_err(|e| in_file(&library.file, &format!("library `{name}`"), e))
+    }
+
+    fn units(&self, name: &str, platform_flags: &[String]) -> Result<Library> {
+        let library = &self.ws.libraries[name];
+        let blocks = self.all_blocks(&library.settings)?;
+        let intent = blocks.iter().filter_map(|b| b.optimize).next_back().unwrap_or(Intent::Speed);
+        let flags: Vec<String> = blocks.iter().flat_map(|b| b.flags.iter().cloned()).collect();
+
+        let mut local = Local::default();
+        for block in &blocks {
+            local.add(&block.defines, &block.include_dirs, &block.system_include_dirs);
+        }
+        for public in self.public(name)? {
+            local.add(&public.defines, &public.include_dirs, &public.system_include_dirs);
+        }
+
+        let mut sources = Vec::new();
+        for source in blocks.iter().flat_map(|b| &b.sources) {
+            if !sources.contains(source) {
+                sources.push(source.clone());
+            }
+        }
+        let mut units = Vec::new();
+        for source in sources {
+            let mut intent = intent;
+            let (mut file_flags, mut file_defines) = (Vec::new(), Vec::new());
+            for (pattern, file) in blocks.iter().flat_map(|b| &b.files) {
+                if glob(pattern)?.is_match(&source) {
+                    intent = file.optimize.unwrap_or(intent);
+                    file_flags.extend(file.flags.iter().cloned());
+                    file_defines.extend(file.defines.iter().cloned());
+                }
+            }
+            let mut context = platform_flags.to_vec();
+            context.extend(self.expand_all(self.intent(intent))?);
+            context.extend(self.expand_all(&flags)?);
+            context.extend(self.expand_all(&file_flags)?);
+            let mut own = local.clone();
+            own.add(&file_defines, &[], &[]);
+            units.push(Unit {
+                library: name.into(),
+                source: self.expand(&source)?,
+                context_flags: context,
+                local_flags: self.expand_all(&own.flags())?,
+            });
+        }
+        let visible = self.dependencies(name)?.into_iter().map(|(dep, _)| dep.to_string()).collect();
+        Ok(Library { name: name.into(), units, visible, file: library.file.clone() })
+    }
+
+    fn all_blocks(&self, settings: &'a Settings) -> Result<Vec<&'a Settings>> {
+        let mut presets = Vec::new();
+        self.presets(settings, &mut presets, &mut Vec::new())?;
+        let owners = presets.into_iter().map(|p| &self.ws.presets[p]).chain([settings]);
+        Ok(owners.flat_map(|s| self.blocks(s)).collect())
+    }
+
+    fn intent(&self, intent: Intent) -> &'a [String] {
+        let profile = &self.ws.profiles[self.profile];
+        match intent {
+            Intent::Speed => &profile.speed,
+            Intent::Size => &profile.size,
+            Intent::Debug => &profile.debug,
+        }
+    }
+
+    /// The libraries `name` lists, and whether each is passed on to its own dependents.
+    fn dependencies(&self, name: &str) -> Result<Vec<(&'a str, bool)>> {
+        let mut found: Vec<(&str, bool)> = Vec::new();
+        for block in self.all_blocks(&self.ws.libraries[name].settings)? {
+            let private = block.private_deps.iter().chain(&block.compile_deps).map(|d| (d.as_str(), false));
+            for (dep, passed_on) in block.deps.iter().map(|d| (d.as_str(), true)).chain(private) {
+                match found.iter_mut().find(|(d, _)| *d == dep) {
+                    Some(known) => known.1 |= passed_on,
+                    None => found.push((dep, passed_on)),
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The public settings `name` compiles with: its own, then those of every library it can see.
+    fn public(&self, name: &str) -> Result<Vec<&'a Public>> {
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::from([name.to_string()]);
+        let mut pending = vec![name.to_string()];
+        while let Some(library) = pending.pop() {
+            for block in self.all_blocks(&self.ws.libraries[&library].settings)? {
+                found.push(&block.public);
+            }
+            for (dep, passed_on) in self.dependencies(&library)?.into_iter().rev() {
+                if (passed_on || library == name) && seen.insert(dep.to_string()) {
+                    pending.push(dep.to_string());
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn expand_all(&self, texts: &[String]) -> Result<Vec<String>> {
+        texts.iter().map(|t| self.expand(t)).collect()
+    }
+
+    /// Fills in `{option}`, `{option.index}` and the toolchain's folders. Braces around anything that is not a plain
+    /// name are left alone.
+    fn expand(&self, text: &str) -> Result<String> {
+        expand(text, |name| {
+            if let Some(value) = self.options.get(name) {
+                return Some(value.to_string());
+            }
+            if let Some(option) = name.strip_suffix(".index") {
+                let value = self.options.get(option)?;
+                return Some(self.ws.options[option].values.iter().position(|v| v == value)?.to_string());
+            }
+            if name == "root" || self.ws.toolchains[self.toolchain].links.contains_key(name) {
+                return Some(link(self.toolchain, name));
+            }
+            let later =
+                self.ws.commands.contains_key(name) || self.ws.tools.contains_key(name) || BUILT_IN.contains(&name);
+            later.then(|| format!("{{{name}}}"))
+        })
+    }
+}
+
+/// Placeholders the executor fills in: the compiler, a command's scratch output folder, and the platform's flags.
+pub const BUILT_IN: [&str; 3] = ["clang", "out", "flags"];
+
+/// Where the workspace reaches folder `name` of a toolchain, the same in every checkout.
+pub fn link(toolchain: &str, name: &str) -> String {
+    format!(".robin/tc/{toolchain}/{name}")
+}
+
+/// Replaces each `{name}` in `text` with what `value` gives for it.
+pub fn expand(text: &str, value: impl Fn(&str) -> Option<String>) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let end = rest.find('}').unwrap_or(0);
+        let name = rest.get(1..end).unwrap_or("");
+        let plain = name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+        if plain {
+            match value(name) {
+                Some(v) => out.push_str(&v),
+                None => fail!("`{text}`: nothing is called `{{{name}}}`"),
+            }
+            rest = &rest[end + 1..];
+        } else {
+            out.push('{');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+#[derive(Default, Clone)]
+struct Local {
+    defines: Vec<String>,
+    include_dirs: Vec<String>,
+    system_include_dirs: Vec<String>,
+}
+
+impl Local {
+    fn add(&mut self, defines: &[String], include_dirs: &[String], system_include_dirs: &[String]) {
+        for (list, more) in [
+            (&mut self.defines, defines),
+            (&mut self.include_dirs, include_dirs),
+            (&mut self.system_include_dirs, system_include_dirs),
+        ] {
+            for item in more {
+                if !list.contains(item) {
+                    list.push(item.clone());
+                }
+            }
+        }
+    }
+
+    fn flags(&self) -> Vec<String> {
+        let mut flags: Vec<String> = self.defines.iter().map(|d| format!("-D{d}")).collect();
+        flags.extend(self.include_dirs.iter().map(|d| format!("-I{d}")));
+        flags.extend(self.system_include_dirs.iter().flat_map(|d| ["-isystem".to_string(), d.clone()]));
+        flags
+    }
+}
+
+/// Every library, dependencies first.
+fn ordered<'a>(ws: &'a Workspace, active: &Active<'a>) -> Result<Vec<&'a str>> {
+    fn visit<'a>(active: &Active<'a>, name: &'a str, done: &mut Vec<&'a str>, path: &mut Vec<&'a str>) -> Result<()> {
+        if done.contains(&name) {
+            return Ok(());
+        }
+        if let Some(at) = path.iter().position(|p| *p == name) {
+            fail!("libraries depend on each other: {} -> {name}", path[at..].join(" -> "));
+        }
+        path.push(name);
+        for (dep, _) in active.dependencies(name)? {
+            visit(active, dep, done, path)?;
+        }
+        path.pop();
+        done.push(name);
+        Ok(())
+    }
+    let mut done = Vec::new();
+    for name in ws.libraries.keys() {
+        visit(active, name, &mut done, &mut Vec::new())?;
+    }
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::load;
+
+    const ROOT: &str = r#"
+[toolchain.t]
+root = "/usr"
+links = { runtimes = "rt" }
+[platform.device]
+toolchain = "t"
+flags = ["-platform", "--sysroot={runtimes}"]
+defines = ["PLATFORM"]
+[profile.release]
+flags = ["-profile"]
+speed = ["-O2"]
+size = ["-Oz"]
+lto = "thin"
+[profile.debug]
+speed = ["-Og"]
+[option.log_floor]
+values = ["trace", "debug", "info", "warn", "error", "off"]
+default = "debug"
+[build.fw]
+platform = "device"
+profile = "release"
+options = { log_floor = "off" }
+[build.dev]
+platform = "device"
+profile = "debug"
+[preset.first]
+flags = ["-first"]
+when.device.flags = ["-first-device"]
+[preset.second]
+use = ["first"]
+flags = ["-second"]
+"#;
+
+    fn build(libraries: &str, name: &str) -> Result<Resolved> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("robin.toml"), format!("{ROOT}{libraries}")).unwrap();
+        for f in ["a.cpp", "b.cpp", "c.cpp"] {
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        resolve(&load(dir.path())?, name, &BTreeMap::new())
+    }
+
+    fn unit(r: &Resolved, source: &str) -> Unit {
+        r.libraries.iter().flat_map(|l| &l.units).find(|u| u.source == source).unwrap().clone()
+    }
+
+    #[test]
+    fn flags_come_in_the_documented_order() {
+        let r = build(
+            "[library.a]\nuse = [\"second\"]\nsources = [\"a.cpp\"]\nflags = [\"-target\"]\nfiles.\"a.cpp\".flags = [\"-file\"]\n",
+            "fw",
+        );
+        let expected = [
+            "-platform",
+            "--sysroot=.robin/tc/t/runtimes",
+            "-DPLATFORM",
+            "-profile",
+            "-flto=thin",
+            "-O2",
+            "-first",
+            "-first-device",
+            "-second",
+            "-target",
+            "-file",
+        ];
+        assert_eq!(unit(&r.unwrap(), "a.cpp").context_flags, expected);
+    }
+
+    #[test]
+    fn when_applies_only_to_the_active_name() {
+        let text = "[library.a]\nsources = [\"a.cpp\"]\nwhen.release.sources = [\"b.cpp\"]\nwhen.dev.defines = [\"DEV\"]\nwhen.log_floor.off.defines = [\"QUIET\"]\n";
+        let fw = build(text, "fw").unwrap();
+        assert_eq!(fw.libraries[0].units.len(), 2);
+        assert_eq!(unit(&fw, "a.cpp").local_flags, ["-DQUIET"]);
+        let dev = build(text, "dev").unwrap();
+        assert_eq!(dev.libraries[0].units.len(), 1);
+        assert_eq!(unit(&dev, "a.cpp").local_flags, ["-DDEV"]);
+    }
+
+    #[test]
+    fn option_value_and_index_reach_defines() {
+        let text =
+            "[library.a]\nsources = [\"a.cpp\"]\ndefines = [\"F={log_floor.index}\", \"N={log_floor}\", \"X={1,2}\"]\n";
+        assert_eq!(unit(&build(text, "fw").unwrap(), "a.cpp").local_flags, ["-DF=5", "-DN=off", "-DX={1,2}"]);
+        assert_eq!(unit(&build(text, "dev").unwrap(), "a.cpp").local_flags, ["-DF=1", "-DN=debug", "-DX={1,2}"]);
+    }
+
+    #[test]
+    fn unknown_placeholder_is_an_error() {
+        let e = build("[library.a]\nsources = [\"a.cpp\"]\ndefines = [\"F={flor}\"]\n", "fw").unwrap_err().to_string();
+        assert!(e.contains("{flor}") && e.contains("library `a`"), "{e}");
+    }
+
+    #[test]
+    fn overrides_win_and_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("{ROOT}[library.a]\nsources = [\"a.cpp\"]\ndefines = [\"N={{log_floor}}\"]\n");
+        std::fs::write(dir.path().join("robin.toml"), text).unwrap();
+        std::fs::write(dir.path().join("a.cpp"), "").unwrap();
+        let ws = load(dir.path()).unwrap();
+        let with = |k: &str, v: &str| resolve(&ws, "fw", &BTreeMap::from([(k.to_string(), v.to_string())]));
+        assert_eq!(unit(&with("log_floor", "info").unwrap(), "a.cpp").local_flags, ["-DN=info"]);
+        assert!(with("log_floor", "loud").unwrap_err().to_string().contains("loud"));
+        assert!(with("lgo_floor", "info").unwrap_err().to_string().contains("lgo_floor"));
+        assert!(resolve(&ws, "nope", &BTreeMap::new()).unwrap_err().to_string().contains("nope"));
+    }
+
+    const CHAIN: &str = "[library.a]\nsources = [\"a.cpp\"]\ndefines = [\"A_PRIVATE\"]\nflags = [\"-a\"]\npublic = { defines = [\"A\"], include_dirs = [\"inc\"], system_include_dirs = [\"sys\"] }\n";
+
+    #[test]
+    fn public_settings_pass_through_deps_only() {
+        let through = |kind: &str| {
+            let text = format!(
+                "{CHAIN}[library.b]\nsources = [\"b.cpp\"]\n{kind} = [\"a\"]\n[library.c]\nsources = [\"c.cpp\"]\ndeps = [\"b\"]\n"
+            );
+            let r = build(&text, "fw").unwrap();
+            (unit(&r, "b.cpp").local_flags, unit(&r, "c.cpp").local_flags)
+        };
+        let public = ["-DA", "-Iinc", "-isystem", "sys"];
+        assert_eq!(through("deps"), (public.map(String::from).to_vec(), public.map(String::from).to_vec()));
+        assert_eq!(through("private_deps"), (public.map(String::from).to_vec(), vec![]));
+        assert_eq!(through("compile_deps"), (public.map(String::from).to_vec(), vec![]));
+    }
+
+    #[test]
+    fn library_flags_stay_private() {
+        let r = build(&format!("{CHAIN}[library.b]\nsources = [\"b.cpp\"]\ndeps = [\"a\"]\n"), "fw").unwrap();
+        assert!(unit(&r, "a.cpp").context_flags.contains(&"-a".to_string()));
+        assert!(!unit(&r, "b.cpp").context_flags.contains(&"-a".to_string()));
+        assert_eq!(unit(&r, "a.cpp").local_flags, ["-DA_PRIVATE", "-DA", "-Iinc", "-isystem", "sys"]);
+        assert_eq!(r.libraries[1].visible, BTreeSet::from(["a".to_string()]));
+    }
+
+    #[test]
+    fn file_override_replaces_the_intent() {
+        let text = "[library.a]\nsources = [\"a.cpp\", \"b.cpp\"]\noptimize = \"size\"\nfiles.\"b.cpp\".optimize = \"speed\"\n";
+        let r = build(text, "fw").unwrap();
+        let level = |f: &str| {
+            unit(&r, f).context_flags.iter().filter(|f| f.starts_with("-O")).cloned().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!((level("a.cpp").as_str(), level("b.cpp").as_str()), ("-Oz", "-O2"));
+    }
+
+    #[test]
+    fn libraries_come_after_their_dependencies() {
+        let text = "[library.a]\nsources = [\"a.cpp\"]\ndeps = [\"b\"]\n[library.b]\nsources = [\"b.cpp\"]\nprivate_deps = [\"c\"]\n[library.c]\nsources = [\"c.cpp\"]\n";
+        let r = build(text, "fw").unwrap();
+        assert_eq!(r.libraries.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn dependency_cycle_lists_its_members() {
+        let text = "[library.a]\nsources = [\"a.cpp\"]\ndeps = [\"b\"]\n[library.b]\nsources = [\"b.cpp\"]\nprivate_deps = [\"c\"]\n[library.c]\nsources = [\"c.cpp\"]\ndeps = [\"b\"]\n";
+        let e = build(text, "fw").unwrap_err().to_string();
+        assert!(e.contains("b -> c -> b"), "{e}");
+    }
+}

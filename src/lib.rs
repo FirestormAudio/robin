@@ -1,5 +1,6 @@
 pub mod files;
 pub mod manifest;
+pub mod resolve;
 
 /// A failure, worded for the person running the build.
 #[derive(Debug, Clone, PartialEq, Eq)]
