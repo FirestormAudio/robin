@@ -1,6 +1,6 @@
 """Makes a folder that builds Deluge's base libraries with Robin. Only reads the Deluge checkout.
 
-Usage: stage.py <deluge checkout> <new folder> [--toolchain <folder with atfe/ and llvm-runtimes/>]
+Usage: stage.py <deluge checkout> <new folder> [--toolchain <folder with atfe/ and llvm-runtimes/>] [--commit <name>]
 """
 
 import argparse
@@ -31,12 +31,12 @@ def link(at, target):
         at.symlink_to(target)
 
 
-def stage(deluge, dest, toolchain=None):
-    """What HEAD of `deluge` has of WANTED, with the files that tell Robin how to build it."""
+def stage(deluge, dest, toolchain=None, commit="HEAD"):
+    """What `commit` of `deluge` has of WANTED, with the files that tell Robin how to build it."""
     deluge, dest = Path(deluge), Path(dest)
     dest.mkdir(parents=True)
     archive = subprocess.run(
-        ["git", "-C", str(deluge), "archive", "HEAD", "--", *WANTED], capture_output=True, check=True
+        ["git", "-C", str(deluge), "archive", commit, "--", *WANTED], capture_output=True, check=True
     ).stdout
     with tarfile.open(fileobj=io.BytesIO(archive)) as files:
         files.extractall(dest, filter="data")
@@ -50,5 +50,6 @@ if __name__ == "__main__":
     parser.add_argument("deluge")
     parser.add_argument("dest")
     parser.add_argument("--toolchain")
+    parser.add_argument("--commit", default="HEAD")
     options = parser.parse_args()
-    stage(options.deluge, options.dest, options.toolchain)
+    stage(options.deluge, options.dest, options.toolchain, options.commit)

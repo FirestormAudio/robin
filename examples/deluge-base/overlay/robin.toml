@@ -15,6 +15,7 @@ include_dirs = ["{std}/overlay", "{runtimes}/share/libc++/v1"]
 [toolchain.host]
 root = "/usr"
 root_env = "DELUGE_HOST_LLVM"
+sysroot = "xcrun"
 
 [toolchain.host.std]
 command = "std"

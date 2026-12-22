@@ -1,7 +1,7 @@
 """Builds Deluge's base libraries in two folders and checks the result against CMake's.
 
 Usage: check.py <deluge checkout> <scratch folder> [--robin <program>] [--toolchain <folder>] [--builds <names>]
-                [--no-cmake]
+                [--no-cmake] [--commit <name>]
 """
 
 import argparse
@@ -92,13 +92,14 @@ def main():
     parser.add_argument("--toolchain", type=Path)
     parser.add_argument("--builds", nargs="+", default=["device-debug", "device-release", "host"])
     parser.add_argument("--no-cmake", action="store_true", help="skip the comparison with compile_commands.json")
+    parser.add_argument("--commit", default="HEAD", help="the Deluge commit to build")
     options = parser.parse_args()
     deluge = options.deluge.resolve()
     scratch = options.scratch.resolve() / "robin-deluge-base"
     shutil.rmtree(scratch, ignore_errors=True)
     first, second = scratch / "first", scratch / "second checkout"
     for place in (first, second):
-        stage(deluge, place, options.toolchain)
+        stage(deluge, place, options.toolchain, options.commit)
     environment = {**os.environ, "ROBIN_CACHE": str(scratch / "cache")}
 
     def build(place, *args):

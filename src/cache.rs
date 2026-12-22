@@ -199,10 +199,12 @@ pub fn write_whole(path: &Path, bytes: &[u8], aside: &Path) -> Result<()> {
 
 /// Renames over `to`. Windows refuses while another process has `to` open, so there it tries for a while.
 fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    // Access denied, sharing violation, lock violation.
+    let in_use = |e: &std::io::Error| cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33));
     let mut tries = 0;
     loop {
         match std::fs::rename(from, to) {
-            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && tries < 100 => {
+            Err(e) if in_use(&e) && tries < 100 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -264,6 +266,25 @@ mod tests {
         assert!(!f.cache.copy_out(blob, &out, f.dir.path()).unwrap());
         assert!(!out.exists() && !stored.exists());
         assert!(!f.cache.copy_out(blob, &out, f.dir.path()).unwrap());
+    }
+
+    /// A linker or a debugger can have an output open.
+    #[cfg(windows)]
+    #[test]
+    fn replacing_an_open_archive_retries() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = fixture();
+        let out = f.dir.path().join("lib.a");
+        fs::write(&out, "old").unwrap();
+        const FILE_SHARE_READ: u32 = 1;
+        let open = fs::File::options().read(true).share_mode(FILE_SHARE_READ).open(&out).unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(open);
+        });
+        write_whole(&out, b"new", &f.dir.path().join("aside")).unwrap();
+        reader.join().unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"new");
     }
 
     #[test]

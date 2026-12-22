@@ -85,6 +85,8 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
     let folder = |text: &str| expand(text, |n| (n == "root" || spec.links.contains_key(n)).then(|| link(name, n)));
     match spec.sysroot.as_deref() {
         None => {}
+        // Only a Mac has one, so a manifest can ask for it whatever the system.
+        Some("xcrun") if !cfg!(target_os = "macos") => {}
         Some("xcrun") => base_flags.extend(["-isysroot".to_string(), mac_sdk(&ws.root)?]),
         Some(path) => base_flags.push(format!("--sysroot={}", folder(path)?)),
     }

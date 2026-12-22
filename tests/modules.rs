@@ -236,3 +236,22 @@ fn a_command_gets_the_flags_every_compile_starts_with() {
     let text = fs::read_to_string(&made[0]).unwrap();
     assert!(text.contains("-resource-dir") && text.contains("-std=c++23"), "{text}");
 }
+
+/// On a system that ignores case, both names open the file, so only the folder's listing tells.
+#[test]
+fn case_only_rename_is_seen() {
+    let s = Space::small();
+    s.build(&["debug:text"]);
+    fs::rename(s.root.join("text/src/length.cpp"), s.root.join("text/src/Length.cpp")).unwrap();
+    assert_eq!(s.build(&["debug:text"]).list(), ["archive text", "compile text/src/Length.cpp"]);
+}
+
+#[test]
+fn backslash_and_slash_give_one_key() {
+    let s = Space::small();
+    s.build(&["debug"]);
+    s.edit("text/robin.toml", "\"src/*\"", "'.\\src\\*'");
+    s.edit("text/robin.toml", "[\"include\"]", "['.\\include\\']");
+    let again = s.build(&["debug"]);
+    assert_eq!((again.list(), again.scans), (vec![], 0));
+}

@@ -40,8 +40,15 @@ impl Space {
     pub fn small() -> Space {
         let dir = tempfile::tempdir().unwrap();
         let (root, cache) = (dir.path().join("w"), dir.path().join("cache"));
-        copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small"), &root);
-        Space { dir, root, cache }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        copy(&fixtures.join("small"), &root);
+        let space = Space { dir, root, cache };
+        // Native Windows programs come after version 1, so there the fixture gets a small library of its own.
+        if cfg!(windows) || std::env::var_os("ROBIN_TEST_SMALL_STD").is_some() {
+            copy(&fixtures.join("small-std"), &space.root.join("std"));
+            space.edit("robin.toml", "\"auto\"", "\"std/modules.json\"");
+        }
+        space
     }
 
     pub fn empty() -> Space {
@@ -89,7 +96,7 @@ impl Space {
         let out = self.root.join(".robin/out");
         files(&out)
             .into_iter()
-            .map(|f| (f.strip_prefix(&out).unwrap().display().to_string(), fs::read(f).unwrap()))
+            .map(|f| (f.strip_prefix(&out).unwrap().display().to_string().replace('\\', "/"), fs::read(f).unwrap()))
             .collect()
     }
 }

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Arch has clang 23 and a libstdc++ with `import std`.
+          - name: linux
+            runner: ubuntu-latest
+            container: archlinux:latest
+            toolchain: dbt-toolchain-30-linux-x86_64.tar.gz
+            builds: device-debug device-release host
+          - name: macos
+            runner: macos-15
+            toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
+            builds: device-debug device-release host
+          # Native Windows programs come after version 1, so there Robin only cross-compiles.
+          - name: windows
+            runner: windows-latest
+            toolchain: dbt-toolchain-30-win32-x86_64.zip
+            builds: device-debug device-release
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install clang (Linux)
+        if: matrix.name == 'linux'
+        run: |
+          pacman -Syu --noconfirm --needed base-devel clang git llvm openssl python rustup
+          git config --global --add safe.directory '*'
+          echo ROBIN_TEST_LLVM=/usr >> "$GITHUB_ENV"
+      - name: Install clang (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          brew install llvm
+          echo "ROBIN_TEST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
+          echo "DELUGE_HOST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SynthstromAudible/DelugeFirmware
+          ref: ac62ec254ac142576874add4b74398eda6f350ce
+          path: target/deluge
+      - name: Get Deluge's toolchain
+        env:
+          ARCHIVE: ${{ matrix.toolchain }}
+        run: |
+          mkdir -p target/dbt && cd target/dbt
+          url="https://github.com/SynthstromAudible/dbt-toolchain/releases/download/v30/$ARCHIVE"
+          curl -fsSL --retry 3 -O "$url" -O "$url.sha256"
+          test "$(openssl dgst -sha256 "$ARCHIVE" | awk '{print $NF}')" = "$(awk '{print $1}' "$ARCHIVE.sha256")"
+          case "$ARCHIVE" in
+            *.zip) unzip -q "$ARCHIVE" ;;
+            *) tar -xzf "$ARCHIVE" ;;
+          esac
+          rm "$ARCHIVE"
+          folder="$PWD/$(dirname "$(find . -maxdepth 3 -type d -name atfe | head -1)")"
+          if [ "$RUNNER_OS" = Windows ]; then
+            folder="$(cygpath -m "$folder")"
+            echo "ROBIN_TEST_LLVM=$folder/atfe" >> "$GITHUB_ENV"
+          fi
+          echo "DBT=$folder" >> "$GITHUB_ENV"
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --no-fail-fast
+      - name: A build with nothing to do
+        run: cargo test --release --test noop -- --ignored --nocapture
+      - name: Deluge's base libraries
+        env:
+          BUILDS: ${{ matrix.builds }}
+        run: |
+          cargo build --release
+          python=$(command -v python3 || command -v python)
+          robin=target/release/robin
+          if [ "$RUNNER_OS" = Windows ]; then robin=$robin.exe; fi
+          "$python" examples/deluge-base/check.py target/deluge target --robin "$PWD/$robin" --toolchain "$DBT" \
+            --no-cmake --builds $BUILDS

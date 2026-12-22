@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn count(dir: &Path) -> usize {
     fs::read_dir(dir).map_or(0, |all| all.count())
@@ -42,7 +42,7 @@ fn killed_builds_resume_to_clean_bytes() {
     let (all, wanted) = (progress(&clean), clean.outputs());
     let one = |kill: usize| {
         let s = Space::small();
-        let hit = kill_at(&s, all * kill / KILLS, Duration::from_millis(kill as u64 * 13 % 40));
+        let hit = kill_at(&s, all * kill / KILLS, Duration::from_millis(kill as u64 * 5 % 8));
         s.build(&["debug", "release"]);
         assert_eq!(s.outputs(), wanted, "after kill {kill}");
         hit
@@ -161,7 +161,7 @@ fn ctrl_c_exits_promptly_and_leaves_no_children() {
     while progress(&s) < 12 {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let pressed = Instant::now();
+    let pressed = std::time::Instant::now();
     // SAFETY: it only sends a signal, to a child we have not waited for.
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
     let status = child.wait().unwrap();

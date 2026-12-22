@@ -1,6 +1,7 @@
 [toolchain.host]
 root = "/usr"
 root_env = "ROBIN_TEST_LLVM"
+sysroot = "xcrun"
 
 [toolchain.host.std]
 manifest = "auto"

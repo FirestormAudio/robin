@@ -476,8 +476,9 @@ fn finish_paths(tree: &Tree, place: &Place, settings: &mut Settings) -> Result<(
     Ok(())
 }
 
+/// `path`, written in a manifest in `dir`, relative to the root. `\` is a separator on every system.
 fn inside(dir: &str, path: &str) -> Result<String> {
-    files::join(dir, path).ok_or_else(|| Error(format!("`{path}` is outside the workspace")))
+    files::join(dir, &path.replace('\\', "/")).ok_or_else(|| Error(format!("`{path}` is outside the workspace")))
 }
 
 /// `*` stops at `/`; `**` does not.
