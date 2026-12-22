@@ -253,7 +253,7 @@ impl Runner<'_> {
             }
             if !SOURCES.contains(&extension(&unit.source)) {
                 fail!(
-                    "{} (library `{}`): this is not a C++ source; C and assembly are not supported yet",
+                    "{} (library `{}`): this is not a C++ source; C and assembly are not supported",
                     unit.source,
                     unit.library
                 );

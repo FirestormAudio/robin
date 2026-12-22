@@ -23,7 +23,7 @@ jobs:
             runner: macos-15
             toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
             builds: device-debug device-release host
-          # Native Windows programs come after version 1, so there Robin only cross-compiles.
+          # On Windows, Robin only cross-compiles.
           - name: windows
             runner: windows-latest
             toolchain: dbt-toolchain-30-win32-x86_64.zip

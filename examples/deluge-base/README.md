@@ -2,7 +2,8 @@
 
 This builds the nine libraries that `src/base/CMakeLists.txt` in
 [DelugeFirmware](https://github.com/SynthstromAudible/DelugeFirmware) describes: `numeric`, `containers`, `text`,
-`concurrency`, `site`, `log`, `profile`, `contract` and `notify`. `alloc` and `events` are Rust and come later.
+`concurrency`, `site`, `log`, `profile`, `contract` and `notify`. The other two, `alloc` and `events`, are
+Rust libraries, which Robin does not support.
 
 ```sh
 python3 stage.py <deluge checkout> /tmp/base     # copies the sources and adds the Robin files
@@ -45,4 +46,4 @@ robin build device-debug device-release host
 | `-g` | CMake | The later `-ggdb3` replaces it |
 
 The host build also differs from Deluge's test tree: `DELUGE_CONTRACT_RENDERER` is 0, because the renderer is a Rust
-library and Robin does not build Rust yet.
+library.

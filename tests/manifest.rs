@@ -101,10 +101,10 @@ fn duplicate_target_names_both_files() {
 }
 
 #[test]
-fn milestone_2_kinds_say_so() {
+fn unsupported_kinds_say_so() {
     let dir = workspace(&[("a/robin.toml", "[test.x]\nsources = [\"x.cpp\"]\n")]);
     let e = error(&dir);
-    assert!(e.contains("`test` targets are not supported yet"), "{e}");
+    assert!(e.contains("`test` targets are not supported"), "{e}");
 }
 
 #[test]

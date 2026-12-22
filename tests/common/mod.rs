@@ -46,7 +46,7 @@ impl Space {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         copy(&fixtures.join("small"), &root);
         let space = Space { dir, root, cache };
-        // Native Windows programs come after version 1, so there the fixture gets a small library of its own.
+        // Robin only cross-compiles on Windows, so there the fixture gets a small library of its own.
         if cfg!(windows) || std::env::var_os("ROBIN_TEST_SMALL_STD").is_some() {
             copy(&fixtures.join("small-std"), &space.root.join("std"));
             space.edit("robin.toml", "\"auto\"", "\"std/modules.json\"");

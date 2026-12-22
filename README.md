@@ -1,33 +1,116 @@
 # Robin
 
-A build system for C++23 and C++26 modules. Clang 23.1 or newer only.
+[![CI](https://github.com/FirestormAudio/robin-build/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FirestormAudio/robin-build/actions/workflows/ci.yml)
 
-Robin scans each source, works out which modules it needs in which form, and builds each of those once per set of flags
-that matters. Results are kept by content in a cache that all your checkouts share, so a second checkout, another
-branch, or going back to an old version compiles nothing twice.
+Robin is a build system for C++23 and C++26 modules, written in Rust and designed around Clang.
+
+- **Modules without setup.** Robin scans your sources to find what they import, including `import std`. You never list
+  modules or their order.
+- **A shared cache.** Results are stored by content and shared by every checkout on the machine. A second checkout or a
+  branch you have built before compiles nothing again.
+- **Identical output.** The same sources give the same bytes, whichever folder they are built in.
+- **Considerate of your machine.** Builds that run at the same time share one limit on cores and memory.
+- **Fast when idle.** Checking 3,000 up-to-date sources takes about 50 ms on a 32-core Linux machine.
+
+## Requirements
+
+- Clang 23.1 or newer, with `clang-scan-deps` and `llvm-ar`
+- Linux, macOS or Windows (on Windows, for cross-compiling only)
+- Rust 1.97 or newer, to build Robin itself
+
+## Installation
+
+```sh
+git clone https://github.com/FirestormAudio/robin-build
+cargo install --path robin-build
+```
+
+## Getting started
+
+A workspace has a `robin.toml` in its root folder that says how to build:
+
+```toml
+# robin.toml
+[toolchain.clang]
+root = "/usr"            # the folder that holds bin/clang++
+sysroot = "xcrun"        # on macOS, use the SDK that xcrun finds
+
+[toolchain.clang.std]
+manifest = "auto"        # find the standard library's modules
+
+[platform.native]
+toolchain = "clang"
+flags = ["-std=c++23"]
+
+[profile.dev]
+flags = ["-g"]
+speed = ["-Og"]
+
+[build.debug]
+platform = "native"
+profile = "dev"
+```
+
+Folders below it have their own, which say what to build:
+
+```toml
+# greet/robin.toml
+[library.greet]
+sources = ["*.cppm"]
+```
+
+```cpp
+// greet/greet.cppm
+export module greet;
+import std;
+
+export std::string greet(std::string_view name) {
+	return std::format("Hello, {}!", name);
+}
+```
+
+Then build it:
+
+```sh
+robin build debug
+```
+
+The library is written to `.robin/out/debug/libgreet.a`.
+
+## Usage
 
 ```sh
 robin build debug                      # everything in the build `debug`
-robin build debug:text release         # one library of one build, and all of another
-robin build debug --option log=trace   # an option, for this run only
+robin build debug:greet release        # one library of one build, and all of another
+robin build debug --option log=trace   # set an option that robin.toml declares, for this run only
 ```
 
-## What it can do so far
+`robin build --help` lists all the options.
 
-Milestone 1 is the engine: libraries, `import std`, commands that generate files, and archives. It does not link
-programs, compile C, assembly or Rust, or run Starlark rules yet.
+## Configuration
 
-- **Nothing to do, 3,000 sources:** about 50 ms (Linux, 32 cores; `cargo test --release --test noop -- --ignored`).
-- **Memory and cores** are shared by every Robin you run: all cores, and 75% of memory. `ROBIN_CORES` and
-  `ROBIN_MEMORY` (such as `16G`) change that.
-- **The cache** is `~/.cache/robin`, `~/Library/Caches/robin` or `%LOCALAPPDATA%\robin`; `ROBIN_CACHE` moves it. It is
-  never trimmed yet. It is always safe to delete while no build runs.
-- **Generated headers:** changing one recompiles every source whose flags name its folder, not only those that read it.
+| Variable | Meaning | Default |
+|---|---|---|
+| `ROBIN_CORES` | Cores that all running builds share | All cores |
+| `ROBIN_MEMORY` | Memory that all running builds share, such as `16G` | 75% of the machine's memory |
+| `ROBIN_CACHE` | The cache folder | `~/.cache/robin`, `~/Library/Caches/robin` or `%LOCALAPPDATA%\robin` |
 
-## Tests
+Robin does not limit the cache's size. You can delete the folder whenever no build is running.
 
-`cargo test` needs clang 23.1 or newer in `/usr`, or in the folder `ROBIN_TEST_LLVM` names.
+## Limitations
+
+- Robin builds static libraries. It does not link executables.
+- C, assembly and Rust sources are not supported.
+- Changing a generated header recompiles every source that has the header's folder on its include path.
+
+## Development
+
+```sh
+cargo test
+```
+
+The tests use the Clang in `/usr`. Set `ROBIN_TEST_LLVM` to use another.
 
 ## License
 
-GPL version 3 or, at your option, any later version. See `LICENSE`.
+Robin is free software under the GNU General Public License, version 3 or any later version. See [LICENSE](LICENSE).

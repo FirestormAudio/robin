@@ -210,7 +210,7 @@ fn c_sources_are_refused() {
     s.put("app/x.c", "");
     s.edit("app/robin.toml", "\"other.cpp\"", "\"other.cpp\", \"x.c\"");
     let out = s.try_build(&["debug"]);
-    assert!(stderr(&out).contains("app/x.c") && stderr(&out).contains("not supported yet"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("app/x.c") && stderr(&out).contains("not supported"), "{}", stderr(&out));
 }
 
 #[test]

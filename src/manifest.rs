@@ -208,7 +208,7 @@ struct NestedFile {
 }
 
 const NAME: &str = "robin.toml";
-const LATER: [&str; 6] = ["test", "executable", "plugin", "cargo", "fetch", "rule"];
+const UNSUPPORTED: [&str; 6] = ["test", "executable", "plugin", "cargo", "fetch", "rule"];
 
 pub fn load(root: &Path) -> Result<Workspace> {
     let root = match std::fs::canonicalize(root) {
@@ -305,8 +305,8 @@ fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T> {
         Error(format!("{place}: {}", e.message()))
     };
     let table: toml::Table = toml::from_str(text).map_err(located)?;
-    if let Some(kind) = LATER.iter().find(|kind| table.contains_key(**kind)) {
-        fail!("{file}: `{kind}` targets are not supported yet");
+    if let Some(kind) = UNSUPPORTED.iter().find(|kind| table.contains_key(**kind)) {
+        fail!("{file}: `{kind}` targets are not supported");
     }
     toml::from_str(text).map_err(located)
 }
