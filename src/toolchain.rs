@@ -96,6 +96,24 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
     Ok(Toolchain { id, clang, scan_deps, ar, base_flags })
 }
 
+/// The folders clang searches for headers when compiling with `flags`, those that do not exist included.
+pub fn search_folders(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<Vec<String>> {
+    let mut args = flags.to_vec();
+    let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    args.extend(["-v", "-fsyntax-only", "-x", "c++", nothing].map(String::from));
+    let cmd = Cmd { program: toolchain.clang.clone(), args, cwd: root.into(), env: Default::default() };
+    let done = run(&cmd, root)?;
+    let said = String::from_utf8_lossy(&done.stderr);
+    if !done.ok {
+        fail!("{} -v failed: {said}", toolchain.clang.display());
+    }
+    let missing = said.lines().filter_map(|l| l.strip_prefix("ignoring nonexistent directory \"")?.strip_suffix('"'));
+    let listed =
+        said.lines().skip_while(|l| !l.starts_with("#include \"...\"")).take_while(|l| *l != "End of search list.");
+    let found = missing.chain(listed.filter_map(|l| l.strip_prefix(' ')));
+    Ok(found.map(|f| crate::files::normal(&f.replace('\\', "/"))).collect())
+}
+
 /// The LLVM libraries in `folder` that `programs` load. A distribution's clang is a small program around shared
 /// libraries, so those are part of what it is; but it can have several versions installed side by side.
 fn libraries(folder: &Path, programs: &[PathBuf]) -> Vec<PathBuf> {
@@ -112,8 +130,10 @@ fn libraries(folder: &Path, programs: &[PathBuf]) -> Vec<PathBuf> {
     // A program names each library it loads. A large one has most of LLVM inside, and is not worth searching.
     let small = |p: &&PathBuf| std::fs::metadata(p).is_ok_and(|m| m.len() < 10 << 20);
     let texts: Vec<Vec<u8>> = programs.iter().filter(small).filter_map(|p| std::fs::read(p).ok()).collect();
-    let named =
-        |name: &str| texts.iter().any(|t| t.windows(name.len() + 1).any(|w| w == format!("{name}\0").as_bytes()));
+    let named = |name: &str| {
+        let wanted = format!("{name}\0").into_bytes();
+        texts.iter().any(|t| t.windows(wanted.len()).any(|w| w == wanted))
+    };
     let loaded: Vec<_> = all.iter().filter(|(name, _)| named(name)).cloned().collect();
     // If none is named, it is unclear which matter, so all do.
     let used = if loaded.is_empty() { all } else { loaded };

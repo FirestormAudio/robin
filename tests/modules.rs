@@ -255,3 +255,118 @@ fn backslash_and_slash_give_one_key() {
     let again = s.build(&["debug"]);
     assert_eq!((again.list(), again.scans), (vec![], 0));
 }
+
+/// The fixture with one more library, `extra`, of one source.
+fn with_extra(manifest: &str, source: &str, text: &str) -> Space {
+    let s = Space::small();
+    s.put("extra/robin.toml", &format!("[library.extra]\n{manifest}"));
+    s.put(&format!("extra/{source}"), text);
+    s
+}
+
+#[test]
+fn a_file_a_flag_names_is_an_input() {
+    let manifest = "sources = [\"a.cpp\"]\nflags = [\"-fprofile-sample-use=extra/profile.txt\"]\n";
+    let s = with_extra(manifest, "a.cpp", "int a;\n");
+    s.put("extra/profile.txt", "f:100:0\n 0: 100\n");
+    s.build(&["debug:extra"]);
+    assert_eq!(s.build(&["debug:extra"]).list(), [""; 0]);
+    // Clang does not say that it read this.
+    s.put("extra/profile.txt", "f:200:0\n 0: 200\n");
+    assert_eq!(s.build(&["debug:extra"]).list(), ["compile extra/a.cpp"]);
+}
+
+#[test]
+fn flags_that_hide_other_flags_are_refused() {
+    for flag in ["@flags.txt", "--config=flags.cfg"] {
+        let s = with_extra(&format!("sources = [\"a.cpp\"]\nflags = [{flag:?}]\n"), "a.cpp", "int a;\n");
+        s.put("flags.txt", "");
+        s.put("flags.cfg", "");
+        let out = s.try_build(&["debug:extra"]);
+        let said = stderr(&out);
+        assert!(!out.status.success() && said.contains(flag) && said.contains("extra"), "{said}");
+    }
+}
+
+#[test]
+fn a_folder_called_target_is_searched_unless_it_is_cargos() {
+    let s = with_extra("sources = [\"target/*.cpp\", \".gen/b.cpp\"]\n", "target/a.cpp", "int a;\n");
+    s.put("extra/.gen/b.cpp", "int b;\n");
+    s.put("target/debug/robin.toml", "this is not TOML");
+    s.put("target/CACHEDIR.TAG", "");
+    let list = s.build(&["debug:extra"]).list();
+    assert_eq!(list, ["archive extra", "compile extra/.gen/b.cpp", "compile extra/target/a.cpp"]);
+}
+
+#[test]
+fn warnings_are_shown_by_every_build() {
+    let s = with_extra(
+        "sources = [\"a.cpp\"]\nflags = [\"-Wno-error\"]\n",
+        "a.cpp",
+        "static int unused_one() { return 1; }\n",
+    );
+    for turn in ["cold", "nothing to do", "from the cache"] {
+        if turn == "from the cache" {
+            fs::remove_dir_all(s.root.join(".robin")).unwrap();
+        }
+        let said = stderr(&s.try_build(&["debug:extra"]));
+        assert_eq!(said.matches("compile extra/a.cpp:").count(), 1, "{turn}: {said}");
+        assert!(said.contains("unused_one"), "{turn}: {said}");
+    }
+}
+
+/// Whatever makes a stored scan wrong, a build must get over it.
+#[test]
+fn a_scan_that_missed_a_file_is_made_again() {
+    let s = with_extra("sources = [\"a.cpp\"]\n", "a.cpp", "#include \"h.h\"\nint a = H;\n");
+    s.put("extra/h.h", "#define H 1\n");
+    s.build(&["debug:extra"]);
+    let cache = robin::cache::Cache::open(&s.cache).unwrap();
+    let mut spoiled = 0;
+    for file in fs::read_dir(s.cache.join("v1/scans")).unwrap() {
+        let path = file.unwrap().path();
+        let text = fs::read_to_string(&path).unwrap();
+        let mut records: serde_json::Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+        for record in records.as_array_mut().unwrap() {
+            let deps = record["scan"]["deps"].as_array_mut().unwrap();
+            let before = deps.len();
+            deps.retain(|d| d[0] != "extra/h.h");
+            spoiled += before - deps.len();
+        }
+        let key = serde_json::from_value(path.file_name().unwrap().to_str().unwrap().into()).unwrap();
+        cache.put(robin::cache::Kind::Scans, key, &records).unwrap();
+    }
+    assert_eq!(spoiled, 1);
+    s.put("extra/h.h", "#define H 2\n");
+    s.build(&["debug:extra"]);
+    let clean = with_extra("sources = [\"a.cpp\"]\n", "a.cpp", "#include \"h.h\"\nint a = H;\n");
+    clean.put("extra/h.h", "#define H 2\n");
+    clean.build(&["debug:extra"]);
+    assert_eq!(s.outputs(), clean.outputs());
+}
+
+/// As with Homebrew's LLVM on a Mac.
+#[cfg(target_os = "linux")]
+#[test]
+fn std_is_found_where_clang_does_not_look() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Space::small();
+    let tools = s.dir.path().join("llvm");
+    fs::create_dir_all(tools.join("bin")).unwrap();
+    for tool in ["clang++", "clang-scan-deps", "llvm-ar"] {
+        let path = tools.join("bin").join(tool);
+        let lost = "case \"$*\" in *-print-file-name=*) echo libc++.modules.json; exit;; *-print-library*) echo '<NOT PRESENT>'; exit;; esac";
+        fs::write(&path, format!("#!/bin/sh\n{lost}\nexec {} \"$@\"\n", llvm(tool).display())).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    common::copy(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small-std"),
+        &tools.join("lib/c++"),
+    );
+    fs::rename(tools.join("lib/c++/modules.json"), tools.join("lib/c++/libc++.modules.json")).unwrap();
+    s.edit("robin.toml", "\"-std=c++23\"", "\"-std=c++23\", \"-stdlib=libc++\"");
+    s.put("alone/robin.toml", "[library.alone]\nsources = [\"a.cpp\"]\n");
+    s.put("alone/a.cpp", "int a;\n");
+    let out = s.command(&["debug:alone"]).env("ROBIN_TEST_LLVM", &tools).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+}

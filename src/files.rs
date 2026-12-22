@@ -1,13 +1,13 @@
 //! What is on disk: listings and content hashes.
 use crate::{Result, fail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Every file under `root`, relative, with `/` separators, sorted. Skips hidden folders and Cargo's `target`, and does
-/// not follow links.
+/// Every file under `root`, relative, with `/` separators, sorted. Skips hidden folders and Cargo's `target` folders,
+/// and does not follow links.
 pub fn walk(root: &Path) -> Result<Vec<String>> {
     let mut found = Vec::new();
     let mut pending = vec![String::new()];
@@ -22,7 +22,8 @@ pub fn walk(root: &Path) -> Result<Vec<String>> {
             let path = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => {
-                    if !name.starts_with('.') && name != "target" {
+                    let cargos = || name == "target" && entry.path().join("CACHEDIR.TAG").is_file();
+                    if !name.starts_with('.') && !cargos() {
                         pending.push(path);
                     }
                 }
@@ -162,21 +163,25 @@ pub struct Files {
     root: PathBuf,
     before: HashMap<String, Known>,
     now: Mutex<HashMap<String, Known>>,
-    listing: OnceLock<Listing>,
+    listing: OnceLock<Vec<String>>,
+    folders: Mutex<HashMap<String, Folder>>,
 }
 
-#[derive(Default)]
-struct Listing {
-    all: Vec<String>,
-    by_name: HashMap<String, Vec<String>>,
-}
+/// The names in one folder, and which of them are folders.
+pub type Folder = Arc<HashMap<String, bool>>;
 
 impl Files {
     /// With `rehash`, nothing remembered from earlier runs is used.
     pub fn open(root: &Path, rehash: bool) -> Files {
         let load = || serde_json::from_slice(&std::fs::read(root.join(STATE)).ok()?).ok();
         let before = if rehash { None } else { load() };
-        Files { root: root.into(), before: before.unwrap_or_default(), now: Mutex::default(), listing: OnceLock::new() }
+        Files {
+            root: root.into(),
+            before: before.unwrap_or_default(),
+            now: Mutex::default(),
+            listing: OnceLock::new(),
+            folders: Mutex::default(),
+        }
     }
 
     pub fn hash(&self, path: &str) -> Result<Hash> {
@@ -249,34 +254,52 @@ impl Files {
         self.now.lock().unwrap().remove(path);
     }
 
-    fn listing(&self) -> &Listing {
-        self.listing.get_or_init(|| {
-            let all = walk(&self.root).unwrap_or_default();
-            let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-            for file in &all {
-                by_name.entry(name(file).into()).or_default().push(file.clone());
+    /// What is in the folder `dir`, whatever its name and wherever it is; nothing if there is no such folder.
+    pub fn folder(&self, dir: &str) -> Folder {
+        if let Some(known) = self.folders.lock().unwrap().get(dir) {
+            return known.clone();
+        }
+        let mut found = HashMap::new();
+        for entry in std::fs::read_dir(self.root.join(dir)).into_iter().flatten().flatten() {
+            let is_dir = match entry.file_type() {
+                Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                _ => entry.path().is_dir(),
+            };
+            if let Ok(name) = entry.file_name().into_string() {
+                found.insert(name, is_dir);
             }
-            Listing { all, by_name }
-        })
+        }
+        self.folders.lock().unwrap().entry(dir.into()).or_insert(Arc::new(found)).clone()
     }
 
-    /// The workspace's files with one of `names`, anywhere under `dirs`.
-    pub fn matching(&self, dirs: &[String], names: &BTreeSet<String>) -> Vec<String> {
-        let listing = self.listing();
-        let mut found: Vec<String> = names
-            .iter()
-            .filter_map(|n| listing.by_name.get(n))
-            .flatten()
-            .filter(|f| dirs.iter().any(|d| inside(f, d).is_some()))
-            .cloned()
-            .collect();
-        found.sort();
-        found
+    /// Whether there is a file `path`, going by `folder`.
+    pub fn is_file(&self, path: &str) -> bool {
+        let (dir, name) = match path.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some(parts) => parts,
+            None => (".", path),
+        };
+        self.folder(dir).get(name) == Some(&false)
+    }
+
+    /// Takes back what this run knows of the folders `dirs` if one has got or lost a file since `start`. True if so.
+    pub fn forget_changed(&self, dirs: &[String], start: SystemTime) -> bool {
+        let new = |d: &String| {
+            let modified = std::fs::metadata(self.root.join(d)).and_then(|m| m.modified());
+            modified.is_ok_and(|m| m + COARSE >= start)
+        };
+        let changed = dirs.iter().any(new);
+        if changed {
+            let mut known = self.folders.lock().unwrap();
+            dirs.iter().for_each(|d| drop(known.remove(d)));
+        }
+        changed
     }
 
     /// Every file of the workspace anywhere under `dirs`.
     pub fn under(&self, dirs: &[String]) -> Vec<String> {
-        self.listing().all.iter().filter(|f| dirs.iter().any(|d| inside(f, d).is_some())).cloned().collect()
+        let all = self.listing.get_or_init(|| walk(&self.root).unwrap_or_default());
+        all.iter().filter(|f| dirs.iter().any(|d| inside(f, d).is_some())).cloned().collect()
     }
 
     /// Remembers this run's hashes for the next one, except those of files too new to trust.
@@ -402,15 +425,29 @@ mod tests {
     }
 
     #[test]
-    fn matching_finds_names_under_folders() {
+    fn under_finds_files_in_folders() {
         let dir = tempfile::tempdir().unwrap();
-        for f in ["a/x.h", "a/deep/x.h", "a/y.h", "ab/x.h", "x.h", ".robin/x.h"] {
+        for f in
+            ["a/x.h", "a/deep/x.h", "ab/x.h", "x.h", ".robin/x.h", "a/target/y.h", "target/z.h", "target/CACHEDIR.TAG"]
+        {
             put(dir.path(), f, "", None);
         }
         let files = Files::open(dir.path(), false);
-        let names = BTreeSet::from(["x.h".to_string()]);
-        assert_eq!(files.matching(&["a".into()], &names), ["a/deep/x.h", "a/x.h"]);
-        assert_eq!(files.matching(&[".".into()], &names), ["a/deep/x.h", "a/x.h", "ab/x.h", "x.h"]);
-        assert_eq!(files.under(&["a".into()]), ["a/deep/x.h", "a/x.h", "a/y.h"]);
+        assert_eq!(files.under(&["a".into()]), ["a/deep/x.h", "a/target/y.h", "a/x.h"]);
+        assert_eq!(files.under(&[".".into()]), ["a/deep/x.h", "a/target/y.h", "a/x.h", "ab/x.h", "x.h"]);
+    }
+
+    #[test]
+    fn is_file_goes_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["w/.a/target/x.h", "w/y.h", "out/z.h"] {
+            put(dir.path(), f, "", None);
+        }
+        let files = Files::open(&dir.path().join("w"), false);
+        let outside = dir.path().join("out/z.h").display().to_string().replace('\\', "/");
+        for (path, wanted) in [(".a/target/x.h", true), ("y.h", true), (&outside, true), (".a", false), ("no/x", false)]
+        {
+            assert_eq!(files.is_file(path), wanted, "{path}");
+        }
     }
 }

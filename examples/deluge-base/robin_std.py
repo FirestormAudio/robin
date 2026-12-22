@@ -30,6 +30,9 @@ def find_manifest(clang, flags):
         [clang, *flags, f"-print-file-name={name}"], capture_output=True, text=True, check=True
     ).stdout.strip()
     if not os.path.exists(found):
+        # Homebrew's clang does not look here, where its own library is.
+        found = os.path.join(os.path.dirname(os.path.dirname(clang)), "lib", "c++", name)
+    if not os.path.exists(found):
         sys.exit(f"{clang} finds no {name}")
     return found
 

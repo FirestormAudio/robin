@@ -5,8 +5,9 @@ use crate::process::{Cmd, Done, run};
 use crate::toolchain::Toolchain;
 use crate::{Error, Result, fail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,25 +26,27 @@ pub struct Scanner<'a> {
     pub root: &'a Path,
     /// A folder for files that last no longer than one scan.
     pub scratch: &'a Path,
+    /// The folders clang searches for headers without being told to.
+    pub system: &'a [String],
+    /// What each header asks for, by its contents. Many sources read the same ones.
+    pub asked: Mutex<HashMap<Hash, Arc<Asks>>>,
 }
 
 /// A scan, and which files could have been found instead of the ones it read.
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     scan: Scan,
-    matters: Matters,
+    asks: Asks,
     candidates: Hash,
 }
 
-/// Which new files could change what a scan finds, by what the files it read say.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-enum Matters {
-    /// Those an include would reach by the same spelling.
-    SameEnding,
-    /// Those of the same name, since some include may go through `..`.
-    SameName,
-    /// All, since something asks `__has_include`.
-    Any,
+/// What the files a scan read ask for beyond what they found.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Asks {
+    /// The names in `__has_include`, and those of includes that go through `..`.
+    names: BTreeSet<String>,
+    /// Whether some `__has_include` is of a name only the preprocessor knows.
+    any: bool,
 }
 
 /// How many versions of a source's headers to remember.
@@ -53,7 +56,7 @@ impl Scanner<'_> {
     /// What a scan of `source` compiled with `args` is stored under.
     pub fn key(&self, args: &[String], source: &str) -> Result<Hash> {
         let (id, own) = (self.toolchain.id.to_string(), self.files.hash(source)?.to_string());
-        let mut parts: Vec<&[u8]> = vec![b"scan 1", source.as_bytes(), id.as_bytes(), own.as_bytes()];
+        let mut parts: Vec<&[u8]> = vec![b"scan 2", source.as_bytes(), id.as_bytes(), own.as_bytes()];
         parts.extend(args.iter().map(|a| a.as_bytes()));
         Ok(Hash::of(&parts))
     }
@@ -64,27 +67,41 @@ impl Scanner<'_> {
         let folders = include_folders(args);
         let holds = |r: &Record| {
             r.scan.deps.iter().all(|(path, hash)| self.files.hash(path).is_ok_and(|now| now == *hash))
-                && self.candidates(&r.scan, r.matters, &folders) == r.candidates
+                && self.candidates(&r.scan, &r.asks, &folders).0 == r.candidates
         };
         records.into_iter().find(holds).map(|r| r.scan)
     }
 
     /// Scans `source` and stores the answer. Also returns the most memory it took.
     pub fn scan(&self, key: Hash, args: &[String], source: &str) -> Result<(Scan, u64)> {
-        let (scan, peak) = self.run(args, source)?;
-        let mut matters = Matters::SameEnding;
-        for (path, _) in scan.deps.iter().filter(|(path, _)| is_project(path)) {
-            let bytes = std::fs::read(self.root.join(path)).unwrap_or_default();
-            let says = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
-            if says(b"__has_include") {
-                matters = Matters::Any;
-            } else if says(b"../") {
-                matters = matters.max(Matters::SameName);
+        let folders = include_folders(args);
+        let mut tries = 0;
+        let mut before = None;
+        let (scan, peak, asks, candidates) = loop {
+            let start = SystemTime::now();
+            let (scan, peak) = self.run(args, source)?;
+            let mut asks = Asks::default();
+            for (path, hash) in &scan.deps {
+                let one = self.asks(path, *hash);
+                asks.names.extend(one.names.iter().cloned());
+                // A system header's own macros do not ask for the workspace's files.
+                asks.any |= one.any && is_project(path);
             }
-        }
-        let candidates = self.candidates(&scan, matters, &include_folders(args));
+            let (candidates, dirs) = self.candidates(&scan, &asks, &folders);
+            // A header added while clang ran may be among the candidates and yet not have been found. The last round's
+            // are from before this scan, so if they are the same, nothing that matters was added.
+            if !self.files.forget_changed(&dirs, start) || before == Some(candidates) {
+                break (scan, peak, asks, candidates);
+            }
+            before = Some(candidates);
+            tries += 1;
+            if tries == 20 {
+                fail!("the folders {source} includes from keep changing; build again");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
         let mut records: Vec<Record> = self.cache.get(Kind::Scans, key).unwrap_or_default();
-        records.insert(0, Record { scan: scan.clone(), matters, candidates });
+        records.insert(0, Record { scan: scan.clone(), asks, candidates });
         records.truncate(KEPT);
         self.cache.put(Kind::Scans, key, &records)?;
         Ok((scan, peak))
@@ -144,36 +161,96 @@ impl Scanner<'_> {
         Ok(Some(Scan { deps, provides, requires }))
     }
 
-    /// Stands for the files that share a name with one `scan` read, wherever its includes could have looked. If it
-    /// changes, an include may now find another file.
-    fn candidates(&self, scan: &Scan, matters: Matters, folders: &[String]) -> Hash {
-        let mut dirs: BTreeSet<String> = folders.iter().filter(|d| is_project(d)).cloned().collect();
-        for (path, _) in scan.deps.iter().filter(|(path, _)| is_project(path)) {
-            dirs.insert(path.rsplit_once('/').map_or(".", |(dir, _)| dir).to_string());
+    fn asks(&self, path: &str, hash: Hash) -> Arc<Asks> {
+        if let Some(known) = self.asked.lock().unwrap().get(&hash) {
+            return known.clone();
         }
-        let dirs: Vec<String> = dirs.iter().map(|d| files::join("", d).unwrap_or(".".into())).collect();
-        let found = if matters == Matters::Any {
-            self.files.under(&dirs)
-        } else {
-            let mut by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-            for (path, _) in &scan.deps {
-                by_name.entry(files::name(path)).or_default().push(path);
-            }
-            let names = by_name.keys().map(|n| n.to_string()).collect();
-            let mut found = self.files.matching(&[".".into()], &names);
-            // `dir/a/b.h` can only stand in for a file read as `<somewhere>/a/b.h`.
-            found.retain(|file| {
-                by_name[files::name(file)].iter().any(|read| {
-                    matters == Matters::SameName
-                        || dirs.iter().filter_map(|d| files::inside(file, d)).any(|rest| {
-                            read.strip_suffix(rest).is_some_and(|start| start.is_empty() || start.ends_with('/'))
-                        })
-                })
-            });
-            found
-        };
-        Hash::of(&found.iter().map(|f| f.as_bytes()).collect::<Vec<_>>())
+        let text = std::fs::read(self.root.join(path)).unwrap_or_default();
+        let asks = Arc::new(Asks::of(&String::from_utf8_lossy(&text)));
+        self.asked.lock().unwrap().entry(hash).or_insert(asks).clone()
     }
+
+    /// Stands for the files an include of `scan` could have found instead of the one it did, or that a file it read
+    /// asks for: whatever is where a search would look, but was not read. If it changes, an include may now find
+    /// another file. Also returns the folders it looked in first.
+    fn candidates(&self, scan: &Scan, asks: &Asks, folders: &[String]) -> (Hash, Vec<String>) {
+        let read: HashSet<String> = scan.deps.iter().map(|(path, _)| files::normal(path)).collect();
+        // A file read as `a/b/c.h` may have been asked for as `c.h`, `b/c.h` or `a/b/c.h`; here by what each starts with.
+        let mut endings: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for path in &read {
+            let starts = std::iter::once(0).chain(path.match_indices('/').map(|(at, _)| at + 1));
+            for ending in starts.map(|at| &path[at..]).filter(|e| !e.is_empty()) {
+                endings.entry(ending.split('/').next().unwrap_or(ending)).or_default().insert(ending);
+            }
+        }
+        let own = read.iter().map(|path| path.rsplit_once('/').map_or(".", |(dir, _)| dir).to_string());
+        let mut dirs: BTreeSet<String> = folders.iter().map(|f| files::normal(f)).chain(own).collect();
+        // Clang's folders go by their number: a toolchain may be somewhere else in every checkout.
+        let system = self.system.iter().filter(|d| !dirs.contains(*d)).cloned().collect::<Vec<_>>();
+
+        let mut found: BTreeSet<String> = BTreeSet::new();
+        let named = dirs.iter().map(|d| (d, d.clone()));
+        let numbered = system.iter().enumerate().map(|(i, d)| (d, format!("system {i}")));
+        for (dir, label) in named.chain(numbered) {
+            let at = |ending: &str| files::normal(&format!("{dir}/{ending}"));
+            let mut check = |ending: &str| {
+                let path = at(ending);
+                if !read.contains(&path) && self.files.is_file(&path) {
+                    found.insert(format!("{label}/{ending}"));
+                }
+            };
+            let inside = self.files.folder(dir);
+            let known = |first: &str| inside.contains_key(first);
+            if inside.len() < endings.len() {
+                inside.keys().filter_map(|name| endings.get(name.as_str())).flatten().for_each(|e| check(e));
+            } else {
+                endings.iter().filter(|(first, _)| known(first)).flat_map(|(_, e)| e).for_each(|e| check(e));
+            }
+            asks.names.iter().for_each(|name| check(name));
+        }
+        if asks.any {
+            let own: Vec<String> = dirs.iter().filter(|d| is_project(d)).cloned().collect();
+            found.extend(self.files.under(&own));
+        }
+        dirs.extend(system);
+        (Hash::of(&found.iter().map(|f| f.as_bytes()).collect::<Vec<_>>()), dirs.into_iter().collect())
+    }
+}
+
+impl Asks {
+    /// What a file with the contents `text` asks for.
+    fn of(text: &str) -> Asks {
+        let mut asks = Asks::default();
+        const HAS: &str = "__has_include";
+        for (at, _) in text.match_indices(HAS) {
+            let rest = &text[at + HAS.len()..];
+            let rest = rest.strip_prefix("_next").unwrap_or(rest).trim_start();
+            let Some(name) = rest.strip_prefix('(').map(str::trim_start) else { continue };
+            match quoted(name) {
+                Some(name) => drop(asks.names.insert(name.into())),
+                None => asks.any = true,
+            }
+        }
+        if text.contains("../") {
+            for line in text.lines().map(str::trim_start).filter(|l| l.starts_with('#')) {
+                let names = line.match_indices(['"', '<']).filter_map(|(at, _)| quoted(&line[at..]));
+                asks.names.extend(names.filter(|n| n.contains("../")).map(String::from));
+            }
+        }
+        asks
+    }
+}
+
+/// The name in the `"…"` or `<…>` that `text` starts with.
+fn quoted(text: &str) -> Option<&str> {
+    let end = match text.chars().next()? {
+        '"' => '"',
+        '<' => '>',
+        _ => return None,
+    };
+    let name = &text[1..];
+    let name = &name[..name.find([end, '\n'])?];
+    (!name.is_empty() && text[1 + name.len()..].starts_with(end)).then_some(name)
 }
 
 /// Whether a path is the workspace's own, not a toolchain's or a generated one, which never change in place.
@@ -186,7 +263,9 @@ fn include_folders(args: &[String]) -> Vec<String> {
     let mut found = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if let Some(folder) = ["-isystem", "-iquote", "-idirafter", "-I"].iter().find_map(|f| arg.strip_prefix(f)) {
+        if let Some(folder) =
+            ["-isystem-after", "-isystem", "-iquote", "-idirafter", "-I"].iter().find_map(|f| arg.strip_prefix(f))
+        {
             let folder = if folder.is_empty() { args.next().cloned() } else { Some(folder.to_string()) };
             found.extend(folder);
         }
@@ -329,8 +408,16 @@ mod tests {
             args.push("-std=c++23".into());
             args.extend(flags.iter().map(|f| f.to_string()));
             let scratch = ws.root.join(".robin/tmp");
-            let scanner =
-                Scanner { toolchain: &toolchain, files: &files, cache: &cache, root: &ws.root, scratch: &scratch };
+            let system = &toolchain::search_folders(&toolchain, &args, &ws.root)?;
+            let scanner = Scanner {
+                toolchain: &toolchain,
+                files: &files,
+                cache: &cache,
+                root: &ws.root,
+                scratch: &scratch,
+                system,
+                asked: Mutex::default(),
+            };
             let key = scanner.key(&args, source)?;
             match scanner.known(key, &args) {
                 Some(scan) => Ok((scan, false)),
@@ -460,6 +547,58 @@ mod tests {
         assert!(!f.scan("src/a.cpp", &["-Iinc/deep"]).unwrap().1);
         f.put("w/x/h.h", "");
         assert!(f.scan("src/a.cpp", &["-Iinc/deep"]).unwrap().1);
+    }
+
+    /// Adds `new`, which hides the header `a.cpp` read, and expects a scan that finds it.
+    fn hides(f: &Fixture, flags: &[&str], new: &str) {
+        assert!(f.scan("a.cpp", flags).unwrap().0.requires.is_empty());
+        assert!(!f.scan("a.cpp", flags).unwrap().1);
+        f.put(new, "import hidden;\n");
+        assert_eq!(f.scan("a.cpp", flags).unwrap().0.requires, ["hidden"], "{new}");
+    }
+
+    #[test]
+    fn hiding_header_is_seen_in_folders_of_any_name() {
+        for folder in ["target", ".hidden", "deep/target/x"] {
+            let (source, two) = (format!("#include <{folder}/h.h>\n"), format!("two/{folder}/h.h"));
+            let f = Fixture::new(&[("a.cpp", &source), (&two, "")]);
+            hides(&f, &["-Ione", "-Itwo"], &format!("w/one/{folder}/h.h"));
+        }
+    }
+
+    #[test]
+    fn hiding_header_is_seen_outside_the_workspace() {
+        let f = Fixture::new(&[("a.cpp", "#include <h.h>\n")]);
+        f.put("two/h.h", "");
+        let [one, two] = ["one", "two"].map(|d| f.dir.path().join(d).display().to_string());
+        hides(&f, &["-isystem", &one, "-isystem", &two], "one/h.h");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hiding_header_is_seen_through_a_link() {
+        let f = Fixture::new(&[("a.cpp", "#include <h.h>\n"), ("real2/h.h", ""), ("real1/x", "")]);
+        for n in ["1", "2"] {
+            std::os::unix::fs::symlink(format!("real{n}"), f.root().join(format!("link{n}"))).unwrap();
+        }
+        hides(&f, &["-Ilink1", "-Ilink2"], "w/real1/h.h");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hiding_header_is_seen_in_clangs_own_folders() {
+        let f = Fixture::new(&[("a.cpp", "#include <h.h>\n")]);
+        f.put("sys/usr/include/h.h", "");
+        let sysroot = format!("--sysroot={}", f.dir.path().join("sys").display());
+        hides(&f, &["--target=x86_64-linux-gnu", &sysroot], "sys/usr/local/include/h.h");
+    }
+
+    #[test]
+    fn has_include_in_a_library_outside_the_workspace_rescans() {
+        let f = Fixture::new(&[("a.cpp", "#include <lib.h>\n"), ("inc/x", "")]);
+        f.put("lib/lib.h", "#if __has_include(\"profile.h\")\n#include \"profile.h\"\n#endif\n");
+        let lib = f.dir.path().join("lib").display().to_string();
+        hides(&f, &["-Iinc", "-isystem", &lib], "w/inc/profile.h");
     }
 
     #[test]

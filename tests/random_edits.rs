@@ -183,13 +183,13 @@ impl Project {
             files.insert(
                 format!("{library}/robin.toml"),
                 format!(
-                    "[library.{library}]\nsources = [\"src/**\"]\n{deps}{rtti}public.include_dirs = [\"../include\"]\n"
+                    "[library.{library}]\nsources = [\"src/**\"]\n{deps}{rtti}public.include_dirs = [\"../target/include\"]\n"
                 ),
             );
             files.insert(format!("{library}/src/always.cpp"), format!("int always_{library}() {{ return FLAG; }}\n"));
         }
         for (i, value) in self.headers.iter().enumerate() {
-            files.insert(format!("include/h{i}.h"), format!("#pragma once\n#define H{i} {value}\n"));
+            files.insert(format!("target/include/h{i}.h"), format!("#pragma once\n#define H{i} {value}\n"));
         }
         for ((library, header), value) in &self.shadows {
             files.insert(
@@ -198,7 +198,7 @@ impl Project {
             );
         }
         if let Some(value) = self.optional {
-            files.insert("include/optional.h".into(), format!("#define OPTIONAL {value}\n"));
+            files.insert("target/include/optional.h".into(), format!("#define OPTIONAL {value}\n"));
         }
         for m in &self.modules {
             let (name, header) = (&m.name, m.header);

@@ -10,7 +10,7 @@ Robin is a build system for C++23 and C++26 modules, written in Rust and designe
   branch you have built before compiles nothing again.
 - **Identical output.** The same sources give the same bytes, whichever folder they are built in.
 - **Considerate of your machine.** Builds that run at the same time share one limit on cores and memory.
-- **Fast when idle.** Checking 3,000 up-to-date sources takes about 50 ms on a 32-core Linux machine.
+- **Fast when idle.** Checking 3,000 up-to-date sources takes about 60 ms on a 32-core Linux machine.
 
 ## Requirements
 
@@ -75,8 +75,8 @@ Then build it:
 robin build debug
 ```
 
-The library is written to `.robin/out/debug/libgreet.a`. Robin keeps all its files for a workspace in `.robin`, so add
-that folder to your `.gitignore`.
+The library is written to `.robin/out/debug/libgreet.a`. Robin keeps all its files for a workspace in `.robin`,
+which Git ignores.
 
 ## Usage
 
@@ -96,12 +96,14 @@ robin build debug --option log=trace   # set an option that robin.toml declares,
 | `ROBIN_MEMORY` | Memory that all running builds share, such as `16G` | 75% of the machine's memory |
 | `ROBIN_CACHE` | The cache folder | `~/.cache/robin`, `~/Library/Caches/robin` or `%LOCALAPPDATA%\robin` |
 
-On Linux, the cache follows `XDG_CACHE_HOME` if that is set. Robin does not limit the cache's size. You can delete the folder whenever no build is running.
+On Linux, the cache follows `XDG_CACHE_HOME` if that is set. Robin does not limit the cache's size. You can delete the
+folder whenever no build is running.
 
 ## Limitations
 
 - Robin builds static libraries. It does not link executables.
 - C, assembly and Rust sources are not supported.
+- Flags that read more flags from a file (`@file` and `--config`) are refused.
 - Changing a generated header recompiles every source that has the header's folder on its include path.
 
 ## Development

@@ -91,10 +91,21 @@ fn ask(resolved: &Resolved, toolchain: &Toolchain, root: &Path, cache: &Cache) -
     {
         return Ok(known);
     }
-    let cmd = Cmd { program: toolchain.clang.clone(), args, cwd: root.into(), env: Default::default() };
-    let done = run(&cmd, root)?;
-    let said = String::from_utf8_lossy(&done.stdout).trim().to_string();
-    let Ok(real) = std::fs::canonicalize(root.join(&said)).map(plain) else {
+    let question = args.len() - 1;
+    let mut ask = |text: String| -> Result<String> {
+        args[question] = text;
+        let cmd =
+            Cmd { program: toolchain.clang.clone(), args: args.clone(), cwd: root.into(), env: Default::default() };
+        Ok(String::from_utf8_lossy(&run(&cmd, root)?.stdout).trim().to_string())
+    };
+    // Which of these knows depends on the system and the library. Homebrew's clang does not look in its own folder.
+    let places = [
+        ask("-print-library-module-manifest-path".into())?,
+        ask(format!("-print-file-name={name}"))?,
+        format!("{}/lib/c++/{name}", link(&resolved.toolchain, "root")),
+    ];
+    let is_it = |place: &&String| files::name(&place.replace('\\', "/")) == name && root.join(place).is_file();
+    let Some(real) = places.iter().find(is_it).and_then(|p| std::fs::canonicalize(root.join(p)).ok()).map(plain) else {
         fail!("toolchain `{}`: clang finds no {name}; name one with std.manifest", resolved.toolchain);
     };
     // Through the workspace's own link where possible, so that every checkout sees the same path.

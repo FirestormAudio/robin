@@ -218,7 +218,7 @@ pub fn load(root: &Path) -> Result<Workspace> {
     if !root.join(NAME).is_file() {
         fail!("no {NAME} in {}", root.display());
     }
-    let tree = Tree::new(files::walk(&root)?);
+    let tree = Tree::new(&root, files::walk(&root)?);
     let mut texts: Map<String> = BTreeMap::new();
     let mut targets: Map<String> = BTreeMap::new();
     let mut libraries = BTreeMap::new();
@@ -490,20 +490,21 @@ pub fn glob(pattern: &str) -> Result<globset::GlobMatcher> {
 }
 
 struct Tree {
+    root: PathBuf,
     files: Vec<String>,
     /// Folders that hold a robin.toml.
     manifests: BTreeSet<String>,
 }
 
 impl Tree {
-    fn new(files: Vec<String>) -> Tree {
+    fn new(root: &Path, files: Vec<String>) -> Tree {
         let manifests = files
             .iter()
             .filter_map(|f| f.strip_suffix(NAME))
             .filter(|dir| dir.is_empty() || dir.ends_with('/'))
             .map(|dir| dir.trim_end_matches('/').to_string())
             .collect();
-        Tree { files, manifests }
+        Tree { root: root.into(), files, manifests }
     }
 
     /// The files `patterns` name, in the order listed. A glob stops at folders with a robin.toml of their own; a plain
@@ -516,7 +517,8 @@ impl Tree {
                 found.push(path);
                 continue;
             }
-            if self.files.binary_search(&path).is_ok() {
+            // The list leaves out hidden folders, but a path that names one is meant.
+            if self.files.binary_search(&path).is_ok() || self.root.join(&path).is_file() {
                 found.push(path);
                 continue;
             }
@@ -524,7 +526,10 @@ impl Tree {
             let before = found.len();
             found.extend(self.files.iter().filter(|f| matcher.is_match(f) && self.owner(f) == dir).cloned());
             if found.len() == before {
-                fail!("`{pattern}` matches no file");
+                let skipped = path.split('/').any(|part| part.starts_with('.') || part == "target");
+                let why =
+                    if skipped { " (patterns do not search hidden folders or Cargo's `target` folders)" } else { "" };
+                fail!("`{pattern}` matches no file{why}");
             }
         }
         let mut seen = BTreeSet::new();

@@ -75,10 +75,13 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         scans: AtomicUsize::new(0),
         ran: Mutex::default(),
         module_units: Mutex::default(),
+        distrusted: Mutex::default(),
+        shown: Mutex::default(),
+        flag_files: Mutex::default(),
     };
     let mut done = runner.build(&requests);
     if runner.lost.load(Ordering::Relaxed) {
-        // The cache is damaged. Once more, trusting nothing in it unread.
+        // The cache is damaged, or a scan in it is wrong. Once more, trusting nothing in it unread.
         runner.verify.store(true, Ordering::Relaxed);
         done = runner.build(&requests);
     }
@@ -111,6 +114,12 @@ struct Runner<'a> {
     scans: AtomicUsize,
     ran: Mutex<Vec<Ran>>,
     module_units: Mutex<HashMap<String, bool>>,
+    /// Sources whose stored scans missed a file that the compiler read.
+    distrusted: Mutex<HashSet<String>>,
+    /// The results whose messages this run has shown.
+    shown: Mutex<HashSet<Hash>>,
+    /// The file each flag names, if it names one.
+    flag_files: Mutex<HashMap<String, Option<String>>>,
 }
 
 /// One build, ready to run.
@@ -135,6 +144,8 @@ struct Made {
 struct Compiled {
     object: Option<Hash>,
     bmi: Option<Hash>,
+    /// What the compiler said, such as warnings.
+    said: String,
 }
 
 /// What a command made, given the contents of the files its depfile listed.
@@ -142,6 +153,7 @@ struct Compiled {
 struct Generated {
     deps: Vec<(String, Hash)>,
     outputs: Vec<(String, Hash)>,
+    said: String,
 }
 
 /// How an attempt at some work went.
@@ -250,6 +262,7 @@ impl Runner<'_> {
             unit.source = commands.fill(&unit.source)?;
             for flag in unit.context_flags.iter_mut().chain(&mut unit.local_flags) {
                 *flag = commands.fill(flag)?;
+                refuse_indirect(flag).map_err(|e| Error(format!("library `{}`: {e}", unit.library)))?;
             }
             if !SOURCES.contains(&extension(&unit.source)) {
                 fail!(
@@ -258,6 +271,9 @@ impl Runner<'_> {
                     unit.library
                 );
             }
+        }
+        for flag in toolchain.base_flags.iter().chain(&resolved.platform_flags) {
+            refuse_indirect(flag).map_err(|e| Error(format!("build `{}`: {e}", resolved.build)))?;
         }
         let mut common = toolchain.base_flags.clone();
         let mut module_unit_flags = Vec::new();
@@ -279,12 +295,16 @@ impl Runner<'_> {
 
         let std = std_provider::find(&resolved, &toolchain, &self.ws.root, self.cache, &std_outputs)?;
         let scratch = self.ws.root.join(&self.scratch);
+        let everywhere: Vec<String> = toolchain.base_flags.iter().chain(&resolved.platform_flags).cloned().collect();
+        let system = toolchain::search_folders(&toolchain, &everywhere, &self.ws.root)?;
         let scanner = Scanner {
             toolchain: &toolchain,
             files: &self.files,
             cache: self.cache,
             root: &self.ws.root,
             scratch: &scratch,
+            system: &system,
+            asked: Mutex::default(),
         };
         let mut scan_all = |wanted: &[Wanted]| -> Result<Vec<Scan>> {
             let found: Vec<Mutex<Option<Scan>>> = wanted.iter().map(|_| Mutex::new(None)).collect();
@@ -295,13 +315,15 @@ impl Runner<'_> {
                 if self.is_module_unit(source)? {
                     args.extend(module_unit_flags.iter().cloned());
                 }
-                let key = scanner.key(&args, source)?;
+                let key = self.with_flag_files(scanner.key(&args, source)?, &args)?;
                 let run = || {
                     let done = scanner.scan(key, &args, source)?;
                     self.scans.fetch_add(1, Ordering::Relaxed);
                     Ok(done)
                 };
-                let known = || scanner.known(key, &args);
+                // One that was wrong is made again, and the new one is then found first.
+                let distrusted = self.distrusted.lock().unwrap().contains(source.as_str());
+                let known = || if distrusted { None } else { scanner.known(key, &args) };
                 Ok(match self.once(key, &["scan", source], SMALL, known, run)? {
                     Turn::Done(scan) => {
                         *found[i].lock().unwrap() = Some(scan);
@@ -361,7 +383,7 @@ impl Runner<'_> {
         let bmi_only = node.action == Action::Bmi;
         let kind = if bmi_only { "bmi" } else { "compile" };
 
-        let mut key = Key::new(&format!("{kind} 1"));
+        let mut key = Key::new(&format!("{kind} 2"));
         key.add(plan.toolchain.id);
         key.add(&node.subject);
         key.add(args.len());
@@ -375,13 +397,16 @@ impl Runner<'_> {
             key.add(path);
             key.add(hash);
         }
-        let key = key.finish();
+        let key = self.with_flag_files(key.finish(), &args)?;
+        let what = format!("{kind} {}", node.subject);
         let known = || {
             let known = self.cache.get::<Compiled>(Kind::Actions, key);
-            known.filter(|c| c.object.iter().chain(&c.bmi).all(|blob| self.has(*blob)))
+            let known = known.filter(|c| c.object.iter().chain(&c.bmi).all(|blob| self.has(*blob)));
+            known.inspect(|c| self.show(key, &what, &c.said))
         };
         let run = || {
-            let (compiled, peak) = self.run_compile(plan, node, scan, args, &modules, bmi_only)?;
+            let (compiled, peak) = self.run_compile(plan, node, scan, args.clone(), &modules, bmi_only)?;
+            self.show(key, &what, &compiled.said);
             self.cache.put(Kind::Actions, key, &compiled)?;
             self.note(kind, node);
             Ok((compiled, peak))
@@ -427,13 +452,15 @@ impl Runner<'_> {
         args.extend(["-MD", "-MT", "x", "-MF", &depfile].map(String::from));
         let cmd =
             Cmd { program: plan.toolchain.clang.clone(), args, cwd: self.ws.root.clone(), env: Default::default() };
-        let done = self.run(&cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
+        let flag_files = self.flag_files(&cmd.args);
+        let (done, said) = self.run(&cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
         self.check_reads(&node.subject, &depfile, scan)?;
-        self.check_unchanged(scan.deps.iter().map(|(path, _)| path))?;
+        self.check_unchanged(scan.deps.iter().map(|(path, _)| path).chain(&flag_files))?;
         let keep = |path: &str| self.cache.put_file(&self.ws.root.join(path));
         let compiled = Compiled {
             object: if bmi_only { None } else { Some(keep(&object)?) },
             bmi: if has_bmi { Some(keep(&bmi)?) } else { None },
+            said,
         };
         for file in [object, bmi, depfile] {
             let _ = std::fs::remove_file(self.ws.root.join(file));
@@ -441,8 +468,52 @@ impl Runner<'_> {
         Ok((compiled, done.peak_bytes))
     }
 
-    /// Runs `cmd`, and makes an error of its failure that shows what was run and what it said.
-    fn run(&self, cmd: &Cmd, what: &str) -> Result<Done> {
+    /// The files that `args` name outside of what clang lists in a depfile, such as a profile to optimise by. This
+    /// goes by which files exist, since clang has too many flags to know them all; one too many does no harm.
+    fn flag_files(&self, args: &[String]) -> Vec<String> {
+        let find = |arg: &String| -> Option<String> {
+            // `-DX=file` is only text, and `-Wx=y` takes no files.
+            if ["-D", "-U", "-W", "-fmodule-file=", "-fmodule-output="].iter().any(|f| arg.starts_with(f)) {
+                return None;
+            }
+            // `-fflag=file` and `-fflag=list=file`, or the file alone after its flag.
+            let ends = arg.match_indices('=').map(|(at, _)| &arg[at + 1..]);
+            let mut names = ends.chain((!arg.starts_with('-')).then_some(arg.as_str())).filter(|n| !n.is_empty());
+            names.find_map(|name| {
+                // `-fprofile-use=` also takes the folder.
+                let inside = format!("{name}/default.profdata");
+                let is_file = |path: &&str| self.ws.root.join(path).is_file();
+                [name, &inside].into_iter().find(is_file).map(String::from)
+            })
+        };
+        let mut known = self.flag_files.lock().unwrap();
+        args.iter().filter_map(|arg| known.entry(arg.clone()).or_insert_with(|| find(arg)).clone()).collect()
+    }
+
+    /// `key`, with the contents of the files that `args` name.
+    fn with_flag_files(&self, key: Hash, args: &[String]) -> Result<Hash> {
+        let files = self.flag_files(args);
+        if files.is_empty() {
+            return Ok(key);
+        }
+        let mut full = Key::new("files");
+        full.add(key);
+        for file in &files {
+            full.add(self.files.hash(file)?);
+        }
+        Ok(full.finish())
+    }
+
+    /// Shows what an action said, whether it ran or its result was stored. Once in a run.
+    fn show(&self, key: Hash, what: &str, said: &str) {
+        if !said.is_empty() && self.shown.lock().unwrap().insert(key) {
+            eprintln!("{what}:\n{said}");
+        }
+    }
+
+    /// Runs `cmd`, and makes an error of its failure that shows what was run and what it said. Also returns what it
+    /// said if it did not fail.
+    fn run(&self, cmd: &Cmd, what: &str) -> Result<(Done, String)> {
         let line = || format!("{} {}", cmd.program.display(), cmd.args.join(" "));
         if self.options.verbose {
             eprintln!("{}", line());
@@ -453,10 +524,8 @@ impl Runner<'_> {
             let out = String::from_utf8_lossy(&done.stdout);
             fail!("{what} failed ({}):\n{}\n{out}{}", done.status, line(), said.trim_end());
         }
-        if !said.trim().is_empty() {
-            eprintln!("{what}:\n{}", said.trim_end());
-        }
-        Ok(done)
+        let said = said.trim_end().to_string();
+        Ok((done, said))
     }
 
     /// The key was made from the files the scan read, so a compile that read any other has no right to it.
@@ -471,6 +540,8 @@ impl Runner<'_> {
             }
             let read = real(&path);
             if !scan.deps.iter().any(|(p, _)| real(p) == read) {
+                self.distrusted.lock().unwrap().insert(source.into());
+                self.lost.store(true, Ordering::Relaxed);
                 fail!("{source}: the compiler read {path}, which the scan did not; the result was not kept");
             }
         }
@@ -529,7 +600,9 @@ impl Runner<'_> {
             args.extend(members.iter().map(|(name, _)| name.clone()));
             let program = plan.toolchain.ar.clone();
             let cmd = Cmd { program, args, cwd: self.ws.root.join(&folder), env: Default::default() };
-            let done = self.run(&cmd, &format!("archive {}", node.subject))?;
+            let what = format!("archive {}", node.subject);
+            let (done, said) = self.run(&cmd, &what)?;
+            self.show(key, &what, &said);
             let archive = self.cache.put_file(&self.ws.root.join(&folder).join("out.a"))?;
             let _ = std::fs::remove_dir_all(self.ws.root.join(&folder));
             self.cache.put(Kind::Actions, key, &archive)?;
@@ -562,6 +635,14 @@ fn uses_commands(library: &crate::resolve::Library) -> bool {
         .units
         .iter()
         .any(|u| u.source.contains('{') || u.context_flags.iter().chain(&u.local_flags).any(|f| f.contains('{')))
+}
+
+/// Flags that stand for others would hide those from Robin, which has to know them to tell modules apart.
+fn refuse_indirect(flag: &str) -> Result<()> {
+    if flag.starts_with('@') || flag.starts_with("--config") {
+        fail!("the flag `{flag}` takes more flags from a file; list them in robin.toml instead");
+    }
+    Ok(())
 }
 
 struct Key(Vec<Vec<u8>>);
@@ -638,7 +719,7 @@ impl Commands<'_> {
                 tools.insert(tool, find_tool(tool, &spec.find)?);
             }
         }
-        let mut key = Key::new("command 1");
+        let mut key = Key::new("command 2");
         key.add(name);
         key.add(args.len());
         args.iter().for_each(|a| key.add(a));
@@ -661,7 +742,11 @@ impl Commands<'_> {
             g.deps.iter().all(|(path, hash)| runner.files.hash(path).is_ok_and(|now| now == *hash))
                 && g.outputs.iter().all(|(_, blob)| runner.has(*blob))
         };
-        let known = || records().into_iter().find(|g| holds(g)).map(|g| g.outputs);
+        let what = format!("command {name}");
+        let known = || {
+            let found = records().into_iter().find(|g| holds(g));
+            found.inspect(|g| runner.show(key, &what, &g.said)).map(|g| g.outputs)
+        };
         let run = || {
             let mut tries = 0;
             let (record, peak) = loop {
@@ -673,6 +758,7 @@ impl Commands<'_> {
                 std::thread::sleep(Duration::from_millis(30));
             };
             runner.check_unchanged(inputs.iter().map(|(path, _)| path))?;
+            runner.show(key, &what, &record.said);
             let outputs = record.outputs.clone();
             let mut records = records();
             records.insert(0, record);
@@ -725,7 +811,7 @@ impl Commands<'_> {
         }
         let program = PathBuf::from(full.remove(0));
         let start = SystemTime::now();
-        let done = runner.run(
+        let (done, said) = runner.run(
             &Cmd { program, args: full, cwd: root.clone(), env: Default::default() },
             &format!("command {name}"),
         )?;
@@ -754,7 +840,7 @@ impl Commands<'_> {
             outputs.push((output.clone(), runner.cache.put_file(&path)?));
         }
         let _ = std::fs::remove_dir_all(root.join(&out));
-        Ok(Some((Generated { deps, outputs }, done.peak_bytes)))
+        Ok(Some((Generated { deps, outputs, said }, done.peak_bytes)))
     }
 }
 
