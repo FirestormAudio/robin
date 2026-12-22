@@ -8,6 +8,7 @@ pub mod graph;
 pub mod manifest;
 pub mod process;
 pub mod resolve;
+pub mod rules;
 pub mod scan;
 pub mod std_provider;
 pub mod test;

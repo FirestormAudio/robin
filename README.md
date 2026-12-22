@@ -138,6 +138,11 @@ public.include_dirs = ["include"]      # its C headers
 A library or executable lists it in `deps` like any other. Cargo decides whether there is anything to compile, and
 programs are linked again only if the library has changed. Robin's cache does not hold the results of Cargo.
 
+## Rules
+
+A workspace can define target kinds of its own in [Starlark](https://github.com/bazelbuild/starlark). A rule can
+generate sources and make libraries, executables, commands and tests. [Writing rules](docs/rules.md) describes how.
+
 ## Dependencies
 
 Robin can fetch code from elsewhere, pinned by its contents:

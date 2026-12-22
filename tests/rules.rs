@@ -1,0 +1,228 @@
+//! Rules written in Starlark.
+mod common;
+use common::{Space, stderr};
+
+/// The fixture with `rules/x.star` holding `rule`, and `use_it/robin.toml` holding `toml`.
+fn space(rule: &str, toml: &str) -> Space {
+    let s = Space::small();
+    s.put("robin.toml", &format!("rules = [\"rules/x.star\"]\n{}", s.read("robin.toml")));
+    s.put("rules/x.star", rule);
+    s.put("use_it/robin.toml", toml);
+    s
+}
+
+/// A rule that writes a source with one function for each of its `words`.
+const TABLE: &str = r#"
+def _table(ctx):
+    lines = ["import text;"]
+    for word in ctx.attrs.words:
+        lines.append("int size_of_" + word + "() { return length(\"" + word + "\"); }")
+    source = ctx.write("table.cpp", "\n".join(lines) + "\n")
+    ctx.library(ctx.name, sources = [source] + ctx.attrs.sources, deps = ctx.attrs.deps)
+
+table = rule(
+    implementation = _table,
+    attrs = {
+        "words": attr.list(),
+        "sources": attr.sources(default = []),
+        "deps": attr.targets(default = []),
+    },
+)
+"#;
+
+const WORDS: &str = "[table.words]\nwords = [\"one\", \"three\"]\nsources = [\"*.cpp\"]\ndeps = [\"text\"]\n";
+
+fn table() -> Space {
+    let s = space(TABLE, WORDS);
+    s.put("use_it/more.cpp", "int more() { return 1; }\n");
+    s
+}
+
+fn fails(s: &Space, args: &[&str]) -> String {
+    let out = s.try_build(args);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    stderr(&out)
+}
+
+#[test]
+fn rule_writes_a_source_that_is_scanned() {
+    let s = table();
+    let list = s.build(&["debug:words"]).list();
+    assert!(list.contains(&"compile use_it/more.cpp".into()), "{list:?}");
+    assert_eq!(list.iter().filter(|r| r.starts_with("compile .robin/gen/") && r.ends_with("table.cpp")).count(), 1);
+    // The import in it was found, or it would not have compiled.
+    assert!(list.iter().any(|r| r.ends_with("text.cppm")), "{list:?}");
+    let again = s.build(&["debug:words"]);
+    assert_eq!((again.list(), again.scans), (vec![], 0));
+}
+
+#[test]
+fn rules_give_the_same_in_every_checkout() {
+    let first = table();
+    let mut second = table();
+    second.cache = first.cache.clone();
+    first.build(&["debug:words"]);
+    assert_eq!(second.build(&["debug:words"]).list(), Vec::<String>::new());
+    assert_eq!(first.outputs(), second.outputs());
+}
+
+#[test]
+fn rule_runs_a_command() {
+    let rule = r#"
+def _made(ctx):
+    folder = ctx.run("make", run = ["{clang}", "-E", "-P", "-x", "c++", ctx.attrs.source, "-o", "{out}/made.cpp"],
+                     inputs = [ctx.attrs.source], outputs = ["made.cpp"])
+    ctx.library(ctx.name, sources = [folder + "/made.cpp"], when = {"release": {"defines": ["X"]}})
+
+made = rule(implementation = _made, attrs = {"source": attr.source()})
+"#;
+    let s = space(rule, "[made.lib]\nsource = \"in.txt\"\n");
+    s.put("use_it/in.txt", "#define NAME made\nint NAME() { return 1; }\n");
+    let list = s.build(&["debug:lib"]).list();
+    assert!(list.iter().any(|r| r.starts_with("compile ") && r.ends_with("/made.cpp")), "{list:?}");
+    s.edit("use_it/in.txt", "return 1", "return 2");
+    assert!(s.build(&["debug:lib"]).list().iter().any(|r| r.ends_with("/made.cpp")));
+}
+
+#[cfg(unix)]
+#[test]
+fn rule_makes_one_test_per_source() {
+    let rule = r##"
+def _checks(ctx):
+    names = [path.split("/")[-1].removesuffix("_check.cpp") for path in ctx.attrs.sources]
+    text = "#include <cstring>\n"
+    text += "".join(["int " + name + "();\n" for name in names])
+    text += "int main(int, char** argv) {\n"
+    text += "".join(["\tif (!std::strcmp(argv[1], \"" + n + "\")) return " + n + "();\n" for n in names])
+    main = ctx.write("main.cpp", text + "\treturn 9;\n}\n")
+    ctx.executable(ctx.name, sources = [main] + ctx.attrs.sources)
+    for name in names:
+        ctx.test(name, run = ctx.name, args = [name], labels = [ctx.name])
+
+checks = rule(implementation = _checks, attrs = {"sources": attr.sources()}, must_be_claimed = ["**/*_check.cpp"])
+"##;
+    let s = space(rule, "[checks.all]\nsources = [\"*_check.cpp\"]\n");
+    s.put("use_it/good_check.cpp", "int good() { return 0; }\n");
+    s.put("use_it/bad_check.cpp", "int bad() { return 4; }\n");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_robin"));
+    let out = command.args(["test", "debug", "-C"]).arg(&s.root).env("ROBIN_CACHE", &s.cache).output().unwrap();
+    let said = stderr(&out);
+    assert!(said.contains("test bad failed (exit status: 4)") && said.contains("1 of 2 tests failed: bad"), "{said}");
+    // One that no target builds is a mistake.
+    s.put("app/lost_check.cpp", "");
+    let said = fails(&s, &["debug"]);
+    assert!(said.contains("app/lost_check.cpp") && said.contains("`checks`"), "{said}");
+}
+
+#[test]
+fn unknown_attribute_names_file_and_line() {
+    let s = table();
+    s.edit("use_it/robin.toml", "sources", "surces");
+    let said = fails(&s, &["debug:words"]);
+    assert!(said.contains("use_it/robin.toml:3: table `words`: there is no attribute `surces`"), "{said}");
+    assert!(said.contains("deps, sources, words"), "{said}");
+}
+
+#[test]
+fn attributes_are_checked() {
+    for (from, to, expected) in [
+        ("words = [\"one\", \"three\"]\n", "", "table `words`: it needs `words`"),
+        ("[\"one\", \"three\"]", "\"one\"", "robin.toml:2: table `words`: `words` must be a list of strings"),
+        ("deps = [\"text\"]", "deps = [\"nothing\"]", "there is no library `nothing`"),
+        ("*.cpp", "*.cc", "`*.cc` matches no file"),
+        ("[table.words]", "[tabel.words]", "robin.toml:1: there is no rule `tabel`"),
+    ] {
+        let s = table();
+        s.edit("use_it/robin.toml", from, to);
+        let said = fails(&s, &["debug:words"]);
+        assert!(said.contains(expected), "{expected}: {said}");
+    }
+}
+
+#[test]
+fn a_mistake_in_a_rule_names_its_line() {
+    let s = table();
+    s.edit("rules/x.star", "ctx.attrs.words:", "ctx.attrs.word:");
+    let said = fails(&s, &["debug:words"]);
+    assert!(said.contains("rules/x.star:4") && said.contains("table `words`"), "{said}");
+    let s = table();
+    s.edit("rules/x.star", "deps = ctx", "dps = ctx");
+    let said = fails(&s, &["debug:words"]);
+    assert!(said.contains("use_it/robin.toml") && said.contains("`dps`"), "{said}");
+}
+
+#[test]
+fn rule_cannot_open_files() {
+    for call in ["open(\"/etc/passwd\")", "read_file(\"robin.toml\")", "glob([\"*\"])", "getenv(\"HOME\")", "time()"] {
+        let s = table();
+        s.edit("rules/x.star", "    lines = [", &format!("    {call}\n    lines = ["));
+        let said = fails(&s, &["debug:words"]);
+        assert!(said.contains("not found"), "{said}");
+    }
+    // It can only write where Robin puts what it generates.
+    let s = table();
+    s.edit("rules/x.star", "\"table.cpp\"", "\"../../table.cpp\"");
+    assert!(fails(&s, &["debug:words"]).contains("../../table.cpp"));
+}
+
+#[test]
+fn endless_rule_is_stopped() {
+    let calls = "    f = lambda f: f(f)\n    f(f)\n";
+    let loops = "    for i in range(1000000000):\n        for j in range(1000000000):\n            pass\n";
+    for endless in [loops, calls] {
+        let s = table();
+        s.edit("rules/x.star", "    lines = [", &format!("{endless}    lines = ["));
+        let begun = std::time::Instant::now();
+        let said = fails(&s, &["debug:words"]);
+        assert!(said.contains("table `words`"), "{said}");
+        assert!(begun.elapsed() < std::time::Duration::from_secs(30), "{:?}", begun.elapsed());
+    }
+}
+
+#[test]
+fn rules_load_from_other_files() {
+    let s = table();
+    let text = s.read("rules/x.star");
+    s.put("rules/lib/impl.star", &text.replace("table = rule(", "made_table = rule("));
+    s.put("rules/x.star", "load(\"lib/impl.star\", \"made_table\")\ntable = made_table\n");
+    s.build(&["debug:words"]);
+}
+
+#[test]
+fn load_cycle_is_an_error() {
+    let s = table();
+    s.put("rules/x.star", "load(\"y.star\", \"y\")\nx = 1\n");
+    s.put("rules/y.star", "load(\"x.star\", \"x\")\ny = 1\n");
+    let said = fails(&s, &["debug:words"]);
+    assert!(said.contains("rules/x.star -> rules/y.star -> rules/x.star"), "{said}");
+    s.put("rules/y.star", "load(\"../../outside.star\", \"x\")\ny = 1\n");
+    assert!(fails(&s, &["debug:words"]).contains("outside"));
+}
+
+#[test]
+fn editing_a_rule_rebuilds_only_its_outputs() {
+    let s = table();
+    s.build(&["debug"]);
+    s.edit("rules/x.star", "    lines = [", "    # Nothing else.\n    lines = [");
+    assert_eq!(s.build(&["debug"]).list(), Vec::<String>::new());
+    s.edit("rules/x.star", "size_of_", "length_of_");
+    let list = s.build(&["debug"]).list();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert!(list[0] == "archive words" && list[1].ends_with("table.cpp"), "{list:?}");
+}
+
+#[test]
+fn a_rule_can_use_an_options_values() {
+    let rule = r#"
+def _each(ctx):
+    option = ctx.attrs.option
+    when = {option.name: {v: {"defines": ["CHOSEN_" + v]} for v in option.values}}
+    ctx.library(ctx.name, sources = ctx.attrs.sources, when = when)
+
+each = rule(implementation = _each, attrs = {"option": attr.option(), "sources": attr.sources()})
+"#;
+    let s = space(rule, "[each.lib]\noption = \"greeting\"\nsources = [\"a.cpp\"]\n");
+    s.put("use_it/a.cpp", "#ifndef CHOSEN_goodbye\n#error wrong\n#endif\n");
+    s.build(&["debug:lib", "--option", "greeting=goodbye"]);
+    assert!(!s.try_build(&["debug:lib"]).status.success());
+}

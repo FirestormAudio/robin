@@ -1,11 +1,14 @@
 //! `robin.toml`: its types, and loading every one in a workspace.
+use crate::rules::{Rule, Rules, Type};
 use crate::{Error, Result, fail, fetch, files};
 use globset::GlobBuilder;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use toml::Spanned;
+use toml::de::{DeTable, DeValue};
 
 type Map<T> = BTreeMap<String, T>;
 
@@ -282,6 +285,8 @@ struct RootFile {
     build: Map<Build>,
     tool: Map<Tool>,
     fetch: Map<Fetch>,
+    /// The files that define rules.
+    rules: Vec<String>,
     command: Map<Command>,
     library: Map<Settings>,
     executable: Map<Settings>,
@@ -300,7 +305,10 @@ struct NestedFile {
 }
 
 const NAME: &str = "robin.toml";
-const UNSUPPORTED: [&str; 2] = ["plugin", "rule"];
+const UNSUPPORTED: &str = "plugin";
+/// The fields of `NestedFile`, and those a `RootFile` has besides.
+const NESTED: [&str; 5] = ["command", "library", "executable", "cargo", "test"];
+const ROOT: [&str; 9] = ["toolchain", "platform", "profile", "preset", "option", "build", "tool", "fetch", "rules"];
 
 /// Loads the workspace at `root`, without any dependencies it would fetch.
 pub fn load(root: &Path) -> Result<Workspace> {
@@ -318,16 +326,28 @@ pub fn load_with(
     let mut trees = vec![Tree::new(&root, files::walk(&root)?)];
     let mut top = RootFile::default();
     let mut manifests = Vec::new();
+    let mut instances = Vec::new();
+    let everything: Vec<&str> = ROOT.into_iter().chain(NESTED).collect();
     for dir in &trees[0].manifests {
         let file = under(dir, NAME);
         let text = read(&root, &file)?;
-        let targets = if dir.is_empty() {
-            top = parse(&file, &text)?;
-            top.targets()
+        let (targets, made_by_rules) = if dir.is_empty() {
+            let (own, made_by_rules) = parse(&file, &text, &everything)?;
+            top = own;
+            (top.targets(), made_by_rules)
         } else {
-            parse(&file, &text)?
+            parse(&file, &text, &NESTED)?
         };
+        instances.extend(made_by_rules.into_iter().map(|i| (dir.clone(), file.clone(), i)));
         manifests.push(Manifest { dir: dir.clone(), file, text, targets, tree: 0, from: None });
+    }
+    // Without rule files there is no need to start the interpreter.
+    let rules = if top.rules.is_empty() { None } else { Some(Rules::load(&root, &top.rules)?) };
+    for (dir, file, instance) in instances {
+        let Some((rules, rule)) = rules.as_ref().and_then(|r| Some((r, r.all.get(&instance.kind)?))) else {
+            fail!("{}", no_rule(&file, &instance));
+        };
+        manifests.push(top.made(&root, &trees[0], (&dir, &file), instance, rules, rule)?);
     }
     // The manifests that say what is in a dependency can be read before it is there.
     let mut described = BTreeMap::new();
@@ -335,7 +355,7 @@ pub fn load_with(
         spec.check().map_err(|e| Error(format!("{NAME}: fetch `{name}`: {e}")))?;
         if let Some(file) = &spec.manifest {
             let text = read(&root, file)?;
-            let targets = parse(file, &text)?;
+            let targets = parse_other(file, &text, &NESTED)?;
             let dir = fetch::folder(name);
             described.insert(
                 name.clone(),
@@ -361,9 +381,9 @@ pub fn load_with(
                 let text = read(&root, &file)?;
                 // Of the settings in its root only the targets are of use here.
                 let targets = if *dir == fetch::folder(&name) {
-                    parse::<RootFile>(&file, &text)?.targets()
+                    parse_other::<RootFile>(&file, &text, &everything)?.targets()
                 } else {
-                    parse(&file, &text)?
+                    parse_other(&file, &text, &NESTED)?
                 };
                 let from = Some(name.clone());
                 manifests.push(Manifest { dir: dir.clone(), file, text, targets, tree: number, from });
@@ -469,7 +489,24 @@ pub fn load_with(
         ws.libraries.insert(name, library);
     }
     ws.check_references()?;
+    if let Some(rules) = &rules {
+        ws.check_claims(rules, &trees[0].files)?;
+    }
     Ok(ws)
+}
+
+fn no_rule(file: &str, instance: &Instance) -> String {
+    let Instance { kind, line, .. } = instance;
+    format!("{file}:{line}: there is no rule `{kind}`, nor anything else of that name")
+}
+
+/// A dependency's manifest, which has no rules to use.
+fn parse_other<T: DeserializeOwned>(file: &str, text: &str, known: &[&str]) -> Result<T> {
+    let (own, instances) = parse(file, text, known)?;
+    match instances.first() {
+        Some(instance) => fail!("{}", no_rule(file, instance)),
+        None => Ok(own),
+    }
 }
 
 /// The real path of the workspace at `root`.
@@ -567,6 +604,79 @@ impl Settings {
 }
 
 impl RootFile {
+    /// Has `rule` make its targets, which it writes as a robin.toml in the root would.
+    fn made(
+        &self,
+        root: &Path,
+        tree: &Tree,
+        (dir, file): (&str, &str),
+        instance: Instance,
+        rules: &Rules,
+        rule: &Rule,
+    ) -> Result<Manifest> {
+        let Instance { kind, name, line, attributes } = instance;
+        let what = format!("{kind} `{name}`");
+        let mut values = serde_json::Map::new();
+        for (key, line, value) in attributes {
+            let wrong = |e: Error| Error(format!("{file}:{line}: {what}: {e}"));
+            let Some(attribute) = rule.attributes.get(&key) else {
+                let all = rule.attributes.keys().cloned().collect::<Vec<_>>().join(", ");
+                return Err(wrong(Error(format!("there is no attribute `{key}` (it has {all})"))));
+            };
+            values.insert(key.clone(), self.attribute(tree, dir, &key, attribute.kind, value).map_err(wrong)?);
+        }
+        for (key, attribute) in &rule.attributes {
+            match &attribute.default {
+                Some(default) if !values.contains_key(key) => drop(values.insert(key.clone(), default.clone())),
+                None if !values.contains_key(key) => fail!("{file}:{line}: {what}: it needs `{key}`"),
+                _ => {}
+            }
+        }
+        let is_option = |key: &String| rule.attributes[key].kind == Type::Option;
+        let options = values.keys().filter(|key| is_option(key)).cloned().collect();
+        let at = |e: Error| Error(format!("{file}: {what}: {e}"));
+        let made = rules.call(rule, &name, dir, values, options).map_err(at)?;
+        for (path, text) in made.files.into_inner() {
+            let path = root.join(path);
+            if !std::fs::read(&path).is_ok_and(|there| there == text.as_bytes()) {
+                let aside = path.with_added_extension(std::process::id().to_string());
+                crate::cache::write_whole(&path, text.as_bytes(), &aside).map_err(at)?;
+            }
+        }
+        let text = toml::to_string(&made.targets.into_inner()).map_err(|e| at(Error(e.to_string())))?;
+        let targets = toml::from_str(&text).map_err(|e| at(Error(e.message().to_string())))?;
+        // Its paths are from the root, whatever folder the robin.toml is in.
+        Ok(Manifest { dir: String::new(), file: format!("{file} ({what})"), text, targets, tree: 0, from: None })
+    }
+
+    /// An attribute's value as its rule gets it, with paths from the root.
+    fn attribute(&self, tree: &Tree, dir: &str, key: &str, kind: Type, value: toml::Value) -> Result<Json> {
+        let list = |value: toml::Value| -> Result<Vec<String>> {
+            value.try_into().map_err(|_| Error(format!("`{key}` must be a list of strings")))
+        };
+        let text = |value: toml::Value| -> Result<String> {
+            value.try_into().map_err(|_| Error(format!("`{key}` must be a string")))
+        };
+        Ok(match kind {
+            Type::Text => text(value)?.into(),
+            Type::List | Type::Targets => list(value)?.into(),
+            Type::Folders => list(value)?.iter().map(|f| inside(dir, f)).collect::<Result<Vec<_>>>()?.into(),
+            Type::Sources => tree.expand(dir, &list(value)?)?.into(),
+            Type::Source => {
+                let files = tree.expand(dir, &[text(value)?])?;
+                match <[String; 1]>::try_from(files) {
+                    Ok([file]) => file.into(),
+                    Err(files) => fail!("`{key}` must be one file, not {}", files.len()),
+                }
+            }
+            Type::Option => {
+                let name = text(value)?;
+                let Some(option) = self.option.get(&name) else { fail!("there is no option `{name}`") };
+                serde_json::json!({ "name": name, "values": option.values })
+            }
+        })
+    }
+
     fn targets(&mut self) -> NestedFile {
         NestedFile {
             command: std::mem::take(&mut self.command),
@@ -682,16 +792,52 @@ fn line(text: &str, at: usize) -> usize {
     text.as_bytes()[..at.min(text.len())].iter().filter(|b| **b == b'\n').count() + 1
 }
 
-fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T> {
+/// A table of a kind that only a rule can explain.
+struct Instance {
+    kind: String,
+    name: String,
+    line: usize,
+    /// Each attribute with its line.
+    attributes: Vec<(String, usize, toml::Value)>,
+}
+
+/// A manifest's own settings, and the targets in it that rules make.
+fn parse<T: DeserializeOwned>(file: &str, text: &str, known: &[&str]) -> Result<(T, Vec<Instance>)> {
     let located = |e: toml::de::Error| {
         let place = e.span().map_or(file.to_string(), |s| format!("{file}:{}", line(text, s.start)));
         Error(format!("{place}: {}", e.message()))
     };
-    let table: toml::Table = toml::from_str(text).map_err(located)?;
-    if let Some(kind) = UNSUPPORTED.iter().find(|kind| table.contains_key(**kind)) {
-        fail!("{file}: `{kind}` targets are not supported");
+    let mut table = DeTable::parse(text).map_err(located)?;
+    if table.get_ref().contains_key(UNSUPPORTED) {
+        fail!("{file}: `{UNSUPPORTED}` targets are not supported");
     }
-    toml::from_str(text).map_err(located)
+    let mut values: toml::Table = toml::from_str(text).map_err(located)?;
+    let other: Vec<_> = table.get_ref().keys().filter(|k| !known.contains(&&**k.get_ref())).cloned().collect();
+    let mut instances = Vec::new();
+    for kind in other {
+        let at = line(text, kind.span().start);
+        let kind = kind.into_inner().to_string();
+        let spans = table.get_mut().remove(kind.as_str()).map(|v| v.into_inner());
+        let (Some(DeValue::Table(spans)), Some(toml::Value::Table(mut values))) = (spans, values.remove(&kind)) else {
+            fail!("{file}:{at}: unknown field `{kind}`");
+        };
+        for (name, value) in spans {
+            let (line_of, name) = (line(text, name.span().start), name.into_inner().to_string());
+            let (DeValue::Table(spans), Some(toml::Value::Table(mut values))) =
+                (value.into_inner(), values.remove(&name))
+            else {
+                fail!("{file}:{line_of}: unknown field `{kind}`");
+            };
+            let attributes = spans
+                .into_iter()
+                .map(|(key, _)| (line(text, key.span().start), key.into_inner().to_string()))
+                .filter_map(|(at, key)| values.remove(&key).map(|value| (key, at, value)))
+                .collect();
+            instances.push(Instance { kind: kind.clone(), name, line: line_of, attributes });
+        }
+    }
+    let own = T::deserialize(toml::de::Deserializer::from(table)).map_err(located)?;
+    Ok((own, instances))
 }
 
 struct Place<'a> {
@@ -791,6 +937,22 @@ impl Workspace {
             for name in names {
                 if let Some(other) = seen.insert(name, kind) {
                     fail!("{NAME}: `{name}` is both a {other} and a {kind}; `when.{name}` would be ambiguous");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether some target has each file that a rule wants to see used.
+    fn check_claims(&self, rules: &Rules, files: &[String]) -> Result<()> {
+        let settings = self.libraries.values().map(|l| &l.settings);
+        let blocks = settings.flat_map(|s| std::iter::once(s).chain(s.when.iter().map(|(_, s)| s)));
+        let claimed: BTreeSet<&String> = blocks.flat_map(|s| &s.sources).collect();
+        for (name, rule) in &rules.all {
+            for pattern in &rule.must_be_claimed {
+                let matcher = glob(pattern).map_err(|e| Error(format!("rule `{name}`: {e}")))?;
+                if let Some(file) = files.iter().find(|f| matcher.is_match(f) && !claimed.contains(f)) {
+                    fail!("{file}: no target has this as a source, which rule `{name}` asks for");
                 }
             }
         }
