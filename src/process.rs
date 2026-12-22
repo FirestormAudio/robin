@@ -198,6 +198,13 @@ mod system {
     const GRACE: Duration = Duration::from_millis(200);
 
     pub fn watch(mut command: Command, limit: Duration) -> std::io::Result<Ended> {
+        // What a test leaves behind goes to Robin, which can then tell whether it has ended. Others may never ask:
+        // in a container, the first process often does not.
+        #[cfg(target_os = "linux")]
+        // SAFETY: this only changes who gets orphans.
+        unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+        }
         let begun = Instant::now();
         let pid = start(&mut command)?.id() as i32;
         let mut pause = Duration::from_micros(500);
@@ -215,8 +222,11 @@ mod system {
         }
         let reaped = reap(pid);
         // While any of the group is left, no other process can get its number.
-        // SAFETY: signal 0 only asks whether there are any.
-        let others = || unsafe { libc::killpg(pid, 0) } == 0;
+        // SAFETY: the first only reaps those of the group that have ended, and signal 0 only asks whether any are left.
+        let others = || unsafe {
+            while libc::waitpid(-pid, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
+            libc::killpg(pid, 0) == 0
+        };
         let ended = Instant::now();
         while others() && ended.elapsed() < GRACE && !late {
             std::thread::sleep(Duration::from_millis(2));
@@ -225,6 +235,10 @@ mod system {
         if left {
             // SAFETY: as above.
             unsafe { libc::killpg(pid, libc::SIGKILL) };
+            let killed = Instant::now();
+            while others() && killed.elapsed() < GRACE {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         forget(pid);
         let (status, peak_bytes) = reaped?;

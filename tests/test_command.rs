@@ -47,6 +47,13 @@ int main(int argc, char** argv) {
 		std::filesystem::remove(own);
 		return all > 2;
 	}
+	if (what == "orphan") {
+		if (fork() == 0) {
+			_exit(0);
+		}
+		std::this_thread::sleep_for(50ms);
+		return 0;
+	}
 	// `hang` waits for its child, and `leave` does not. A daemon also has a session of its own.
 	if (fork() == 0) {
 		if (what == "daemon") {
@@ -98,13 +105,15 @@ fn fails(s: &Space, args: &[&str]) -> String {
     stderr(&out)
 }
 
-/// Whether the child that a test started is gone soon.
+/// Whether the child that a test started has ended soon. In a container, nothing may ever reap it.
 fn child_is_gone(s: &Space) -> bool {
     let pid: i32 = s.read("child").parse().unwrap();
     let begun = Instant::now();
     while begun.elapsed() < Duration::from_secs(2) {
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let zombie = state.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z'));
         // SAFETY: signal 0 only asks whether the process is there.
-        if unsafe { libc::kill(pid, 0) } != 0 {
+        if zombie || unsafe { libc::kill(pid, 0) } != 0 {
             return true;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -157,6 +166,17 @@ fn timeout_stops_the_whole_tree() {
     assert!(said.contains("test hang failed (still running after 1 s)"), "{said}");
     assert!(begun.elapsed() < Duration::from_secs(60));
     assert!(child_is_gone(&s));
+}
+
+/// In a container, orphans often go to a process that never asks how they ended, and stay as zombies.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_finished_orphan_was_not_left_behind() {
+    // SAFETY: this only makes orphans this process's children.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
+    let s = space(&test("orphan"));
+    let said = passes(&s, &["debug"]);
+    assert!(said.contains("1 test passed"), "{said}");
 }
 
 #[test]
