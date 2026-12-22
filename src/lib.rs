@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod files;
+pub mod graph;
 pub mod manifest;
 pub mod process;
 pub mod resolve;

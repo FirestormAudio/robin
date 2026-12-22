@@ -1,0 +1,544 @@
+//! Decides which compiles a build needs: every module, once for each set of flags its importers use.
+use crate::files::Hash;
+use crate::resolve::{Library, Resolved, Unit};
+use crate::scan::Scan;
+use crate::{Result, fail};
+use std::collections::{BTreeSet, HashMap};
+
+/// Where `import std` comes from, once found.
+#[derive(Debug, Default)]
+pub struct StdModules {
+    /// Each module's name, and its source with the flags only it gets.
+    pub modules: Vec<(String, Unit)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// A source with its own library's flags, giving its object, and its BMI if it is an interface.
+    Compile { bmi: bool },
+    /// Only the BMI, with an importer's flags.
+    Bmi,
+    /// A library's objects in one file.
+    Archive,
+}
+
+#[derive(Debug)]
+pub struct Node {
+    pub action: Action,
+    /// The source, or the library for an archive.
+    pub subject: String,
+    pub library: String,
+    /// Everything but the toolchain's own flags, the BMIs and the outputs.
+    pub flags: Vec<String>,
+    pub context: Hash,
+    pub scan: Option<Scan>,
+    /// Nodes whose outputs this one uses. They all come earlier.
+    pub deps: Vec<usize>,
+}
+
+/// One scan the plan needs: a source with a context's flags.
+pub struct Wanted<'a> {
+    pub unit: &'a Unit,
+    pub context_flags: &'a [String],
+}
+
+pub type ScanAll<'s> = dyn FnMut(&[Wanted]) -> Result<Vec<Scan>> + 's;
+
+/// Flags whose value is the next argument, which must stay with them.
+const TAKES_VALUE: [&str; 8] =
+    ["-Xclang", "-Xpreprocessor", "-Xassembler", "-Xlinker", "-mllvm", "-include", "-isystem", "-idirafter"];
+
+/// Whether a BMI may be built without `flag` though its importer has it, or the other way round. Every flag here is
+/// tried against clang by the test `ignorable_flags_are_safe`; any other flag counts.
+fn ignorable(flag: &str) -> bool {
+    let passed_on = ["-Wp,", "-Wa,", "-Wl,"].iter().any(|p| flag.starts_with(p));
+    (flag.starts_with("-W") && !passed_on)
+        || flag == "-fcolor-diagnostics"
+        || flag.starts_with("-fdiagnostics-")
+        || flag.starts_with("-fmessage-length=")
+}
+
+/// The flags of `flags` that a BMI must share with its importer. Leaves out those known not to matter.
+pub fn context_flags(flags: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut value = false;
+    for flag in flags {
+        if value || !ignorable(flag) {
+            kept.push(flag.clone());
+        }
+        value = !value && TAKES_VALUE.contains(&flag.as_str());
+    }
+    kept
+}
+
+pub fn context(toolchain: Hash, flags: &[String]) -> Hash {
+    let toolchain = toolchain.to_string();
+    let mut parts = vec![toolchain.as_bytes()];
+    parts.extend(flags.iter().map(|f| f.as_bytes()));
+    Hash::of(&parts)
+}
+
+/// The nodes that build `wanted`'s libraries (all, if it is empty), each after those it depends on.
+pub fn plan(
+    toolchain: Hash,
+    resolved: &Resolved,
+    wanted: &[String],
+    std: &StdModules,
+    scan: &mut ScanAll,
+) -> Result<Vec<Node>> {
+    // The wanted libraries, and all whose modules they could reach.
+    let mut pool: BTreeSet<&str> = BTreeSet::new();
+    let mut pending: Vec<&str> = resolved.libraries.iter().map(|l| l.name.as_str()).collect();
+    if !wanted.is_empty() {
+        pending.retain(|name| wanted.iter().any(|w| w == name));
+    }
+    let is_wanted: BTreeSet<&str> = pending.iter().copied().collect();
+    while let Some(name) = pending.pop() {
+        if pool.insert(name) {
+            pending.extend(library(resolved, name).visible.iter().map(|d| d.as_str()));
+        }
+    }
+    let in_pool = |l: &&Library| pool.contains(l.name.as_str());
+    let units: Vec<&Unit> = resolved.libraries.iter().filter(in_pool).flat_map(|l| &l.units).collect();
+    let own: Vec<Scan> =
+        scan(&units.iter().map(|u| Wanted { unit: u, context_flags: &u.context_flags }).collect::<Vec<_>>())?;
+
+    let mut planner =
+        Planner { toolchain, resolved, providers: HashMap::new(), jobs: Vec::new(), index: HashMap::new() };
+    for (name, unit) in &std.modules {
+        planner.providers.insert(name.clone(), Provider { unit, own: None });
+    }
+    for (unit, scan) in units.iter().zip(&own) {
+        if let Some(module) = &scan.provides {
+            let context = context(toolchain, &context_flags(&unit.context_flags));
+            if let Some(other) = planner.providers.insert(module.clone(), Provider { unit, own: Some(context) }) {
+                fail!("module `{module}` is provided by both {} and {}", other.unit.source, unit.source);
+            }
+        }
+    }
+    for (unit, scan) in units.iter().zip(own) {
+        if is_wanted.contains(unit.library.as_str()) {
+            planner.compile(unit, scan);
+        }
+    }
+
+    // Each round finds the modules the last round's jobs import, and scans those needed with new flags.
+    let mut done = 0;
+    while done < planner.jobs.len() {
+        let round = done..planner.jobs.len();
+        done = round.end;
+        let mut foreign: Vec<(usize, &Unit)> = Vec::new();
+        for job in round {
+            for module in planner.jobs[job].scan.as_ref().map(|s| s.requires.clone()).unwrap_or_default() {
+                let Some(provider) = planner.providers.get(&module) else {
+                    return Err(planner.unknown(&planner.jobs[job], &module, &pool, scan));
+                };
+                let (unit, own_context) = (provider.unit, provider.own);
+                planner.check_listed(&planner.jobs[job], unit, &module, std)?;
+                let context = planner.jobs[job].context;
+                let key = (unit.library.as_str(), unit.source.as_str(), Some(context));
+                let own_key = (unit.library.as_str(), unit.source.as_str(), None);
+                let index = if own_context == Some(context) {
+                    match planner.index.get(&own_key) {
+                        Some(index) => *index,
+                        None => {
+                            let index = planner.add(own_key, unit, Action::Compile { bmi: true });
+                            planner.jobs[index].flags = unit.context_flags.clone();
+                            foreign.push((index, unit));
+                            index
+                        }
+                    }
+                } else if let Some(index) = planner.index.get(&key) {
+                    *index
+                } else {
+                    let index = planner.add(key, unit, Action::Bmi);
+                    planner.jobs[index].flags = context_flags(&planner.jobs[job].context_flags());
+                    foreign.push((index, unit));
+                    index
+                };
+                planner.jobs[index].context = context;
+                planner.jobs[job].imports.push((module, index));
+            }
+        }
+        let wanted: Vec<(Vec<String>, &Unit)> =
+            foreign.iter().map(|(i, u)| (planner.jobs[*i].flags.clone(), *u)).collect();
+        let scans = scan(&wanted.iter().map(|(f, unit)| Wanted { unit, context_flags: f }).collect::<Vec<_>>())?;
+        for ((index, unit), scan) in foreign.into_iter().zip(scans) {
+            let job = &mut planner.jobs[index];
+            job.context_len = job.flags.len();
+            job.flags.extend(unit.local_flags.iter().cloned());
+            job.scan = Some(scan);
+        }
+    }
+    planner.finish(&is_wanted)
+}
+
+fn library<'a>(resolved: &'a Resolved, name: &str) -> &'a Library {
+    resolved.libraries.iter().find(|l| l.name == name).expect("dependencies are checked on loading")
+}
+
+struct Provider<'a> {
+    unit: &'a Unit,
+    /// The context its own library compiles it in. None for `std`, which has none.
+    own: Option<Hash>,
+}
+
+/// A library's source and the context it is compiled in for others, or None for its own compile.
+type Key<'a> = (&'a str, &'a str, Option<Hash>);
+
+struct Job<'a> {
+    unit: &'a Unit,
+    action: Action,
+    flags: Vec<String>,
+    /// How many of `flags` are the context's; the rest are the source's own.
+    context_len: usize,
+    context: Hash,
+    scan: Option<Scan>,
+    imports: Vec<(String, usize)>,
+}
+
+impl Job<'_> {
+    fn context_flags(&self) -> Vec<String> {
+        self.flags[..self.context_len].to_vec()
+    }
+}
+
+struct Planner<'a> {
+    toolchain: Hash,
+    resolved: &'a Resolved,
+    providers: HashMap<String, Provider<'a>>,
+    jobs: Vec<Job<'a>>,
+    index: HashMap<Key<'a>, usize>,
+}
+
+impl<'a> Planner<'a> {
+    fn add(&mut self, key: Key<'a>, unit: &'a Unit, action: Action) -> usize {
+        let index = self.jobs.len();
+        let context = context(self.toolchain, &[]);
+        self.jobs.push(Job { unit, action, flags: vec![], context_len: 0, context, scan: None, imports: vec![] });
+        self.index.insert(key, index);
+        index
+    }
+
+    fn compile(&mut self, unit: &'a Unit, scan: Scan) {
+        let index =
+            self.add((&unit.library, &unit.source, None), unit, Action::Compile { bmi: scan.provides.is_some() });
+        let context = context(self.toolchain, &context_flags(&unit.context_flags));
+        let job = &mut self.jobs[index];
+        job.context = context;
+        job.context_len = unit.context_flags.len();
+        job.flags = unit.context_flags.iter().chain(&unit.local_flags).cloned().collect();
+        job.scan = Some(scan);
+    }
+
+    /// A library may import only from those it lists, so that its robin.toml says what it uses.
+    fn check_listed(&self, job: &Job, provider: &Unit, module: &str, std: &StdModules) -> Result<()> {
+        let from_std = |unit: &Unit| std.modules.iter().any(|(_, u)| u == unit);
+        if job.unit.library == provider.library || from_std(provider) || from_std(job.unit) {
+            return Ok(());
+        }
+        let importer = library(self.resolved, &job.unit.library);
+        if importer.visible.contains(&provider.library) {
+            return Ok(());
+        }
+        fail!(
+            "{} imports `{module}` from library `{1}`, which library `{2}` does not list; add it in {3}: deps = [\"{1}\"]",
+            job.unit.source,
+            provider.library,
+            importer.name,
+            importer.file
+        )
+    }
+
+    /// The error for an import nothing in the pool provides. Looks in the other libraries for it first.
+    fn unknown(&self, job: &Job, module: &str, pool: &BTreeSet<&str>, scan: &mut ScanAll) -> crate::Error {
+        for other in self.resolved.libraries.iter().filter(|l| !pool.contains(l.name.as_str())) {
+            for unit in &other.units {
+                let found = scan(&[Wanted { unit, context_flags: &unit.context_flags }]);
+                if found.is_ok_and(|s| s[0].provides.as_deref() == Some(module))
+                    && let Err(e) = self.check_listed(job, unit, module, &StdModules::default())
+                {
+                    return e;
+                }
+            }
+        }
+        crate::Error(format!("{} imports `{module}`, which nothing in this build provides", job.unit.source))
+    }
+
+    /// Orders the jobs, and adds an archive for each wanted library that has any objects.
+    fn finish(self, wanted: &BTreeSet<&str>) -> Result<Vec<Node>> {
+        let mut order = Vec::new();
+        let mut state = vec![Mark::New; self.jobs.len()];
+        for start in 0..self.jobs.len() {
+            self.visit(start, &mut state, &mut order, &mut Vec::new())?;
+        }
+        let mut place = vec![0; order.len()];
+        for (at, job) in order.iter().enumerate() {
+            place[*job] = at;
+        }
+        let mut jobs: Vec<Option<Job>> = self.jobs.into_iter().map(Some).collect();
+        let mut nodes: Vec<Node> = Vec::new();
+        for index in order {
+            let job = jobs[index].take().expect("each job is ordered once");
+            let mut deps: Vec<usize> = job.imports.iter().map(|(_, i)| place[*i]).collect();
+            deps.sort();
+            deps.dedup();
+            nodes.push(Node {
+                action: job.action,
+                subject: job.unit.source.clone(),
+                library: job.unit.library.clone(),
+                flags: job.flags,
+                context: job.context,
+                scan: job.scan,
+                deps,
+            });
+        }
+        for library in self.resolved.libraries.iter().filter(|l| wanted.contains(l.name.as_str())) {
+            // In the order the library lists its sources.
+            let object = |unit: &'a Unit| self.index.get(&(unit.library.as_str(), unit.source.as_str(), None));
+            let deps: Vec<usize> = library.units.iter().filter_map(object).map(|job| place[*job]).collect();
+            if !deps.is_empty() {
+                nodes.push(Node {
+                    action: Action::Archive,
+                    subject: library.name.clone(),
+                    library: library.name.clone(),
+                    flags: vec![],
+                    context: context(self.toolchain, &[]),
+                    scan: None,
+                    deps,
+                });
+            }
+        }
+        Ok(nodes)
+    }
+
+    fn visit(&self, job: usize, state: &mut [Mark], order: &mut Vec<usize>, path: &mut Vec<usize>) -> Result<()> {
+        match state[job] {
+            Mark::Done => return Ok(()),
+            Mark::Open => {
+                let from = path.iter().position(|j| *j == job).unwrap_or(0);
+                let mut names: Vec<String> = path[from..].iter().map(|j| self.name(*j)).collect();
+                names.push(self.name(job));
+                fail!("modules import each other: {}", names.join(" -> "));
+            }
+            Mark::New => {}
+        }
+        state[job] = Mark::Open;
+        path.push(job);
+        for (_, import) in &self.jobs[job].imports {
+            self.visit(*import, state, order, path)?;
+        }
+        path.pop();
+        state[job] = Mark::Done;
+        order.push(job);
+        Ok(())
+    }
+
+    fn name(&self, job: usize) -> String {
+        let job = &self.jobs[job];
+        job.scan.as_ref().and_then(|s| s.provides.clone()).unwrap_or(job.unit.source.clone())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mark {
+    New,
+    Open,
+    Done,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// `library[!flag]: source=provides<import,import source...` separated by `;`, dependencies after `>`.
+    fn build(text: &str) -> (Resolved, HashMap<String, Scan>) {
+        let (mut libraries, mut scans) = (Vec::new(), HashMap::new());
+        for line in text.split(';').map(str::trim).filter(|l| !l.is_empty()) {
+            let (head, sources) = line.split_once(':').unwrap();
+            let (head, deps) = head.split_once('>').unwrap_or((head, ""));
+            let (name, flag) = head.split_once('!').unwrap_or((head, ""));
+            let mut units = Vec::new();
+            for source in sources.split_whitespace() {
+                let (left, imports) = source.split_once('<').unwrap_or((source, ""));
+                let (file, provides) = left.split_once('=').unwrap_or((left, ""));
+                let mut context_flags = vec!["-O2".to_string()];
+                context_flags.extend((!flag.is_empty()).then(|| flag.to_string()));
+                units.push(Unit {
+                    library: name.into(),
+                    source: file.into(),
+                    context_flags,
+                    local_flags: vec![format!("-D{name}")],
+                });
+                scans.insert(file.to_string(), scan(provides, imports));
+            }
+            let visible = deps.split(',').filter(|d| !d.is_empty()).map(String::from).collect();
+            libraries.push(Library { name: name.into(), units, visible, file: format!("{name}/robin.toml") });
+        }
+        let resolved = Resolved {
+            build: "b".into(),
+            toolchain: "t".into(),
+            libraries,
+            commands: BTreeMap::new(),
+            std: None,
+            platform_flags: vec![],
+        };
+        (resolved, scans)
+    }
+
+    fn scan(provides: &str, imports: &str) -> Scan {
+        Scan {
+            deps: vec![],
+            provides: (!provides.is_empty()).then(|| provides.replace('/', ":")),
+            requires: imports.split(',').filter(|i| !i.is_empty()).map(|i| i.replace('/', ":")).collect(),
+        }
+    }
+
+    fn std_modules() -> StdModules {
+        let unit = |source: &str| Unit {
+            library: "std".into(),
+            source: source.into(),
+            context_flags: vec![],
+            local_flags: vec!["-Wno-reserved-module-identifier".into()],
+        };
+        StdModules { modules: vec![("std".into(), unit("std.cppm")), ("std.compat".into(), unit("compat.cppm"))] }
+    }
+
+    fn try_plan(text: &str, wanted: &[&str]) -> Result<Vec<Node>> {
+        let (resolved, mut scans) = build(text);
+        scans.insert("std.cppm".into(), scan("std", ""));
+        scans.insert("compat.cppm".into(), scan("std.compat", "std"));
+        let wanted: Vec<String> = wanted.iter().map(|w| w.to_string()).collect();
+        plan(Hash::of(&[]), &resolved, &wanted, &std_modules(), &mut |all| {
+            Ok(all.iter().map(|w| scans[&w.unit.source].clone()).collect())
+        })
+    }
+
+    /// Each node as `kind subject[flags]`, checking that dependencies come first.
+    fn show(nodes: &[Node]) -> Vec<String> {
+        for (i, n) in nodes.iter().enumerate() {
+            assert!(n.deps.iter().all(|d| *d < i));
+        }
+        let mut all: Vec<String> = nodes
+            .iter()
+            .map(|n| match n.action {
+                Action::Compile { bmi } => format!("{} {}", if bmi { "object+bmi" } else { "object" }, n.subject),
+                Action::Bmi => format!("bmi {} {}", n.subject, n.flags.join(" ")),
+                Action::Archive => format!("archive {}", n.subject),
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn error(text: &str) -> String {
+        try_plan(text, &[]).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn same_context_shares_one_bmi() {
+        let nodes = try_plan("a: a.cppm=a; b>a: b.cpp<a c.cpp<a", &[]).unwrap();
+        assert_eq!(show(&nodes), ["archive a", "archive b", "object b.cpp", "object c.cpp", "object+bmi a.cppm"]);
+        let archive = nodes.iter().find(|n| n.subject == "b").unwrap();
+        assert_eq!(archive.deps.len(), 2);
+    }
+
+    #[test]
+    fn different_context_adds_bmis_for_everything_reached() {
+        let nodes = try_plan("a: a.cppm=a<a/p p.cppm=a/p<std.compat; b!-marm>a: b.cpp<a", &["b"]).unwrap();
+        assert_eq!(
+            show(&nodes),
+            [
+                "archive b",
+                "bmi a.cppm -O2 -marm -Da",
+                "bmi compat.cppm -O2 -marm -Wno-reserved-module-identifier",
+                "bmi p.cppm -O2 -marm -Da",
+                "bmi std.cppm -O2 -marm -Wno-reserved-module-identifier",
+                "object b.cpp",
+            ]
+        );
+    }
+
+    #[test]
+    fn object_is_built_once_whatever_the_importers() {
+        let nodes = try_plan("a: a.cppm=a; b!-marm>a: b.cpp<a; c!-mthumb>a: c.cpp<a; d>a: d.cpp<a", &[]).unwrap();
+        let all = show(&nodes);
+        assert_eq!(all.iter().filter(|n| *n == "object+bmi a.cppm").count(), 1);
+        assert_eq!(all.iter().filter(|n| n.starts_with("bmi a.cppm")).count(), 2);
+    }
+
+    #[test]
+    fn unknown_flag_changes_the_context() {
+        let flags = |all: &str| context_flags(&all.split(' ').map(String::from).collect::<Vec<_>>()).join(" ");
+        assert_eq!(flags("-O2 -fnew-thing"), "-O2 -fnew-thing");
+        assert_eq!(flags("-Wall -O2 -Werror=switch -fcolor-diagnostics -fmessage-length=0 -fdiagnostics-color"), "-O2");
+        assert_eq!(flags("-Wp,-DX -Wa,-x"), "-Wp,-DX -Wa,-x");
+        assert_eq!(flags("-Xclang -Wfoo -mllvm -Wbar -Wbaz"), "-Xclang -Wfoo -mllvm -Wbar");
+        let id = Hash::of(&[]);
+        assert_ne!(context(id, &["-a".into(), "-b".into()]), context(id, &["-b".into(), "-a".into()]));
+    }
+
+    #[test]
+    fn warning_flags_do_not_split_contexts() {
+        let nodes = try_plan("a!-Wall: a.cppm=a; b!-Wextra>a: b.cpp<a", &[]).unwrap();
+        assert_eq!(show(&nodes), ["archive a", "archive b", "object b.cpp", "object+bmi a.cppm"]);
+    }
+
+    #[test]
+    fn a_module_is_scanned_with_its_importers_flags() {
+        let (resolved, _) = build("a: a.cppm=a; x: x.cppm=x; b!-marm>a: b.cpp<a");
+        let mut resolved = resolved;
+        resolved.libraries[0].visible.insert("x".into());
+        let nodes = plan(Hash::of(&[]), &resolved, &["b".into()], &StdModules::default(), &mut |all| {
+            let answer = |w: &Wanted| match w.unit.source.as_str() {
+                "a.cppm" if w.context_flags.contains(&"-marm".to_string()) => scan("a", "x"), // #ifdef __arm__
+                "a.cppm" => scan("a", ""),
+                "x.cppm" => scan("x", ""),
+                _ => scan("", "a"),
+            };
+            Ok(all.iter().map(answer).collect())
+        });
+        assert!(show(&nodes.unwrap()).contains(&"bmi x.cppm -O2 -marm -Dx".to_string()));
+    }
+
+    #[test]
+    fn import_from_unlisted_library_names_the_missing_line() {
+        let e = error("site: s.cppm=site; log>site: l.cppm=log<site; app>log: app.cpp<site");
+        assert!(e.contains("app.cpp") && e.contains("deps = [\"site\"]") && e.contains("app/robin.toml"), "{e}");
+        let text = "site: s.cppm=site; app: app.cpp<site";
+        let e = try_plan(text, &["app"]).unwrap_err().to_string();
+        assert!(e.contains("deps = [\"site\"]"), "found even when `site` is not being built: {e}");
+    }
+
+    #[test]
+    fn unknown_module_names_the_importer() {
+        let e = error("a: a.cpp<ghost");
+        assert!(e.contains("a.cpp") && e.contains("ghost"), "{e}");
+    }
+
+    #[test]
+    fn module_provided_twice_names_both_files() {
+        let e = error("a: a.cppm=m; b: b.cppm=m");
+        assert!(e.contains("a.cppm") && e.contains("b.cppm") && e.contains('m'), "{e}");
+    }
+
+    #[test]
+    fn import_cycle_lists_its_modules() {
+        let e = error("a: a.cppm=a<b b.cppm=b<c c.cppm=c<b");
+        assert!(e.contains("b -> c -> b"), "{e}");
+    }
+
+    #[test]
+    fn one_source_in_two_libraries_makes_two_objects() {
+        let nodes = try_plan("a: s.cpp; b!-marm: s.cpp", &[]).unwrap();
+        assert_eq!(show(&nodes), ["archive a", "archive b", "object s.cpp", "object s.cpp"]);
+        let archives: Vec<&Node> = nodes.iter().filter(|n| n.action == Action::Archive).collect();
+        assert!(archives.iter().all(|a| a.deps.len() == 1 && nodes[a.deps[0]].library == a.library));
+    }
+
+    #[test]
+    fn a_library_without_sources_makes_nothing() {
+        assert_eq!(show(&try_plan("h: ; a>h: a.cpp", &[]).unwrap()), ["archive a", "object a.cpp"]);
+    }
+}
