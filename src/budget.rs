@@ -1,0 +1,215 @@
+//! Limits that hold across every Robin this user runs, and claims that keep two of them from doing the same work.
+use crate::cache::{Cache, write_whole};
+use crate::files::Hash;
+use crate::{Error, Result, fail};
+use serde::{Deserialize, Serialize};
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub cores: usize,
+    pub bytes: u64,
+}
+
+/// `ROBIN_CORES` and `ROBIN_MEMORY`, or else every core, and 75% of the memory this process may use.
+pub fn limits() -> Result<Limits> {
+    let cores = match std::env::var("ROBIN_CORES") {
+        Err(_) => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        Ok(text) => match text.parse() {
+            Ok(n) if n > 0 => n,
+            _ => fail!("ROBIN_CORES must be a number above 0, not `{text}`"),
+        },
+    };
+    let bytes = match std::env::var("ROBIN_MEMORY") {
+        Err(_) => {
+            let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            let cap = cgroup_cap(Path::new("/sys/fs/cgroup"), &own).unwrap_or(u64::MAX);
+            memory().min(cap) / 4 * 3
+        }
+        Ok(text) => match size(&text) {
+            Some(bytes) => bytes,
+            None => fail!("ROBIN_MEMORY must be a size such as 8G or 500M, not `{text}`"),
+        },
+    };
+    Ok(Limits { cores, bytes })
+}
+
+/// A number of bytes, with an optional K, M or G.
+pub fn size(text: &str) -> Option<u64> {
+    let text = text.trim().to_ascii_uppercase();
+    let digits = text.trim_end_matches(['K', 'M', 'G']);
+    let unit = match &text[digits.len()..] {
+        "" => 1,
+        "K" => 1 << 10,
+        "M" => 1 << 20,
+        "G" => 1 << 30,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(unit).filter(|n| *n > 0)
+}
+
+/// The lowest memory cap on a process's control group and those around it. `own` is its `/proc/self/cgroup`.
+pub fn cgroup_cap(mounted: &Path, own: &str) -> Option<u64> {
+    let group = own.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let read = |dir: &Path| std::fs::read_to_string(mounted.join(dir).join("memory.max")).ok()?.trim().parse().ok();
+    Path::new(group).ancestors().filter_map(read).min()
+}
+
+/// The computer's memory in bytes.
+#[cfg(unix)]
+fn memory() -> u64 {
+    // SAFETY: sysconf only returns a number.
+    let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    if pages > 0 && size > 0 { pages as u64 * size as u64 } else { 8 << 30 }
+}
+
+#[cfg(windows)]
+fn memory() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: the structure is plain data, valid when zeroed, and holds its own size.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of_val(&status) as u32;
+        if GlobalMemoryStatusEx(&mut status) != 0 { status.ullTotalPhys } else { 8 << 30 }
+    }
+}
+
+/// What is in use now, in `budget.json`, changed only while holding `budget.lock`.
+pub struct Budget<'a> {
+    cache: &'a Cache,
+    limits: Limits,
+    next: AtomicU64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    /// Whose it is. When that process ends, however it ends, the entry no longer counts.
+    lease: String,
+    id: u64,
+    bytes: u64,
+}
+
+/// A core and some memory, until dropped.
+pub struct Slot<'a> {
+    budget: &'a Budget<'a>,
+    id: u64,
+}
+
+impl<'a> Budget<'a> {
+    pub fn new(cache: &'a Cache, limits: Limits) -> Budget<'a> {
+        Budget { cache, limits, next: AtomicU64::new(0) }
+    }
+
+    /// A slot for an action that needs `bytes`, or None if there is no room now. One that needs more than there is
+    /// waits until it can run alone.
+    pub fn try_take(&'a self, bytes: u64) -> Result<Option<Slot<'a>>> {
+        let bytes = bytes.min(self.limits.bytes);
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.change(|entries| {
+            let fits = |entries: &[Entry]| {
+                let used = entries.iter().map(|e| e.bytes).sum::<u64>();
+                entries.len() < self.limits.cores && used.saturating_add(bytes) <= self.limits.bytes
+            };
+            if !fits(entries) {
+                self.drop_dead(entries);
+            }
+            let fits = fits(entries);
+            if fits {
+                entries.push(Entry { lease: self.cache.lease().into(), id, bytes });
+            }
+            fits
+        })
+        .map(|taken| taken.then_some(Slot { budget: self, id }))
+    }
+
+    /// The cores and bytes in use, by every process.
+    pub fn in_use(&self) -> Result<(usize, u64)> {
+        self.change(|entries| {
+            self.drop_dead(entries);
+            (entries.len(), entries.iter().map(|e| e.bytes).sum())
+        })
+    }
+
+    fn drop_dead(&self, entries: &mut Vec<Entry>) {
+        let mut dead: Vec<String> = Vec::new();
+        let mut alive: Vec<String> = Vec::new();
+        entries.retain(|e| {
+            if !dead.contains(&e.lease) && !alive.contains(&e.lease) {
+                let to = if self.cache.is_alive(&e.lease) { &mut alive } else { &mut dead };
+                to.push(e.lease.clone());
+            }
+            alive.contains(&e.lease)
+        });
+    }
+
+    fn change<T>(&self, f: impl FnOnce(&mut Vec<Entry>) -> T) -> Result<T> {
+        let failed = |e| Error(format!("cannot use the cache's budget in {}: {e}", self.cache.dir.display()));
+        let lock = open(&self.cache.dir.join("budget.lock")).map_err(failed)?;
+        lock.lock().map_err(failed)?;
+        let path = self.cache.dir.join("budget.json");
+        let before = std::fs::read(&path).unwrap_or_default();
+        let mut entries: Vec<Entry> = serde_json::from_slice(&before).unwrap_or_default();
+        let result = f(&mut entries);
+        let after = serde_json::to_vec(&entries).map_err(|e| Error(e.to_string()))?;
+        let written = if after == before { Ok(()) } else { write_whole(&path, &after, &self.cache.scratch_name()) };
+        // By hand, since a process forked at this moment would hold a copy of the lock a little longer.
+        let _ = lock.unlock();
+        written.map(|()| result)
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let own = self.budget.cache.lease();
+        let _ = self.budget.change(|entries| entries.retain(|e| e.id != self.id || e.lease != own));
+    }
+}
+
+/// Who is working on what: a lock on a file named for each action.
+pub struct Claims {
+    dir: PathBuf,
+}
+
+pub struct Claim {
+    path: PathBuf,
+    file: File,
+}
+
+impl Claims {
+    pub fn new(cache: &Cache) -> Claims {
+        Claims { dir: cache.dir.join("locks") }
+    }
+
+    /// None if someone has claimed `key`. The system releases a dead process's claims.
+    ///
+    /// The file is removed at the end, so in rare cases two can hold a claim on one key. That costs time, not
+    /// correctness: whoever is second finds the work done, or does it again with the same result.
+    pub fn try_claim(&self, key: Hash) -> Result<Option<Claim>> {
+        let path = self.dir.join(key.to_string());
+        let failed = |e| Error(format!("cannot lock {}: {e}", path.display()));
+        let file = match open(&path) {
+            Ok(file) => file,
+            // Windows says so of a file that is just being removed.
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+            Err(e) => return Err(failed(e)),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Claim { path, file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(failed(e)),
+        }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = self.file.unlock();
+    }
+}
+
+fn open(path: &Path) -> std::io::Result<File> {
+    File::options().read(true).write(true).create(true).truncate(false).open(path)
+}

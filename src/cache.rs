@@ -3,8 +3,10 @@ use crate::files::Hash;
 use crate::{Error, Result, fail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Kind {
@@ -16,8 +18,10 @@ pub enum Kind {
 pub struct Cache {
     /// The folder for this version of the layout.
     pub dir: PathBuf,
-    /// Starts the names of this process's scratch files.
+    /// Names this use of the cache, and starts the names of its scratch files.
     id: String,
+    /// Locked for as long as this lasts, so that others can tell whether we are alive.
+    lease: File,
     next: AtomicU64,
 }
 
@@ -29,7 +33,29 @@ impl Cache {
                 fail!("cannot create the cache folder {}: {e}", dir.join(folder).display());
             }
         }
-        Ok(Cache { dir, id: std::process::id().to_string(), next: AtomicU64::new(0) })
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        // Never used twice, even if the system gives out our process number again.
+        let id = format!("{}-{since:x}-{}", std::process::id(), OPENED.fetch_add(1, Ordering::Relaxed));
+        let path = dir.join("leases").join(&id);
+        let lease = File::create(&path).and_then(|file| file.lock().map(|()| file));
+        let lease = lease.map_err(|e| Error(format!("cannot lock {}: {e}", path.display())))?;
+        Ok(Cache { dir, id, lease, next: AtomicU64::new(0) })
+    }
+
+    pub fn lease(&self) -> &str {
+        &self.id
+    }
+
+    /// Whether the process that holds `lease` still runs. If in doubt, it does.
+    pub fn is_alive(&self, lease: &str) -> bool {
+        if lease == self.id {
+            return true;
+        }
+        match File::open(self.dir.join("leases").join(lease)) {
+            Ok(file) => file.try_lock().is_err(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
     }
 
     /// Stores a file's contents.
@@ -109,6 +135,13 @@ impl Cache {
     }
 }
 
+impl Drop for Cache {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join("leases").join(&self.id));
+        let _ = self.lease.unlock();
+    }
+}
+
 /// Writes `path` in one step, by way of a file beside it.
 pub fn write_whole(path: &Path, bytes: &[u8], unique: &str) -> Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
@@ -163,7 +196,7 @@ mod tests {
 
     /// The one stored file that holds `text`.
     fn stored(cache: &Cache, text: &str) -> PathBuf {
-        files_under(&cache.dir).into_iter().find(|p| fs::read_to_string(p).unwrap().contains(text)).unwrap()
+        files_under(&cache.dir).into_iter().find(|p| fs::read_to_string(p).is_ok_and(|t| t.contains(text))).unwrap()
     }
 
     #[test]

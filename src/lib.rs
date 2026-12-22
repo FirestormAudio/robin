@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod cache;
 pub mod cli;
 pub mod exec;

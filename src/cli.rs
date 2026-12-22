@@ -1,6 +1,6 @@
 //! The command line.
 use crate::exec::{self, Options, Request};
-use crate::{Error, Result, fail, manifest, resolve};
+use crate::{Error, Result, budget, fail, manifest, resolve};
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -67,7 +67,7 @@ pub fn main() -> ExitCode {
     }
 }
 
-type Ready = (manifest::Workspace, Vec<Request>);
+type Ready = (manifest::Workspace, Vec<Request>, budget::Limits);
 
 fn prepare(args: &BuildArgs) -> Result<Ready> {
     let ws = manifest::load(&args.directory)?;
@@ -104,12 +104,13 @@ fn prepare(args: &BuildArgs) -> Result<Ready> {
         let targets = if all { vec![] } else { targets };
         requests.push(Request { resolved: resolve::resolve(&ws, build, &options)?, targets });
     }
-    Ok((ws, requests))
+    Ok((ws, requests, budget::limits()?))
 }
 
-fn build(args: &BuildArgs, (ws, requests): Ready) -> Result<bool> {
+fn build(args: &BuildArgs, (ws, requests, limits): Ready) -> Result<bool> {
     let options = Options {
-        jobs: args.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())).max(1),
+        jobs: args.jobs.unwrap_or(limits.cores).clamp(1, limits.cores),
+        limits,
         keep_going: args.keep_going,
         rehash: args.rehash,
         verbose: args.verbose,

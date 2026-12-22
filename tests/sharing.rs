@@ -1,0 +1,183 @@
+mod common;
+use common::{Report, Space};
+use robin::budget::{Budget, Claims, Limits, cgroup_cap, size};
+use robin::cache::Cache;
+use robin::files::Hash;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const GB: u64 = 1 << 30;
+
+/// Run by the tests below as a program of its own: takes a claim and 3 GB, then sleeps until it is killed.
+#[test]
+#[ignore]
+fn helper_holds() {
+    let Some(dir) = std::env::var_os("HOLD_IN") else { return };
+    let cache = Cache::open(Path::new(&dir)).unwrap();
+    let budget = Budget::new(&cache, Limits { cores: 4, bytes: 4 * GB });
+    let claims = Claims::new(&cache);
+    let _claim = claims.try_claim(Hash::of_bytes(b"key")).unwrap().unwrap();
+    let _slot = budget.try_take(3 * GB).unwrap().unwrap();
+    println!("\nholding");
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+fn holder(dir: &Path) -> Child {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "helper_holds", "--ignored", "--nocapture"])
+        .env("HOLD_IN", dir)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
+    assert!(lines.map_while(|l| l.ok()).any(|l| l == "holding"));
+    child
+}
+
+#[test]
+fn dead_process_gives_back_its_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let budget = Budget::new(&cache, Limits { cores: 4, bytes: 4 * GB });
+    let mut child = holder(dir.path());
+    assert!(budget.try_take(2 * GB).unwrap().is_none());
+    assert!(budget.try_take(GB).unwrap().is_some());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(budget.try_take(4 * GB).unwrap().is_some());
+}
+
+#[test]
+fn dead_process_releases_its_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let claims = Claims::new(&cache);
+    let key = Hash::of_bytes(b"key");
+    let mut child = holder(dir.path());
+    assert!(claims.try_claim(key).unwrap().is_none());
+    assert!(claims.try_claim(Hash::of_bytes(b"other")).unwrap().is_some());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let claim = claims.try_claim(key).unwrap();
+    assert!(claim.is_some() && claims.try_claim(key).unwrap().is_none());
+    drop(claim);
+    assert!(claims.try_claim(key).unwrap().is_some());
+}
+
+#[test]
+fn oversized_action_runs_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let budget = Budget::new(&cache, Limits { cores: 2, bytes: GB });
+    let small = budget.try_take(1).unwrap().unwrap();
+    assert!(budget.try_take(5 * GB).unwrap().is_none());
+    drop(small);
+    let large = budget.try_take(5 * GB).unwrap().unwrap();
+    assert!(budget.try_take(1).unwrap().is_none());
+    drop(large);
+    let _two = (budget.try_take(1).unwrap().unwrap(), budget.try_take(1).unwrap().unwrap());
+    assert!(budget.try_take(1).unwrap().is_none(), "cores count too");
+}
+
+#[test]
+fn cgroup_cap_is_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let put = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    put("a/b/memory.max", "max\n");
+    assert_eq!(cgroup_cap(dir.path(), "0::/a/b\n"), None);
+    put("a/memory.max", "1073741824\n");
+    assert_eq!(cgroup_cap(dir.path(), "0::/a/b\n"), Some(GB), "a parent's cap holds too");
+    put("a/b/memory.max", "1048576\n");
+    assert_eq!(cgroup_cap(dir.path(), "0::/a/b\n"), Some(1 << 20));
+    assert_eq!(cgroup_cap(dir.path(), "1:name=x:/a/b\n"), None);
+    assert_eq!((size("5"), size("2K"), size("3m"), size("4G")), (Some(5), Some(2048), Some(3 << 20), Some(4 * GB)));
+    assert_eq!((size("x"), size(""), size("0")), (None, None, None));
+}
+
+/// Two builds started together, in checkouts of their own that share a cache.
+fn two(a: &Space, b: &Space, env: &[(&str, &str)], during: impl Fn() + Sync) -> [Report; 2] {
+    let running = AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while running.load(Ordering::Relaxed) {
+                during();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let start = |s: &Space, name: &str| {
+            let report = a.dir.path().join(name);
+            let mut command = s.command(&["debug", "release", "--report"]);
+            command.arg(&report).env("ROBIN_CACHE", &a.cache).envs(env.iter().copied()).stderr(Stdio::piped());
+            (command.spawn().unwrap(), report)
+        };
+        let builds = [start(a, "a.json"), start(b, "b.json")];
+        let done = builds.map(|(child, report)| (child.wait_with_output().unwrap(), report));
+        running.store(false, Ordering::Relaxed);
+        done.map(|(out, report)| {
+            assert!(out.status.success(), "{}", common::stderr(&out));
+            serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap()
+        })
+    })
+}
+
+#[test]
+fn two_cold_builds_run_each_action_once() {
+    let alone = Space::small();
+    let one = alone.build(&["debug", "release"]);
+    let (a, b) = (Space::small(), Space::small());
+    let both = two(&a, &b, &[], || {});
+    let mut together: Vec<_> = both.iter().flat_map(|r| r.ran.clone()).collect();
+    let mut wanted = one.ran.clone();
+    together.sort();
+    wanted.sort();
+    assert_eq!(together, wanted);
+    assert_eq!(both[0].scans + both[1].scans, one.scans);
+    assert_eq!(a.outputs(), alone.outputs());
+    assert_eq!(b.outputs(), alone.outputs());
+}
+
+#[test]
+fn memory_limit_holds_across_processes() {
+    let (a, b) = (Space::small(), Space::small());
+    let cache = Cache::open(&a.cache).unwrap();
+    // Nothing is known of any compile yet, so each counts as 1 GB.
+    let budget = Budget::new(&cache, Limits { cores: 3, bytes: 2 * GB });
+    let most = std::sync::Mutex::new((0, 0, 0));
+    two(&a, &b, &[("ROBIN_MEMORY", "2G"), ("ROBIN_CORES", "3")], || {
+        let (cores, bytes) = budget.in_use().unwrap();
+        let running = compilers(&[&a.root, &b.root]);
+        let mut most = most.lock().unwrap();
+        *most = (most.0.max(cores), most.1.max(bytes), most.2.max(running));
+    });
+    let (cores, bytes, running) = *most.lock().unwrap();
+    assert!((1..=3).contains(&cores) && (1..=2 * GB).contains(&bytes), "{cores} cores, {bytes} bytes");
+    assert!(running <= 3, "{running} compilers at once");
+    assert!(running >= 1 || !cfg!(target_os = "linux"));
+    assert_eq!(budget.in_use().unwrap(), (0, 0));
+}
+
+/// How many compilers and scanners work in `roots` at one moment. Only Linux can tell. Asking clang for a path does
+/// not count: Robin does that once per toolchain, outside the budget, and it takes milliseconds.
+///
+/// Looking at every process takes a while, in which one may end and the next begin. Those seen both times ran at the
+/// moment between.
+fn compilers(roots: &[&Path]) -> usize {
+    let look = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        let ours = all.filter(|process| {
+            let read = |link: &str| std::fs::read_link(process.path().join(link)).unwrap_or_default();
+            read("exe").file_name().is_some_and(|n| n.to_string_lossy().contains("clang"))
+                && roots.contains(&read("cwd").as_path())
+                && !std::fs::read_to_string(process.path().join("cmdline")).is_ok_and(|line| line.contains("-print-"))
+        });
+        ours.map(|process| process.file_name()).collect()
+    };
+    look().intersection(&look()).count()
+}

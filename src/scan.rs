@@ -49,26 +49,28 @@ enum Matters {
 const KEPT: usize = 16;
 
 impl Scanner<'_> {
-    /// The scan of `source` compiled with `args`, and whether it had to be run.
-    pub fn scan(&self, args: &[String], source: &str) -> Result<(Scan, bool)> {
-        let own = self.files.hash(source)?;
-        let mut parts: Vec<&[u8]> = vec![b"scan 1", source.as_bytes()];
-        let (id, own) = (self.toolchain.id.to_string(), own.to_string());
-        parts.extend([id.as_bytes(), own.as_bytes()]);
+    /// What a scan of `source` compiled with `args` is stored under.
+    pub fn key(&self, args: &[String], source: &str) -> Result<Hash> {
+        let (id, own) = (self.toolchain.id.to_string(), self.files.hash(source)?.to_string());
+        let mut parts: Vec<&[u8]> = vec![b"scan 1", source.as_bytes(), id.as_bytes(), own.as_bytes()];
         parts.extend(args.iter().map(|a| a.as_bytes()));
-        let key = Hash::of(&parts);
+        Ok(Hash::of(&parts))
+    }
 
-        let mut records: Vec<Record> = self.cache.get(Kind::Scans, key).unwrap_or_default();
+    /// The stored scan that still holds, if there is one.
+    pub fn known(&self, key: Hash, args: &[String]) -> Option<Scan> {
+        let records: Vec<Record> = self.cache.get(Kind::Scans, key)?;
         let folders = include_folders(args);
-        let holds = |r: &&Record| {
+        let holds = |r: &Record| {
             r.scan.deps.iter().all(|(path, hash)| self.files.hash(path).is_ok_and(|now| now == *hash))
                 && self.candidates(&r.scan, r.matters, &folders) == r.candidates
         };
-        if let Some(record) = records.iter().find(holds) {
-            return Ok((record.scan.clone(), false));
-        }
+        records.into_iter().find(holds).map(|r| r.scan)
+    }
 
-        let scan = self.run(args, source)?;
+    /// Scans `source` and stores the answer. Also returns the most memory it took.
+    pub fn scan(&self, key: Hash, args: &[String], source: &str) -> Result<(Scan, u64)> {
+        let (scan, peak) = self.run(args, source)?;
         let mut matters = Matters::SameEnding;
         for (path, _) in scan.deps.iter().filter(|(path, _)| is_project(path)) {
             let bytes = std::fs::read(self.root.join(path)).unwrap_or_default();
@@ -79,14 +81,15 @@ impl Scanner<'_> {
                 matters = matters.max(Matters::SameName);
             }
         }
-        let candidates = self.candidates(&scan, matters, &folders);
+        let candidates = self.candidates(&scan, matters, &include_folders(args));
+        let mut records: Vec<Record> = self.cache.get(Kind::Scans, key).unwrap_or_default();
         records.insert(0, Record { scan: scan.clone(), matters, candidates });
         records.truncate(KEPT);
         self.cache.put(Kind::Scans, key, &records)?;
-        Ok((scan, true))
+        Ok((scan, peak))
     }
 
-    fn run(&self, args: &[String], source: &str) -> Result<Scan> {
+    fn run(&self, args: &[String], source: &str) -> Result<(Scan, u64)> {
         let depfile = self.scratch.join(format!("{}.d", self.cache.scratch_name()));
         let clang = self.toolchain.clang.display().to_string();
         let mut all: Vec<String> = ["-format=p1689", "--", &clang].map(String::from).into();
@@ -116,7 +119,8 @@ impl Scanner<'_> {
         let mut requires: Vec<String> = rule.requires.into_iter().map(|m| m.logical_name).collect();
         requires.sort();
         requires.dedup();
-        Ok(Scan { deps, provides: rule.provides.into_iter().next().map(|m| m.logical_name), requires })
+        let provides = rule.provides.into_iter().next().map(|m| m.logical_name);
+        Ok((Scan { deps, provides, requires }, done.peak_bytes))
     }
 
     /// Stands for the files that share a name with one `scan` read, wherever its includes could have looked. If it
@@ -295,8 +299,13 @@ mod tests {
             args.push("-std=c++23".into());
             args.extend(flags.iter().map(|f| f.to_string()));
             let scratch = ws.root.join(".robin/tmp");
-            Scanner { toolchain: &toolchain, files: &files, cache: &cache, root: &ws.root, scratch: &scratch }
-                .scan(&args, source)
+            let scanner =
+                Scanner { toolchain: &toolchain, files: &files, cache: &cache, root: &ws.root, scratch: &scratch };
+            let key = scanner.key(&args, source)?;
+            match scanner.known(key, &args) {
+                Some(scan) => Ok((scan, false)),
+                None => Ok((scanner.scan(key, &args, source)?.0, true)),
+            }
         }
     }
 

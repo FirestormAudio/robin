@@ -1,4 +1,5 @@
 //! Runs a build: commands, scans, compiles and archives, each only if the cache has no answer.
+use crate::budget::{Budget, Claims, Limits};
 use crate::cache::{Cache, Kind};
 use crate::files::{self, Files, Hash};
 use crate::graph::{self, Action, Node, Wanted};
@@ -10,14 +11,15 @@ use crate::toolchain::{self, Toolchain};
 use crate::{Error, Result, fail, std_provider};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct Options {
     pub jobs: usize,
+    pub limits: Limits,
     pub keep_going: bool,
     pub rehash: bool,
     pub verbose: bool,
@@ -63,7 +65,9 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         ws,
         options,
         files: Files::open(&ws.root, options.rehash),
-        cache,
+        budget: Budget::new(&cache, options.limits),
+        claims: Claims::new(&cache),
+        cache: &cache,
         scratch,
         scans: AtomicUsize::new(0),
         ran: Mutex::default(),
@@ -86,7 +90,9 @@ struct Runner<'a> {
     ws: &'a Workspace,
     options: &'a Options,
     files: Files,
-    cache: Cache,
+    cache: &'a Cache,
+    budget: Budget<'a>,
+    claims: Claims,
     /// This run's folder for unfinished files, relative to the root.
     scratch: String,
     scans: AtomicUsize,
@@ -125,6 +131,22 @@ struct Generated {
     outputs: Vec<(String, Hash)>,
 }
 
+/// How an attempt at some work went.
+enum Turn<T> {
+    Done(T),
+    /// Someone else is doing it.
+    Claimed,
+    /// There is no room for it now.
+    Full,
+}
+
+/// How long to wait before looking again at what other processes are doing.
+const AGAIN: Duration = Duration::from_millis(20);
+
+/// What an action that has not run before is taken to need.
+const SMALL: u64 = 200 << 20;
+const LARGE: u64 = 1 << 30;
+
 const SOURCES: [&str; 7] = ["cpp", "cc", "cxx", "c++", "cppm", "ccm", "cxxm"];
 
 impl Runner<'_> {
@@ -146,19 +168,55 @@ impl Runner<'_> {
         let failures = schedule(&deps, self.options.jobs, self.options.keep_going, |i| {
             let (plan, node) = all[i];
             let inputs: Vec<Made> = deps[i].iter().map(|d| made[*d].lock().unwrap().clone()).collect();
-            let result = match node.action {
+            let turn = match node.action {
                 Action::Archive => self.archive(plan, node, &inputs)?,
                 _ => self.compile(plan, node, &inputs)?,
             };
-            *made[i].lock().unwrap() = result;
-            Ok(())
+            Ok(match turn {
+                Turn::Done(result) => {
+                    *made[i].lock().unwrap() = result;
+                    Turn::Done(())
+                }
+                Turn::Claimed => Turn::Claimed,
+                Turn::Full => Turn::Full,
+            })
         });
         Ok((units, failures.into_iter().map(|e| e.0).collect()))
     }
 
+    /// Finds an answer with `known`, or else makes one with `run`, which also returns the most memory it took. The
+    /// order (claim, look again, budget, run, store, release) means that nothing holding budget waits for a claim, so
+    /// two builds never wait for each other.
+    fn once<T>(
+        &self,
+        key: Hash,
+        about: &[&str],
+        guess: u64,
+        known: impl Fn() -> Option<T>,
+        run: impl FnOnce() -> Result<(T, u64)>,
+    ) -> Result<Turn<T>> {
+        if let Some(answer) = known() {
+            return Ok(Turn::Done(answer));
+        }
+        let Some(_claim) = self.claims.try_claim(key)? else { return Ok(Turn::Claimed) };
+        if let Some(answer) = known() {
+            return Ok(Turn::Done(answer));
+        }
+        let stat = Hash::of(&about.iter().map(|part| part.as_bytes()).collect::<Vec<_>>());
+        let last = self.cache.get::<u64>(Kind::Stats, stat);
+        let Some(_slot) = self.budget.try_take(last.map_or(guess, |peak| peak + peak / 10))? else {
+            return Ok(Turn::Full);
+        };
+        let (answer, peak) = run()?;
+        if last != Some(peak) {
+            self.cache.put(Kind::Stats, stat, &peak)?;
+        }
+        Ok(Turn::Done(answer))
+    }
+
     fn plan(&self, request: Request) -> Result<Planned> {
         let mut resolved = request.resolved;
-        let toolchain = toolchain::open(self.ws, &resolved.toolchain, &self.files, &self.cache)?;
+        let toolchain = toolchain::open(self.ws, &resolved.toolchain, &self.files, self.cache)?;
         let pool: BTreeSet<String> =
             graph::reachable(&resolved, &request.targets).into_iter().map(String::from).collect();
         resolved.libraries.retain(|l| pool.contains(&l.name) || request.targets.is_empty() || !uses_commands(l));
@@ -198,28 +256,45 @@ impl Runner<'_> {
         }
         resolved.libraries = libraries;
 
-        let std = std_provider::find(&resolved, &toolchain, &self.ws.root, &self.cache, &std_outputs)?;
+        let std = std_provider::find(&resolved, &toolchain, &self.ws.root, self.cache, &std_outputs)?;
         let scratch = self.ws.root.join(&self.scratch);
         let scanner = Scanner {
             toolchain: &toolchain,
             files: &self.files,
-            cache: &self.cache,
+            cache: self.cache,
             root: &self.ws.root,
             scratch: &scratch,
         };
         let mut scan_all = |wanted: &[Wanted]| -> Result<Vec<Scan>> {
-            let one = |i: usize| -> Result<Scan> {
+            let found: Vec<Mutex<Option<Scan>>> = wanted.iter().map(|_| Mutex::new(None)).collect();
+            let one = |i: usize| -> Result<Turn<()>> {
                 let Unit { source, local_flags, .. } = wanted[i].unit;
                 let mut args = common.clone();
                 args.extend(wanted[i].context_flags.iter().chain(local_flags).cloned());
                 if self.is_module_unit(source)? {
                     args.extend(module_unit_flags.iter().cloned());
                 }
-                let (scan, ran) = scanner.scan(&args, source)?;
-                self.scans.fetch_add(ran as usize, Ordering::Relaxed);
-                Ok(scan)
+                let key = scanner.key(&args, source)?;
+                let run = || {
+                    let done = scanner.scan(key, &args, source)?;
+                    self.scans.fetch_add(1, Ordering::Relaxed);
+                    Ok(done)
+                };
+                let known = || scanner.known(key, &args);
+                Ok(match self.once(key, &["scan", source], SMALL, known, run)? {
+                    Turn::Done(scan) => {
+                        *found[i].lock().unwrap() = Some(scan);
+                        Turn::Done(())
+                    }
+                    Turn::Claimed => Turn::Claimed,
+                    Turn::Full => Turn::Full,
+                })
             };
-            parallel(wanted.len(), self.options.jobs, one)
+            let failures = schedule(&vec![vec![]; wanted.len()], self.options.jobs, false, one);
+            match failures.into_iter().next() {
+                Some(e) => Err(e),
+                None => Ok(found.into_iter().map(|scan| scan.into_inner().unwrap().expect("it was scanned")).collect()),
+            }
         };
         let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)?;
         Ok(Planned { build: resolved.build, toolchain, common, module_unit_flags, nodes })
@@ -236,7 +311,7 @@ impl Runner<'_> {
         Ok(answer)
     }
 
-    fn compile(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Made> {
+    fn compile(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
         let scan = node.scan.as_ref().expect("every source is scanned");
         let mut modules: BTreeMap<String, Hash> = BTreeMap::new();
         for input in inputs {
@@ -265,21 +340,26 @@ impl Runner<'_> {
             key.add(hash);
         }
         let key = key.finish();
-        let known = self.cache.get::<Compiled>(Kind::Actions, key);
-        let known = known.filter(|c| c.object.iter().chain(&c.bmi).all(|blob| self.cache.has(*blob)));
-        let compiled = match known {
-            Some(compiled) => compiled,
-            None => {
-                let compiled = self.run_compile(plan, node, scan, args, &modules, bmi_only)?;
-                self.cache.put(Kind::Actions, key, &compiled)?;
-                self.note(kind, node);
-                compiled
-            }
+        let known = || {
+            let known = self.cache.get::<Compiled>(Kind::Actions, key);
+            known.filter(|c| c.object.iter().chain(&c.bmi).all(|blob| self.cache.has(*blob)))
+        };
+        let run = || {
+            let (compiled, peak) = self.run_compile(plan, node, scan, args, &modules, bmi_only)?;
+            self.cache.put(Kind::Actions, key, &compiled)?;
+            self.note(kind, node);
+            Ok((compiled, peak))
+        };
+        let about = [kind, &node.subject, &node.context.to_string()];
+        let compiled = match self.once(key, &about, LARGE, known, run)? {
+            Turn::Done(compiled) => compiled,
+            Turn::Claimed => return Ok(Turn::Claimed),
+            Turn::Full => return Ok(Turn::Full),
         };
         if let (Some(name), Some(bmi)) = (&scan.provides, compiled.bmi) {
             modules.insert(name.clone(), bmi);
         }
-        Ok(Made { object: compiled.object, modules })
+        Ok(Turn::Done(Made { object: compiled.object, modules }))
     }
 
     fn run_compile(
@@ -290,7 +370,7 @@ impl Runner<'_> {
         mut args: Vec<String>,
         modules: &BTreeMap<String, Hash>,
         bmi_only: bool,
-    ) -> Result<Compiled> {
+    ) -> Result<(Compiled, u64)> {
         for (name, bmi) in modules {
             args.push(format!("-fmodule-file={name}={}", self.place_bmi(*bmi)?));
         }
@@ -311,7 +391,7 @@ impl Runner<'_> {
         args.extend(["-MD", "-MT", "x", "-MF", &depfile].map(String::from));
         let cmd =
             Cmd { program: plan.toolchain.clang.clone(), args, cwd: self.ws.root.clone(), env: Default::default() };
-        self.run(&cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
+        let done = self.run(&cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
         self.check_reads(&node.subject, &depfile, scan)?;
         let keep = |path: &str| self.cache.put_file(&self.ws.root.join(path));
         let compiled = Compiled {
@@ -321,7 +401,7 @@ impl Runner<'_> {
         for file in [object, bmi, depfile] {
             let _ = std::fs::remove_file(self.ws.root.join(file));
         }
-        Ok(compiled)
+        Ok((compiled, done.peak_bytes))
     }
 
     /// Runs `cmd`, and makes an error of its failure that shows what was run and what it said.
@@ -378,7 +458,7 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn archive(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Made> {
+    fn archive(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
         let mut members: Vec<(String, Hash)> = Vec::new();
         for (dep, input) in node.deps.iter().zip(inputs) {
             let object = input.object.expect("an archive's inputs are objects");
@@ -396,31 +476,33 @@ impl Runner<'_> {
             key.add(object);
         }
         let key = key.finish();
-        let known = self.cache.get::<Hash>(Kind::Actions, key).filter(|blob| self.cache.has(*blob));
-        let archive = match known {
-            Some(archive) => archive,
-            None => {
-                let folder = format!("{}/{}", self.scratch, self.cache.scratch_name());
-                for (name, object) in &members {
-                    if !self.cache.copy_out(*object, &self.ws.root.join(&folder).join(name))? {
-                        fail!("the cache no longer has {name} for library `{}`; build again", node.subject);
-                    }
+        let known = || self.cache.get::<Hash>(Kind::Actions, key).filter(|blob| self.cache.has(*blob));
+        let run = || {
+            let folder = format!("{}/{}", self.scratch, self.cache.scratch_name());
+            for (name, object) in &members {
+                if !self.cache.copy_out(*object, &self.ws.root.join(&folder).join(name))? {
+                    fail!("the cache no longer has {name} for library `{}`; build again", node.subject);
                 }
-                // `q` adds without looking for members to replace, and `D` leaves out times and owners.
-                let mut args = vec!["qcsD".to_string(), "out.a".into()];
-                args.extend(members.iter().map(|(name, _)| name.clone()));
-                let program = plan.toolchain.ar.clone();
-                let cmd = Cmd { program, args, cwd: self.ws.root.join(&folder), env: Default::default() };
-                self.run(&cmd, &format!("archive {}", node.subject))?;
-                let archive = self.cache.put_file(&self.ws.root.join(&folder).join("out.a"))?;
-                let _ = std::fs::remove_dir_all(self.ws.root.join(&folder));
-                self.cache.put(Kind::Actions, key, &archive)?;
-                self.note("archive", node);
-                archive
             }
+            // `q` adds without looking for members to replace, and `D` leaves out times and owners.
+            let mut args = vec!["qcsD".to_string(), "out.a".into()];
+            args.extend(members.iter().map(|(name, _)| name.clone()));
+            let program = plan.toolchain.ar.clone();
+            let cmd = Cmd { program, args, cwd: self.ws.root.join(&folder), env: Default::default() };
+            let done = self.run(&cmd, &format!("archive {}", node.subject))?;
+            let archive = self.cache.put_file(&self.ws.root.join(&folder).join("out.a"))?;
+            let _ = std::fs::remove_dir_all(self.ws.root.join(&folder));
+            self.cache.put(Kind::Actions, key, &archive)?;
+            self.note("archive", node);
+            Ok((archive, done.peak_bytes))
+        };
+        let archive = match self.once(key, &["archive", &node.subject], SMALL, known, run)? {
+            Turn::Done(archive) => archive,
+            Turn::Claimed => return Ok(Turn::Claimed),
+            Turn::Full => return Ok(Turn::Full),
         };
         self.place(archive, &format!(".robin/out/{}/lib{}.a", plan.build, node.subject))?;
-        Ok(Made::default())
+        Ok(Turn::Done(Made::default()))
     }
 
     fn note(&self, kind: &'static str, node: &Node) {
@@ -534,22 +616,27 @@ impl Commands<'_> {
         }
         let key = key.finish();
 
-        let mut records: Vec<Generated> = runner.cache.get(Kind::Actions, key).unwrap_or_default();
+        let records = || runner.cache.get::<Vec<Generated>>(Kind::Actions, key).unwrap_or_default();
         let holds = |g: &Generated| {
             g.deps.iter().all(|(path, hash)| runner.files.hash(path).is_ok_and(|now| now == *hash))
                 && g.outputs.iter().all(|(_, blob)| runner.cache.has(*blob))
         };
-        let outputs = match records.iter().find(|g| holds(g)) {
-            Some(record) => record.outputs.clone(),
-            None => {
-                let record = self.generate(name, args, &tools)?;
-                let outputs = record.outputs.clone();
-                records.insert(0, record);
-                records.truncate(16);
-                runner.cache.put(Kind::Actions, key, &records)?;
-                let context = graph::context(self.toolchain.id, &[]);
-                runner.ran.lock().unwrap().push(Ran { kind: "command", subject: name.into(), context });
-                outputs
+        let known = || records().into_iter().find(|g| holds(g)).map(|g| g.outputs);
+        let run = || {
+            let (record, peak) = self.generate(name, &args, &tools)?;
+            let outputs = record.outputs.clone();
+            let mut records = records();
+            records.insert(0, record);
+            records.truncate(16);
+            runner.cache.put(Kind::Actions, key, &records)?;
+            let context = graph::context(self.toolchain.id, &[]);
+            runner.ran.lock().unwrap().push(Ran { kind: "command", subject: name.into(), context });
+            Ok((outputs, peak))
+        };
+        let outputs = loop {
+            match runner.once(key, &["command", name], LARGE, known, run)? {
+                Turn::Done(outputs) => break outputs,
+                Turn::Claimed | Turn::Full => std::thread::sleep(AGAIN),
             }
         };
         let mut id = Key::new("outputs");
@@ -564,14 +651,14 @@ impl Commands<'_> {
         Ok(folder)
     }
 
-    fn generate(&self, name: &str, args: Vec<String>, tools: &BTreeMap<&str, PathBuf>) -> Result<Generated> {
+    fn generate(&self, name: &str, args: &[String], tools: &BTreeMap<&str, PathBuf>) -> Result<(Generated, u64)> {
         let runner = self.runner;
         let command = &self.resolved.commands[name];
         let root = &runner.ws.root;
         let out = format!("{}/{}", runner.scratch, runner.cache.scratch_name());
         std::fs::create_dir_all(root.join(&out)).map_err(|e| Error(format!("cannot create {out}: {e}")))?;
         let mut full = Vec::new();
-        for arg in &args {
+        for arg in args {
             full.push(expand(arg, |n| match n {
                 "out" => Some(out.clone()),
                 "clang" => Some(self.toolchain.clang.display().to_string()),
@@ -582,7 +669,7 @@ impl Commands<'_> {
             fail!("`run` is empty");
         }
         let program = PathBuf::from(full.remove(0));
-        runner.run(
+        let done = runner.run(
             &Cmd { program, args: full, cwd: root.clone(), env: Default::default() },
             &format!("command {name}"),
         )?;
@@ -608,7 +695,7 @@ impl Commands<'_> {
             outputs.push((output.clone(), runner.cache.put_file(&path)?));
         }
         let _ = std::fs::remove_dir_all(root.join(&out));
-        Ok(Generated { deps, outputs })
+        Ok((Generated { deps, outputs }, done.peak_bytes))
     }
 }
 
@@ -633,85 +720,89 @@ fn find_tool(tool: &str, names: &[String]) -> Result<PathBuf> {
     fail!("no program for `{{{tool}}}` on PATH (looked for {})", names.join(", "))
 }
 
-/// Runs `f` for 0..n on `jobs` threads. The first error, by index, wins.
-fn parallel<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
-    let next = AtomicUsize::new(0);
-    let results: Vec<Mutex<Option<Result<T>>>> = (0..n).map(|_| Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.min(n) {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        return;
-                    }
-                    let result = f(i);
-                    let failed = result.is_err();
-                    *results[i].lock().unwrap() = Some(result);
-                    if failed {
-                        next.store(n, Ordering::Relaxed);
-                    }
-                }
-            });
-        }
-    });
-    let mut done: Vec<Result<T>> = results.into_iter().filter_map(|r| r.into_inner().unwrap()).collect();
-    if let Some(failed) = done.iter().position(|r| r.is_err()) {
-        return Err(done.swap_remove(failed).err().expect("just checked"));
-    }
-    done.into_iter().collect()
-}
-
 struct Queue {
     waiting: Vec<usize>,
     ready: BTreeSet<usize>,
+    /// Those someone else has or that there is no room for, and when to try them again.
+    later: VecDeque<(Instant, usize)>,
     running: usize,
-    failures: Vec<Error>,
+    failures: Vec<(usize, Error)>,
 }
 
-/// Runs `f` for each node once all of its `deps` have succeeded. Returns the failures; without `keep_going`, nothing
-/// starts after the first.
-fn schedule(deps: &[Vec<usize>], jobs: usize, keep_going: bool, f: impl Fn(usize) -> Result<()> + Sync) -> Vec<Error> {
+/// Runs `f` for each node once all of its `deps` are done, trying again those that are not to be had yet. Returns the
+/// failures in the order of their nodes; without `keep_going`, nothing starts after the first.
+fn schedule(
+    deps: &[Vec<usize>],
+    jobs: usize,
+    keep_going: bool,
+    f: impl Fn(usize) -> Result<Turn<()>> + Sync,
+) -> Vec<Error> {
     let mut users = vec![Vec::new(); deps.len()];
     for (node, deps) in deps.iter().enumerate() {
         deps.iter().for_each(|d| users[*d].push(node));
     }
     let waiting: Vec<usize> = deps.iter().map(|d| d.len()).collect();
     let ready = (0..deps.len()).filter(|n| waiting[*n] == 0).collect();
-    let queue = Mutex::new(Queue { waiting, ready, running: 0, failures: Vec::new() });
+    let queue = Mutex::new(Queue { waiting, ready, later: VecDeque::new(), running: 0, failures: Vec::new() });
     let changed = Condvar::new();
+    let work = || {
+        let mut q = queue.lock().unwrap();
+        loop {
+            let stop = !q.failures.is_empty() && !keep_going;
+            if stop {
+                q.ready.clear();
+                q.later.clear();
+            }
+            while q.later.front().is_some_and(|(when, _)| *when <= Instant::now()) {
+                let (_, node) = q.later.pop_front().expect("just seen");
+                q.ready.insert(node);
+            }
+            let Some(node) = q.ready.pop_first() else {
+                if q.running == 0 && q.later.is_empty() {
+                    changed.notify_all();
+                    return;
+                }
+                q = if q.later.is_empty() {
+                    changed.wait(q).unwrap()
+                } else {
+                    changed.wait_timeout(q, AGAIN).unwrap().0
+                };
+                continue;
+            };
+            q.running += 1;
+            drop(q);
+            let result = f(node);
+            q = queue.lock().unwrap();
+            q.running -= 1;
+            match result {
+                Ok(Turn::Done(())) => {
+                    for user in &users[node] {
+                        q.waiting[*user] -= 1;
+                        if q.waiting[*user] == 0 {
+                            q.ready.insert(*user);
+                        }
+                    }
+                    changed.notify_all();
+                }
+                Ok(Turn::Claimed) => q.later.push_back((Instant::now() + AGAIN, node)),
+                Ok(Turn::Full) => {
+                    q.later.push_back((Instant::now() + AGAIN, node));
+                    // Other work would most likely find no room either.
+                    q = changed.wait_timeout(q, AGAIN).unwrap().0;
+                }
+                Err(e) => {
+                    q.failures.push((node, e));
+                    changed.notify_all();
+                }
+            }
+        }
+    };
     std::thread::scope(|scope| {
         for _ in 0..jobs.min(deps.len()) {
-            scope.spawn(|| {
-                let mut q = queue.lock().unwrap();
-                loop {
-                    let stop = !q.failures.is_empty() && !keep_going;
-                    match if stop { None } else { q.ready.pop_first() } {
-                        Some(node) => {
-                            q.running += 1;
-                            drop(q);
-                            let result = f(node);
-                            q = queue.lock().unwrap();
-                            q.running -= 1;
-                            match result {
-                                Ok(()) => {
-                                    for user in &users[node] {
-                                        q.waiting[*user] -= 1;
-                                        if q.waiting[*user] == 0 {
-                                            q.ready.insert(*user);
-                                        }
-                                    }
-                                }
-                                Err(e) => q.failures.push(e),
-                            }
-                            changed.notify_all();
-                        }
-                        None if q.running == 0 => return,
-                        None => q = changed.wait(q).unwrap(),
-                    }
-                }
-            });
+            scope.spawn(work);
         }
     });
-    queue.into_inner().unwrap().failures
+    let mut failures = queue.into_inner().unwrap().failures;
+    failures.sort_by_key(|(node, _)| *node);
+    failures.into_iter().map(|(_, e)| e).collect()
 }
