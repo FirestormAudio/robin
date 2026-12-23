@@ -122,6 +122,20 @@ robin test debug --label fast --junit results.xml
 `unity = 8` in a library or preset compiles its C++ sources eight at a time, in their listed order. Module units and
 sources with settings of their own under `files` are still compiled one by one.
 
+## Variants
+
+A variant is a library compiled again with other flags:
+
+```toml
+[library.filters_fma]
+variant_of = "filters"
+flags = ["-mfma"]
+```
+
+It has the sources, dependencies and public settings of `filters`, and can add `flags`, `c_flags`, `cxx_flags`,
+`defines` and `optimize`. A program that lists it, or gets it through a library, is linked with it in place of `filters`
+everywhere. Other programs keep the original.
+
 ## Rust
 
 Robin runs Cargo for the Rust parts of a program. The package must be a static library:

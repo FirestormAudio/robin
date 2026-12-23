@@ -52,6 +52,8 @@ pub struct Library {
     pub units: Vec<Unit>,
     /// The libraries it lists itself, whose modules it may import.
     pub visible: BTreeSet<String>,
+    /// The library that this is compiled again from, with other flags.
+    pub variant_of: Option<String>,
     /// The robin.toml it came from, for messages.
     pub file: String,
     /// The libraries it lists itself that an executable must link along with it.
@@ -99,16 +101,51 @@ impl Resolved {
         self.libraries.iter().find(|l| l.name == name).expect("dependencies are checked on loading")
     }
 
-    /// The libraries that `name` is linked with, each before those it needs itself.
+    /// The libraries that `name` is linked with, each before those it needs itself. A variant is in the place of its
+    /// original.
     pub fn linked(&self, name: &str) -> Vec<&Library> {
-        let mut found = BTreeSet::new();
-        let mut pending: Vec<&String> = self.library(name).links.iter().collect();
-        while let Some(name) = pending.pop() {
-            if found.insert(name) {
-                pending.extend(&self.library(name).links);
+        let found = self.needed(name);
+        let used = || self.libraries.iter().filter(|l| found.contains(l.name.as_str()));
+        let variants: BTreeMap<&str, &Library> = used().filter_map(|l| Some((l.variant_of.as_deref()?, l))).collect();
+        let is_original = |l: &&Library| l.variant_of.is_none();
+        let placed = self.libraries.iter().rev().filter(is_original).filter_map(|l| {
+            variants.get(l.name.as_str()).copied().or_else(|| found.contains(l.name.as_str()).then_some(l))
+        });
+        placed.collect()
+    }
+
+    /// Fails if a program would get two variants of one library.
+    fn check_variants(&self) -> Result<()> {
+        if self.libraries.iter().all(|l| l.variant_of.is_none()) {
+            return Ok(());
+        }
+        for program in self.libraries.iter().filter(|l| l.kind == Kind::Executable) {
+            let mut variants: BTreeMap<&str, &str> = BTreeMap::new();
+            for name in self.needed(&program.name) {
+                if let Some(original) = &self.library(name).variant_of
+                    && let Some(other) = variants.insert(original, name)
+                {
+                    fail!(
+                        "{}: executable `{}` gets two variants of `{original}`, `{other}` and `{name}`",
+                        program.file,
+                        program.name
+                    );
+                }
             }
         }
-        self.libraries.iter().rev().filter(|l| found.contains(&l.name)).collect()
+        Ok(())
+    }
+
+    /// All libraries that `name` and those it needs list.
+    fn needed(&self, name: &str) -> BTreeSet<&str> {
+        let mut found = BTreeSet::new();
+        let mut pending: Vec<&str> = self.library(name).links.iter().map(|l| l.as_str()).collect();
+        while let Some(name) = pending.pop() {
+            if found.insert(name) {
+                pending.extend(self.library(name).links.iter().map(|l| l.as_str()));
+            }
+        }
+        found
     }
 }
 
@@ -195,7 +232,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         };
         tests.insert(name.clone(), expanded().map_err(|e| in_file(&test.file, &format!("test `{name}`"), e))?);
     }
-    Ok(Resolved {
+    let resolved = Resolved {
         tests,
         build: build.into(),
         toolchain: platform.toolchain.clone(),
@@ -205,7 +242,9 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         std_flags,
         link_flags,
         platform_flags: platform_flags.remove(&Language::Cxx).expect("every language has some"),
-    })
+    };
+    resolved.check_variants()?;
+    Ok(resolved)
 }
 
 /// Those of the two lists that `language` gets.
@@ -271,7 +310,7 @@ impl<'a> Active<'a> {
 
     fn units(&self, name: &str, platform_flags: &PlatformFlags) -> Result<Library> {
         let library = &self.ws.libraries[name];
-        let blocks = self.all_blocks(&library.settings)?;
+        let blocks = self.target_blocks(name)?;
         let intent = blocks.iter().filter_map(|b| b.optimize).next_back().unwrap_or(Intent::Speed);
         let flags = |language| -> Vec<String> {
             blocks
@@ -325,7 +364,21 @@ impl<'a> Active<'a> {
                 special,
             });
         }
-        let visible = self.dependencies(name)?.into_iter().map(|(dep, _)| dep.to_string()).collect();
+        let mut visible: BTreeSet<String> =
+            self.dependencies(name)?.into_iter().map(|(dep, _)| dep.to_string()).collect();
+        let links = self.links(name)?;
+        let original = |library: &str| self.ws.libraries[library].settings.variant_of.as_ref();
+        let listed: BTreeSet<&str> = visible.iter().map(|l| l.as_str()).chain(links.iter().copied()).collect();
+        if let Some((variant, original)) = listed
+            .iter()
+            .filter_map(|l| Some((l, original(l)?)))
+            .find(|(_, original)| listed.contains(original.as_str()))
+        {
+            fail!("it lists both `{original}` and its variant `{variant}`");
+        }
+        // The interfaces of a variant are its original's.
+        let originals: Vec<&String> = visible.iter().map(|l| l.as_str()).chain([name]).filter_map(original).collect();
+        visible.extend(originals.into_iter().cloned());
         let list = |pick: fn(&Settings) -> &Vec<String>| -> Result<Vec<String>> {
             self.expand_all(&blocks.iter().flat_map(|b| pick(b)).cloned().collect::<Vec<_>>())
         };
@@ -349,7 +402,8 @@ impl<'a> Active<'a> {
             units,
             visible,
             file: library.file.clone(),
-            links: self.links(name)?.into_iter().map(String::from).collect(),
+            links: links.into_iter().map(String::from).collect(),
+            variant_of: library.settings.variant_of.clone(),
             include_dirs: [
                 list(|b| &b.include_dirs)?,
                 list(|b| &b.system_include_dirs)?,
@@ -361,6 +415,17 @@ impl<'a> Active<'a> {
             system_libs: list(|b| &b.system_libs)?,
             unity: blocks.iter().filter_map(|b| b.unity).next_back().filter(|n| *n > 1),
         })
+    }
+
+    /// What a target's robin.toml says. A variant has all that its original has, and then its own.
+    fn target_blocks(&self, name: &str) -> Result<Vec<&'a Settings>> {
+        let settings = &self.ws.libraries[name].settings;
+        let mut blocks = match &settings.variant_of {
+            Some(original) => self.all_blocks(&self.ws.libraries[original].settings)?,
+            None => vec![],
+        };
+        blocks.extend(self.all_blocks(settings)?);
+        Ok(blocks)
     }
 
     fn all_blocks(&self, settings: &'a Settings) -> Result<Vec<&'a Settings>> {
@@ -382,7 +447,7 @@ impl<'a> Active<'a> {
     /// The libraries `name` lists, and whether each is passed on to its own dependents.
     fn dependencies(&self, name: &str) -> Result<Vec<(&'a str, bool)>> {
         let mut found: Vec<(&str, bool)> = Vec::new();
-        for block in self.all_blocks(&self.ws.libraries[name].settings)? {
+        for block in self.target_blocks(name)? {
             let private = block.private_deps.iter().chain(&block.compile_deps).map(|d| (d.as_str(), false));
             for (dep, passed_on) in block.deps.iter().map(|d| (d.as_str(), true)).chain(private) {
                 match found.iter_mut().find(|(d, _)| *d == dep) {
@@ -397,7 +462,7 @@ impl<'a> Active<'a> {
     /// The libraries `name` lists that must be linked where it is.
     fn links(&self, name: &str) -> Result<Vec<&'a str>> {
         let mut found: Vec<&str> = Vec::new();
-        for block in self.all_blocks(&self.ws.libraries[name].settings)? {
+        for block in self.target_blocks(name)? {
             for dep in block.deps.iter().chain(&block.private_deps).chain(&block.link_deps) {
                 if !found.contains(&dep.as_str()) {
                     found.push(dep);
@@ -413,7 +478,7 @@ impl<'a> Active<'a> {
         let mut seen = BTreeSet::from([name.to_string()]);
         let mut pending = vec![name.to_string()];
         while let Some(library) = pending.pop() {
-            for block in self.all_blocks(&self.ws.libraries[&library].settings)? {
+            for block in self.target_blocks(&library)? {
                 found.push(&block.public);
             }
             for (dep, passed_on) in self.dependencies(&library)?.into_iter().rev() {
@@ -528,6 +593,9 @@ fn ordered<'a>(ws: &'a Workspace, active: &Active<'a>) -> Result<Vec<&'a str>> {
             fail!("libraries depend on each other: {} -> {name}", path[at..].join(" -> "));
         }
         path.push(name);
+        if let Some(original) = &active.ws.libraries[name].settings.variant_of {
+            visit(active, original, done, path)?;
+        }
         let compiled = active.dependencies(name)?.into_iter().map(|(dep, _)| dep);
         for dep in compiled.chain(active.links(name)?) {
             visit(active, dep, done, path)?;

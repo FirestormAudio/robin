@@ -112,8 +112,11 @@ pub fn plan(
         let own = (!programs.is_empty()).then(|| context(toolchain, &context_flags(&unit.context_flags)));
         planner.providers.insert(name.clone(), Provider { unit, own });
     }
+    // Whoever imports the module of a variant gets the original's interface, built with their own flags.
+    let variants = resolved.libraries.iter().filter(|l| l.variant_of.is_some());
+    let variants: BTreeSet<&str> = variants.map(|l| l.name.as_str()).collect();
     for (unit, scan) in units.iter().zip(&own) {
-        if let Some(module) = &scan.provides {
+        if let Some(module) = scan.provides.as_ref().filter(|_| !variants.contains(unit.library.as_str())) {
             let context = context(toolchain, &context_flags(&unit.context_flags));
             if let Some(other) = planner.providers.insert(module.clone(), Provider { unit, own: Some(context) }) {
                 fail!("module `{module}` is provided by both {} and {}", other.unit.source, unit.source);
