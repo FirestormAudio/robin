@@ -83,7 +83,9 @@ jobs:
           repository: SynthstromAudible/DelugeFirmware
           ref: ac62ec254ac142576874add4b74398eda6f350ce
           path: target/deluge
-      - run: .github/ubuntu.sh
+      - run: |
+          .github/ubuntu.sh
+          echo "$DELUGE_LLVM_ROOT/bin" >> "$GITHUB_PATH" # some tests run its tools
       - run: .github/deluge-toolchain.sh dbt-toolchain-30-linux-x86_64.tar.gz
       # Robin's flags are compared with those of CMake's build, which only has to be configured for that.
       - name: Configure Deluge's own build
