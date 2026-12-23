@@ -9,7 +9,7 @@ fn main() {
     if let Ok(role) = std::env::var("HELPER") {
         return helper(&role);
     }
-    let tests: [(&str, fn()); 8] = [
+    let tests: &[(&str, fn())] = &[
         ("environment_is_cleared", environment_is_cleared),
         ("failure_is_reported", failure_is_reported),
         ("missing_program_is_named", missing_program_is_named),
@@ -17,11 +17,13 @@ fn main() {
         ("long_arguments_survive_a_response_file", long_arguments_survive_a_response_file),
         ("only_programs_that_read_response_files_get_one", only_programs_that_read_response_files_get_one),
         ("large_stdout_and_stderr_do_not_deadlock", large_stdout_and_stderr_do_not_deadlock),
+        #[cfg(unix)]
+        ("many_watched_at_once_leave_each_other_alone", many_watched_at_once_leave_each_other_alone),
         // Last: nothing can run after it.
         ("kill_all_stops_grandchildren", kill_all_stops_grandchildren),
     ];
     let mut failed = 0;
-    for (name, test) in &tests {
+    for (name, test) in tests {
         let ok = std::panic::catch_unwind(test).is_ok();
         println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
         failed += !ok as i32;
@@ -196,4 +198,26 @@ fn kill_all_stops_grandchildren() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(read(), last, "the grandchild is still writing");
     assert!(start("env", vec![], dir.path()).is_err(), "nothing starts after kill_all");
+}
+
+/// One that ends must not take another's processes for its own.
+#[cfg(unix)]
+fn many_watched_at_once_leave_each_other_alone() {
+    let nap = |number: usize| {
+        let seconds = if number.is_multiple_of(2) { "0.05" } else { "0.5" };
+        let cmd = Cmd {
+            program: "/bin/sleep".into(),
+            args: vec![seconds.into()],
+            cwd: "/".into(),
+            env: Default::default(),
+            long: Long::Direct,
+        };
+        let output = std::fs::File::options().write(true).open("/dev/null").unwrap();
+        robin::process::watch(&cmd, output, std::time::Duration::from_secs(20)).unwrap().problem
+    };
+    let problems: Vec<_> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..40).map(|number| scope.spawn(move || nap(number))).collect();
+        all.into_iter().filter_map(|one| one.join().unwrap()).collect()
+    });
+    assert_eq!(problems, Vec::<String>::new());
 }

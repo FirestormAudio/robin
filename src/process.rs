@@ -375,7 +375,8 @@ mod system {
         unsafe {
             libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
         }
-        let mark = format!("{}.{}", *MARK, NEXT.fetch_add(1, Ordering::Relaxed));
+        // It ends with a point too, or the first test would take the tenth for its own.
+        let mark = format!("{}.{}.", *MARK, NEXT.fetch_add(1, Ordering::Relaxed));
         command.env(TEST, &mark);
         let begun = Instant::now();
         let pid = start(&mut command)?.id() as i32;
