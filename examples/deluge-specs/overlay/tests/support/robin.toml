@@ -1,16 +1,84 @@
-# What every spec program has. CMake links the base and fixed DSP libraries into each as well; here, a folder's
-# robin.toml names those it uses.
+# What every spec program has.
 [library.spec_main]
 sources = ["spec_main.cpp"]
 include_dirs = [".."]
 flags = ["-Wno-missing-template-arg-list-after-template-kw", "-Wno-dollar-in-identifier-extension"]
 deps = ["cppspec"]
+link_deps = ["abort_report"]
+
+# What `contract` needs to say where a program has aborted.
+[library.abort_report]
 link_deps = ["deluge_test_rust"]
-# The library of std::stacktrace.
 when.stacktrace.on.system_libs = ["stdc++exp"]
 
 # deluge_test_dsp_closure in cmake/libs.cmake: what the DSP libraries use of the app.
 [library.dsp_closure]
 sources = ["../../src/deluge/util/lookuptables/lookuptables.cpp", "../../src/deluge/util/synth_noise.cpp"]
 include_dirs = ["../../src/deluge", "../../src", "mocks"]
-private_deps = ["dsp_fixed", "music"]
+private_deps = ["dsp_fixed", "neon"]
+
+# deluge_spec in tests/trees/host/CMakeLists.txt: the parts of the app that many specs use.
+[library.app_for_specs]
+sources = [
+    "../../src/deluge/storage/audio/audio_file_format.cpp",
+    "../../src/deluge/storage/build_value.cpp",
+    "../../src/deluge/storage/value_tree_deserializer.cpp",
+    "../../src/deluge/util/audio_format_helpers.cpp",
+    "../../src/deluge/util/string.cpp",
+    "../../src/deluge/util/c_string.cpp",
+    "../../src/deluge/util/lookuptables/lookuptables.cpp",
+    "mocks/mock_display.cpp",
+    "mocks/mock_display_c_abi.cpp",
+    "mocks/printf_sink.cpp",
+    "mocks/mock_firmware_version.cpp",
+    "mocks/mock_critical_section.cpp",
+    "../../src/deluge/io/debug/fault_pattern.cpp",
+    "../../src/deluge/hid/display/oled_canvas/canvas.cpp",
+    "../../src/deluge/gui/ui/notify_drain_mapping.cpp",
+    "../../src/deluge/gui/ui/shell_guest_surfaces.cpp",
+    "../unit/deluge/gui/support/fake_legacy_hid.cpp",
+    "../../src/deluge/gui/ui/shell_host_ui.cpp",
+    "../../src/deluge/gui/ui/shell_runtime.cpp",
+    "../unit/deluge/gui/support/fake_device_registry.cpp",
+    "../unit/deluge/gui/support/fake_legacy_ui.cpp",
+    "../../src/deluge/hid/button.cpp",
+    "../../src/ui/scenes/menu/node_id.cpp",
+    "../../src/ui/scenes/menu/validate.cpp",
+    "../unit/ui/scenes/menu/support/fake_shortcuts.cpp",
+    "../unit/ui/scenes/menu/support/fake_bindings_relevant.cpp",
+    "../harness/ui_script.cpp",
+    "../harness/snapshot.cpp",
+    "../harness/level3/host_script_tables.c",
+    "../harness/level3/host_snapshot.c",
+]
+include_dirs = [".."]
+deps = [
+    "eyalroz_printf",
+    "dsp_vector",
+    "dsp_drivers",
+    "dsp_fixed",
+    "midi",
+    "serialization",
+    "widgets_oled",
+    "gfx_oled",
+    "gfx_grid",
+    "widgets_core",
+    "widgets_grid",
+    "shell",
+    "notify",
+    "music",
+    "log",
+    "numeric",
+    "containers",
+    "concurrency",
+    "text",
+    "etl",
+    "third_party",
+    "contract",
+    "dsp_core",
+]
+
+# Tests run in the root folder.
+[library.app_for_specs.public]
+include_dirs = ["../../src/deluge", "../../src", "mocks", "../../include"]
+defines = ['DELUGE_REPO_ROOT="."', 'UI_SCRIPTS_DIR="tests/ui-scripts/shell"', 'UI_GOT_DIR=".robin/out/got"']

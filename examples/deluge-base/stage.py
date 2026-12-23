@@ -42,6 +42,7 @@ def stage(deluge, dest, toolchain=None, commit="HEAD", more=()):
         files.extractall(dest, filter="data")
     shutil.copytree(HERE / "overlay", dest, dirs_exist_ok=True)
     shutil.copy(HERE / "robin_std.py", dest)
+    shutil.rmtree(dest / "toolchain", ignore_errors=True)  # it has only the version's number
     link(dest / "toolchain", Path(os.path.realpath(toolchain or deluge / "toolchain/current")))
 
 

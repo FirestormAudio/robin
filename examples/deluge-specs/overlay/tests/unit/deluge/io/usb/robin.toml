@@ -1,0 +1,10 @@
+[specs.io_usb_specs]
+sources = ["**/*_spec.cpp"]
+support = ["../../../../../src/deluge/io/usb/usb_audio.cpp"]
+include_dirs = [
+    "../../../../../include",
+    "../../../../../src/deluge",
+    "../../../../../src",
+    "../../../../../tests/support/mocks",
+]
+deps = ["serialization", "music", "midi", "gfx_oled"]

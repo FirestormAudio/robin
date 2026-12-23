@@ -61,6 +61,13 @@ fn sweep_folder(folder: &Path) -> bool {
     empty
 }
 
+/// Adds to the record of what is in a build's folder of outputs.
+pub fn placed(root: &Path, cache: &Cache, build: &str, new: Placed) {
+    if !new.is_empty() {
+        outputs(root, cache, BTreeMap::from([(build.to_string(), new)]), |_| true, |_| true);
+    }
+}
+
 /// Adds to the record of what is in the builds' folders of outputs, and removes what came from targets and builds
 /// that the workspace no longer has.
 pub fn outputs(
@@ -81,9 +88,18 @@ pub fn outputs(
         let mut now = before.clone();
         now.extend(new.remove(&build).unwrap_or_default());
         now.retain(|file, target| {
+            if has_build(&build) && has_target(target) {
+                return true;
+            }
+            let path = folder.join(file);
             // One that cannot be removed now, such as a program that runs, stays on record.
-            (has_build(&build) && has_target(target))
-                || std::fs::remove_file(folder.join(file)).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+            if std::fs::remove_file(&path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                return true;
+            }
+            // Its folders go too, if nothing else is in them.
+            let inner = path.ancestors().skip(1).take_while(|dir| *dir != folder);
+            inner.take_while(|dir| std::fs::remove_dir(dir).is_ok()).for_each(drop);
+            false
         });
         if now.is_empty() {
             let _ = std::fs::remove_file(&record);

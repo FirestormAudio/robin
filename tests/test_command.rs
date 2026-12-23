@@ -258,7 +258,7 @@ fn a_test_of_something_that_does_not_run_is_refused() {
     let out = run(&s, &["debug"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        stderr(&out).contains("checks/robin.toml: test `wrong`: there is no executable `text`"),
+        stderr(&out).contains("checks/robin.toml: test `wrong`: there is no executable or tool `text`"),
         "{}",
         stderr(&out)
     );
@@ -328,4 +328,69 @@ fn tests_do_not_outlive_a_killed_robin() {
         let (s, _) = stopped_by("escape", libc::SIGKILL);
         assert!(child_is_gone(&s));
     }
+}
+
+#[test]
+fn a_test_writes_its_output_to_a_file() {
+    let s = space(&format!("{}output = \"said/pass.txt\"\n", test("pass")));
+    passes(&s, &["debug"]);
+    assert_eq!(s.read(".robin/out/debug/said/pass.txt"), "all is well\n");
+    // A build does not take it for something it need not keep.
+    s.build(&["debug"]);
+    assert!(s.root.join(".robin/out/debug/said/pass.txt").exists());
+    s.edit("checks/robin.toml", "[test.pass]", "[test.other]");
+    s.edit("checks/robin.toml", "output = \"said/pass.txt\"", "");
+    s.build(&["debug"]);
+    assert!(!s.root.join(".robin/out/debug/said").exists());
+}
+
+#[test]
+fn a_failed_test_leaves_no_output_file() {
+    let s = space(&format!("{}output = \"said.txt\"\n", test("pass")));
+    passes(&s, &["debug"]);
+    s.edit("checks/robin.toml", "args = [\"pass\"]", "args = [\"fail\"]");
+    let said = fails(&s, &["debug"]);
+    assert!(said.contains("expected 5") && said.contains("said on stderr"), "{said}");
+    assert!(!s.root.join(".robin/out/debug/said.txt").exists());
+    s.edit("checks/robin.toml", "args = [\"fail\"]", "args = [\"hang\"]\ntimeout = 1");
+    fails(&s, &["debug"]);
+    assert!(!s.root.join(".robin/out/debug/said.txt").exists());
+}
+
+#[test]
+fn an_output_that_is_something_elses_is_refused() {
+    let with = |what: &str, output: &str| format!("{}output = \"{output}\"\n", test(what));
+    for (tests, wanted) in [
+        (with("pass", "a.txt") + &with("env", "./a.txt"), "`a.txt` is an output of test `env` too"),
+        (with("pass", "tester"), "`tester` is the output of executable `tester`"),
+        (with("pass", "libtext.a"), "`libtext.a` is the output of library `text`"),
+        (with("pass", "../a.txt"), "`../a.txt` leaves the folder of outputs"),
+        (with("pass", "/a.txt"), "`/a.txt` leaves the folder of outputs"),
+    ] {
+        let out = run(&space(&tests), &["debug"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(stderr(&out).contains(wanted), "{wanted}: {}", stderr(&out));
+    }
+}
+
+const SCRIPT: &str = "[test.script]\nrun = \"shell\"\nargs = [\"checks/script.sh\"]\n";
+
+#[test]
+fn a_test_can_run_a_tool() {
+    let s = space(&format!("{SCRIPT}{}", test("pass")));
+    s.edit("robin.toml", "[option.greeting]", "[tool.shell]\nfind = [\"no-such-shell\", \"sh\"]\n\n[option.greeting]");
+    s.put("checks/script.sh", "echo it runs; test -f robin.toml\n");
+    // It needs nothing of the workspace.
+    let said = passes(&s, &["debug", "script", "-v"]);
+    assert!(said.contains("it runs") && said.contains(" 0 actions run"), "{said}");
+    assert!(passes(&s, &["debug"]).contains("2 tests passed"));
+}
+
+#[test]
+fn a_missing_tool_is_named() {
+    let s = space(&format!("{SCRIPT}{}", test("pass")));
+    s.edit("robin.toml", "[option.greeting]", "[tool.shell]\nfind = [\"no-such-shell\"]\n\n[option.greeting]");
+    let said = fails(&s, &["debug"]);
+    assert!(said.contains("test `script`") && said.contains("no-such-shell"), "{said}");
+    passes(&s, &["debug", "pass"]);
 }

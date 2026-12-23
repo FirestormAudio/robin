@@ -14,6 +14,7 @@ pub mod std_provider;
 pub mod test;
 pub mod tidy;
 pub mod toolchain;
+pub mod trim;
 
 /// A failure, worded for the person running the build.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,0 +1,188 @@
+//! The compile commands that `robin compdb` writes for editors and other tools.
+mod common;
+use common::{Space, files, stderr};
+use serde_json::{Value, json};
+use std::process::{Command, Output};
+
+fn compdb(s: &Space, args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_robin"));
+    command.args(["compdb", "-C"]).arg(&s.root).args(args).env("ROBIN_CACHE", &s.cache).output().unwrap()
+}
+
+fn entries(s: &Space) -> Vec<Value> {
+    serde_json::from_str(&s.read("compile_commands.json")).unwrap()
+}
+
+fn write(s: &Space, args: &[&str]) -> Vec<Value> {
+    let out = compdb(s, args);
+    assert!(out.status.success(), "{}", stderr(&out));
+    entries(s)
+}
+
+/// The path of an entry's file from its folder.
+fn name(entry: &Value) -> &str {
+    let (folder, file) = (entry["directory"].as_str().unwrap(), entry["file"].as_str().unwrap());
+    file.strip_prefix(folder).map_or(file, |rest| &rest[1..])
+}
+
+fn sources(all: &[Value]) -> Vec<&str> {
+    let mut found: Vec<&str> = all.iter().map(name).collect();
+    found.sort();
+    found
+}
+
+/// Runs an entry's command as another program would.
+fn run(entry: &Value) -> Output {
+    let args: Vec<&str> = entry["arguments"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    let folder = entry["directory"].as_str().unwrap();
+    // On Windows, a program's path is not looked up in the folder it is to run in.
+    Command::new(std::path::Path::new(folder).join(args[0])).args(&args[1..]).current_dir(folder).output().unwrap()
+}
+
+fn entry<'v>(all: &'v [Value], file: &str) -> &'v Value {
+    all.iter().find(|e| name(e) == file).unwrap_or_else(|| panic!("no {file} in {:?}", sources(all)))
+}
+
+fn bmis(s: &Space) -> usize {
+    files(&s.root.join(".robin/bmi")).len()
+}
+
+const ALL: [&str; 5] =
+    ["app/app.cpp", "app/other.cpp", "text/src/length.cpp", "text/src/text.cppm", "text/src/words.cppm"];
+
+#[test]
+fn every_command_runs_as_written() {
+    let s = Space::small();
+    s.put("prog/main.cpp", "import std;\nint main() {}\n");
+    s.put("prog/plain.c", "int plain(void) { return sizeof 'a' == sizeof(int); }\n");
+    s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\", \"plain.c\"]\ndeps = [\"text\"]\n");
+    s.edit("robin.toml", "flags = [\"-std=c++23\", ", "cxx_flags = [\"-std=c++23\"]\nflags = [");
+    let all = write(&s, &["debug"]);
+    let mut expected = ALL.to_vec();
+    expected.extend(["prog/main.cpp", "prog/plain.c"]);
+    expected.sort();
+    assert_eq!(sources(&all), expected);
+    for entry in &all {
+        let out = run(entry);
+        assert!(out.status.success(), "{entry:#}\n{}", stderr(&out));
+        let output = entry["output"].as_str().unwrap();
+        assert!(s.root.join(output).is_file(), "{output}");
+    }
+    // Nothing is linked or placed among the outputs.
+    assert!(!s.root.join(".robin/out").exists());
+    // A build then has the modules already.
+    if !cfg!(windows) {
+        assert!(!s.build(&["debug"]).list().iter().any(|r| r.contains(".cppm")));
+    }
+}
+
+#[test]
+fn a_source_in_a_unity_batch_has_its_own_entry() {
+    let s = Space::small();
+    s.edit("app/robin.toml", "[library.app]", "[library.app]\nunity = 8");
+    let all = write(&s, &["debug"]);
+    assert_eq!(sources(&all), ALL);
+    let out = run(entry(&all, "app/app.cpp"));
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn naming_a_file_builds_only_the_modules_it_needs() {
+    let s = Space::small();
+    s.put("more/more.cppm", "export module more;\n");
+    s.put("more/use.cpp", "import more;\n");
+    s.put("more/robin.toml", "[library.more]\nsources = [\"*.cpp*\"]\n");
+    let all = write(&s, &["debug", "app/other.cpp"]);
+    assert_eq!((sources(&all), bmis(&s)), (vec!["app/other.cpp"], 0));
+    let all = write(&s, &["debug", "more/use.cpp"]);
+    assert_eq!((sources(&all), bmis(&s)), (vec!["app/other.cpp", "more/use.cpp"], 1));
+    let out = run(entry(&all, "more/use.cpp"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    // Also those that are only imported by what it imports, however far that goes.
+    s.put("more/more.cppm", "export module more;\nexport import more.a;\n");
+    s.put("more/a.cppm", "export module more.a;\nexport import more.b;\n");
+    s.put("more/b.cppm", "export module more.b;\nexport int b();\n");
+    s.put("more/use.cpp", "import more;\nint use() { return b(); }\n");
+    let all = write(&s, &["debug", "more/use.cpp"]);
+    let out = run(entry(&all, "more/use.cpp"));
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn other_entries_survive_when_files_are_named() {
+    let s = Space::small();
+    let old = json!([
+        {"directory": "/elsewhere", "file": "mine.cpp", "command": "cc -c mine.cpp"},
+        {"directory": s.root, "file": s.root.join("app/other.cpp"), "command": "cc -c other.cpp"},
+    ]);
+    s.put("compile_commands.json", &old.to_string());
+    let all = write(&s, &["debug", "app/other.cpp"]);
+    assert_eq!(all.len(), 2, "{all:#?}");
+    assert_eq!(all[0], old[0]);
+    assert!(entry(&all, "app/other.cpp")["arguments"].is_array());
+    // An absolute path will do too, and another file as the output.
+    let path = s.root.join("text/src/length.cpp");
+    let other = s.root.join("other.json");
+    let out = compdb(&s, &["debug", path.to_str().unwrap(), "--output", other.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(entries(&s), all);
+    let other: Vec<Value> = serde_json::from_str(&s.read("other.json")).unwrap();
+    assert_eq!(sources(&other), ["text/src/length.cpp"]);
+    // Without files, it starts anew.
+    assert_eq!(sources(&write(&s, &["debug"])), ALL);
+    // What it cannot read stays as it is.
+    s.put("compile_commands.json", "mine");
+    let out = compdb(&s, &["debug", "app/other.cpp"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(s.read("compile_commands.json"), "mine");
+}
+
+#[test]
+fn a_broken_module_does_not_stop_the_rest() {
+    let s = Space::small();
+    let good = write(&s, &["debug"]);
+    // One module does not compile, and what is included in another file is not there.
+    s.edit("text/src/text.cppm", "export int length", "export itn length");
+    s.put("app/other.cpp", "#include \"missing.h\"\nint other() {\n\treturn 1;\n}\n");
+    let out = compdb(&s, &["debug"]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = stderr(&out);
+    assert!(said.contains("text/src/text.cppm") && said.contains("unknown type name 'itn'"), "{said}");
+    assert!(said.contains("app/other.cpp") && said.contains("missing.h"), "{said}");
+    let all = entries(&s);
+    assert_eq!(sources(&all), ALL);
+    assert_eq!(entry(&all, "text/src/words.cppm"), entry(&good, "text/src/words.cppm"));
+    assert_eq!(entry(&all, "app/other.cpp"), entry(&good, "app/other.cpp"));
+    // It gets the modules that there are.
+    let app = entry(&all, "app/app.cpp").to_string();
+    assert!(app.contains("-fmodule-file=std=") && !app.contains("-fmodule-file=text="), "{app}");
+}
+
+#[test]
+fn a_module_that_cannot_be_scanned_does_not_stop_the_rest() {
+    let s = Space::small();
+    s.edit("text/include/shout.h", "", "#include \"missing.h\"\n");
+    let out = compdb(&s, &["debug"]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = stderr(&out);
+    assert!(said.contains("missing.h") && !said.contains("nothing in this build provides"), "{said}");
+    assert_eq!(sources(&entries(&s)), ALL);
+
+    // One that nothing provides is named.
+    let s = Space::small();
+    s.put("app/other.cpp", "import nowhere;\n");
+    let out = compdb(&s, &["debug"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("app/other.cpp imports `nowhere`"), "{}", stderr(&out));
+    assert_eq!(sources(&entries(&s)), ALL);
+}
+
+#[test]
+fn a_file_of_no_target_is_a_mistake() {
+    let s = Space::small();
+    s.put("lost.cpp", "");
+    let out = compdb(&s, &["debug", "lost.cpp"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("no target has the source lost.cpp"), "{}", stderr(&out));
+    assert!(!s.root.join("compile_commands.json").exists());
+}

@@ -1,4 +1,4 @@
-"""Makes a folder that builds and tests Deluge's specs with Robin. Only reads the Deluge checkout.
+"""Makes a folder that builds and runs Deluge's host tests with Robin. Only reads the Deluge checkout.
 
 Usage: stage.py <deluge checkout> <new folder> [--toolchain <folder with atfe/ and llvm-runtimes/>] [--commit <name>]
                 [--plain-clang]
@@ -7,31 +7,10 @@ Usage: stage.py <deluge checkout> <new folder> [--toolchain <folder with atfe/ a
 import argparse
 import importlib.util
 import shutil
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SPECS = ["base/alloc", "base/numeric/unsafe_math", "effects", "music", "serialization"]
-WANTED = [
-    "src",
-    "third_party/clap/clap",  # not its VERSION, which a Mac takes for the header <version>
-    *(f"tests/unit/{folder}" for folder in SPECS),
-    "tests/unit/base/numeric/divide_spec.cpp",  # which the one in unsafe_math includes
-    "tests/unit/dsp/*.h",
-    "tests/unit/plugin/*.h",
-    "tests/support",
-    # A spec parses every JSON file in it.
-    "tests/golden/*.json",
-    # Cargo wants to see every package of a workspace.
-    ".cargo",
-    "Cargo.lock",
-    "Cargo.toml",
-    "rust-toolchain.toml",
-    "tests/component/differential",
-    "tests/harness/golden_vt_render",
-    "tests/trees/host/rust",
-    "tools/deluge-events",
-]
-
 
 def base():
     """The stage.py of the base libraries, which this adds to."""
@@ -42,8 +21,15 @@ def base():
 
 
 def stage(deluge, dest, toolchain=None, commit="HEAD", plain_clang=False):
-    base().stage(deluge, dest, toolchain, commit, WANTED)
+    base().stage(deluge, dest, toolchain, commit, ["."])
+    # On a disk that takes capitals for small letters, <version> would find it.
+    (Path(dest) / "third_party/clap/VERSION").unlink()
     shutil.copytree(HERE / "overlay", dest, dirs_exist_ok=True)
+    if sys.platform == "darwin":
+        spec = Path(dest) / "tests/unit/harness/snapshot_tools_spec.cpp"
+        before = "#include <stdlib.h>\n"
+        assert before in spec.read_text(), f"{spec} has changed"
+        spec.write_text(spec.read_text().replace(before, before + "#include <unistd.h>\n"))
     if plain_clang:
         text = Path(dest) / "src/base/site/text.cppm"
         before = 'consteval fmt<F> operator""_f()'
@@ -51,7 +37,7 @@ def stage(deluge, dest, toolchain=None, commit="HEAD", plain_clang=False):
         text.write_text(text.read_text().replace(before, before.replace("consteval", "constexpr")))
     root = Path(dest) / "robin.toml"
     # `rules` is not in a table, so it comes first.
-    rules = 'rules = ["cppspec.star"]\n\n'
+    rules = 'rules = ["cppspec.star", "l10n.star"]\n\n'
     root.write_text(rules + root.read_text() + (HERE / "additions.toml").read_text())
 
 

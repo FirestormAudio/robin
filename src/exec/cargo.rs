@@ -10,6 +10,19 @@ impl Runner<'_> {
         cargo.features.iter().chain(&cargo.target).for_each(|part| variant.add(part));
         let folder = format!(".robin/cargo/{name}-{}", &variant.finish().to_string()[..8]);
         let root = &self.ws.root;
+        let command = |args| -> Result<Cmd> {
+            // Cargo and rustup need the user's own settings.
+            let own = |(name, value): (std::ffi::OsString, std::ffi::OsString)| {
+                Some((name.into_string().ok()?, value.into_string().ok()?))
+            };
+            Ok(Cmd {
+                program: find_tool("cargo", &["cargo".into()])?,
+                args,
+                cwd: root.join(&cargo.dir),
+                env: std::env::vars_os().filter_map(own).collect(),
+                long: Long::Direct,
+            })
+        };
         // What its largest process took when it last had work to do.
         let stat = Hash::of(&[b"cargo", folder.as_bytes()]);
         let last = self.cache.get::<u64>(Kind::Stats, stat);
@@ -18,6 +31,16 @@ impl Runner<'_> {
         let Some(_claim) = self.claims.try_claim(Hash::of(&[b"cargo", whole.as_bytes()]))? else {
             return Ok(Turn::Claimed);
         };
+        // rustup installs the toolchain that a folder names when it is first used there, and fails if that happens twice
+        // at once.
+        if last.is_none() && !self.cargo_ready.lock().unwrap().contains(&cargo.dir) {
+            let Some(_setup) = self.claims.try_claim(Hash::of(&[b"cargo toolchain"]))? else {
+                return Ok(Turn::Claimed);
+            };
+            // If it fails, so does the build below, which says why.
+            let _ = crate::process::run(&command(vec!["--version".into()])?, &root.join(&self.scratch));
+            self.cargo_ready.lock().unwrap().insert(cargo.dir.clone());
+        }
         let Some(_slot) = self.budget.try_take(last.map_or(LARGE, |peak| peak + peak / 10))? else {
             return Ok(Turn::Full);
         };
@@ -39,18 +62,7 @@ impl Runner<'_> {
             args.extend(["--target", target]);
         }
         let args: Vec<String> = args.into_iter().map(String::from).collect();
-        // Cargo and rustup need the user's own settings.
-        let own = |(name, value): (std::ffi::OsString, std::ffi::OsString)| {
-            Some((name.into_string().ok()?, value.into_string().ok()?))
-        };
-        let env = std::env::vars_os().filter_map(own).collect();
-        let cmd = Cmd {
-            program: find_tool("cargo", &["cargo".into()])?,
-            args,
-            cwd: root.join(&cargo.dir),
-            env,
-            long: Long::Direct,
-        };
+        let cmd = command(args)?;
         let line = format!("{} {}", cmd.program.display(), cmd.args.join(" "));
         if self.options.verbose {
             eprintln!("{line}");
@@ -84,7 +96,7 @@ impl Runner<'_> {
         self.copy_local(&made, hash, &input)?;
         tidy::used(&root.join(&input));
         if plan.wanted.is_empty() || plan.wanted.contains(name) {
-            self.copy_local(&made, hash, &self.output(&plan.build, &format!("lib{name}.a"), name))?;
+            self.copy_local(&made, hash, &self.output(&plan.build, &archive_file(name), name))?;
         }
         Ok(Turn::Done(Made { archive: Some(hash), ..Made::default() }))
     }

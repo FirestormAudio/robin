@@ -8,7 +8,7 @@ use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
 use crate::toolchain::{self, Toolchain};
-use crate::{Error, Result, fail, std_provider, tidy};
+use crate::{Error, Result, fail, std_provider, tidy, trim};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -18,7 +18,9 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 mod cargo;
+pub mod compdb;
 mod link;
+pub mod query;
 
 pub struct Options {
     pub jobs: usize,
@@ -27,6 +29,8 @@ pub struct Options {
     pub rehash: bool,
     pub verbose: bool,
     pub cache: PathBuf,
+    /// How many bytes the cache may hold.
+    pub cache_limit: u64,
 }
 
 /// Some or, if `targets` is empty, all of a build's libraries.
@@ -56,8 +60,31 @@ pub struct Ran {
 }
 
 pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Result<Report> {
-    let begun = Instant::now();
     let cache = Cache::open(&options.cache)?;
+    let ((units, failures), mut report, placed) =
+        session(ws, options, &cache, false, |runner| runner.build(&requests))?;
+    if failures.is_empty() {
+        let has_target = |name: &str| !ws.whole || ws.libraries.contains_key(name) || ws.tests.contains_key(name);
+        tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), has_target);
+        tidy::sweep(&ws.root);
+    }
+    (report.units, report.failures) = (units, failures);
+    Ok(report)
+}
+
+/// What a run put in each build's folder of outputs, or found there.
+type AllPlaced = BTreeMap<String, tidy::Placed>;
+
+/// Does `work`, and tidies up after it. If `lenient`, sources that cannot be scanned and imports that cannot be found
+/// are only noted. The report still lacks the units and the failures.
+fn session<T>(
+    ws: &Workspace,
+    options: &Options,
+    cache: &Cache,
+    lenient: bool,
+    work: impl Fn(&Runner) -> Result<T>,
+) -> Result<(T, Report, AllPlaced)> {
+    let begun = Instant::now();
     let scratch = format!(".robin/tmp/{}", cache.scratch_name());
     let make = |path: &str| {
         std::fs::create_dir_all(ws.root.join(path)).map_err(|e| Error(format!("cannot create {path}: {e}")))
@@ -72,14 +99,15 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         ws,
         options,
         files: Files::open(&ws.root, options.rehash),
-        budget: Budget::new(&cache, options.limits),
-        claims: Claims::new(&cache),
-        cache: &cache,
+        budget: Budget::new(cache, options.limits),
+        claims: Claims::new(cache),
+        cache,
         lost: AtomicBool::new(false),
         verify: AtomicBool::new(false),
         scratch,
         scans: AtomicUsize::new(0),
         ran: Mutex::default(),
+        problems: lenient.then(Mutex::default),
         module_units: Mutex::default(),
         distrusted: Mutex::default(),
         shown: Mutex::default(),
@@ -87,31 +115,28 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         search_folders: Mutex::default(),
         programs: Mutex::default(),
         placed: Mutex::default(),
+        cargo_ready: Mutex::default(),
     };
-    let mut done = runner.build(&requests);
+    let mut done = work(&runner);
     if runner.lost.load(Ordering::Relaxed) {
         // The cache is damaged, or a scan in it is wrong. Once more, trusting nothing in it unread.
         runner.verify.store(true, Ordering::Relaxed);
-        done = runner.build(&requests);
+        done = work(&runner);
     }
     let saved = runner.files.save(&ws.root.join(&runner.scratch).join("hashes"));
     let _ = std::fs::remove_dir_all(ws.root.join(&runner.scratch));
-    let (units, failures) = done?;
+    trim::after_build(cache, options.cache_limit);
+    let done = done?;
     saved?;
-    if failures.is_empty() {
-        let has_target = |name: &str| !ws.whole || ws.libraries.contains_key(name);
-        let placed = runner.placed.into_inner().unwrap();
-        tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), has_target);
-        tidy::sweep(&ws.root);
-    }
-    Ok(Report {
-        units,
-        failures,
+    let report = Report {
+        units: 0,
+        failures: vec![],
         scans: runner.scans.into_inner(),
         ran: runner.ran.into_inner().unwrap(),
         ms: begun.elapsed().as_millis() as u64,
         programs: runner.programs.into_inner().unwrap(),
-    })
+    };
+    Ok((done, report, runner.placed.into_inner().unwrap()))
 }
 
 struct Runner<'a> {
@@ -129,6 +154,8 @@ struct Runner<'a> {
     scratch: String,
     scans: AtomicUsize,
     ran: Mutex<Vec<Ran>>,
+    /// If the work goes on without what is wrong, what that was.
+    problems: Option<Mutex<Vec<String>>>,
     module_units: Mutex<HashMap<String, bool>>,
     /// Sources whose stored scans missed a file that the compiler read.
     distrusted: Mutex<HashSet<String>>,
@@ -139,8 +166,9 @@ struct Runner<'a> {
     /// The folders clang searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
-    /// What this run put in each build's folder of outputs, or found there.
-    placed: Mutex<BTreeMap<String, tidy::Placed>>,
+    placed: Mutex<AllPlaced>,
+    /// The folders in which this run has seen to it that Cargo's toolchain is installed.
+    cargo_ready: Mutex<HashSet<String>>,
 }
 
 /// One build, ready to run.
@@ -217,7 +245,12 @@ impl Runner<'_> {
     fn build(&self, requests: &[Request]) -> Result<(usize, Vec<String>)> {
         let mut plans = Vec::new();
         for request in requests {
-            plans.push(self.plan(request)?);
+            let mut plan = self.plan(request)?;
+            if plan.nodes.iter().any(|n| n.action == Action::Link) {
+                let (toolchain, root) = (&plan.resolved.toolchain, &self.ws.root);
+                plan.linker = Some(toolchain::linker(toolchain, root, &self.files, self.cache)?);
+            }
+            plans.push(plan);
         }
         let units = plans.iter().flat_map(|p| &p.nodes).filter(|n| matches!(n.action, Action::Compile { .. })).count();
         // One graph for all builds, each build's nodes after the last one's.
@@ -386,20 +419,24 @@ impl Runner<'_> {
                     Turn::Full => Turn::Full,
                 })
             };
+            let one = |i: usize| match (one(i), &self.problems) {
+                (Err(e), Some(problems)) => {
+                    problems.lock().unwrap().push(e.0);
+                    *found[i].lock().unwrap() = Some(Scan::default());
+                    Ok(Turn::Done(()))
+                }
+                (done, _) => done,
+            };
             let failures = schedule(&vec![vec![]; wanted.len()], self.options.jobs, false, one);
             match failures.into_iter().next() {
                 Some(e) => Err(e),
                 None => Ok(found.into_iter().map(|scan| scan.into_inner().unwrap().expect("it was scanned")).collect()),
             }
         };
-        let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)
+        let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all, self.problems.as_ref())
             .map_err(|e| self.name_importer(e))?;
         let build = resolved.build.clone();
-        let links = nodes.iter().any(|n| n.action == Action::Link);
-        let linker = links
-            .then(|| toolchain::linker(&resolved.toolchain, &self.ws.root, &self.files, self.cache))
-            .transpose()?;
-        Ok(Planned { build, toolchain, common, nodes, linker, resolved, wanted: request.targets.clone() })
+        Ok(Planned { build, toolchain, common, nodes, linker: None, resolved, wanted: request.targets.clone() })
     }
 
     /// Puts the C++ units of a library in batches of `size`, in their order and after those that have to stay by
@@ -564,13 +601,14 @@ impl Runner<'_> {
         bmi_only: bool,
     ) -> Result<(Compiled, u64)> {
         for (name, bmi) in modules {
-            args.push(format!("-fmodule-file={name}={}", self.place_bmi(*bmi)?));
+            self.place(*bmi, &bmi_path(*bmi))?;
+            args.push(module_file(name, *bmi));
         }
         let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
         let (object, bmi, depfile) = (format!("{aside}.o"), format!("{aside}.pcm"), format!("{aside}.d"));
         let has_bmi = scan.provides.is_some();
         if has_bmi {
-            args.extend(["-x", "c++-module"].map(String::from));
+            args.extend(MODULE.map(String::from));
         }
         if bmi_only {
             args.extend(["--precompile-reduced-bmi", &node.subject, "-o", &bmi].map(String::from));
@@ -696,13 +734,6 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Puts a BMI where clang can read it. The path names its contents, so no other build ever changes it.
-    fn place_bmi(&self, bmi: Hash) -> Result<String> {
-        let path = format!(".robin/bmi/{bmi}.pcm");
-        self.place(bmi, &path)?;
-        Ok(path)
-    }
-
     fn place(&self, blob: Hash, path: &str) -> Result<()> {
         if self.files.hash(path).is_ok_and(|there| there == blob) {
             tidy::used(&self.ws.root.join(path));
@@ -716,7 +747,7 @@ impl Runner<'_> {
     fn output(&self, build: &str, file: &str, target: &str) -> String {
         let mut placed = self.placed.lock().unwrap();
         placed.entry(build.into()).or_default().insert(file.into(), target.into());
-        format!(".robin/out/{build}/{file}")
+        output_path(build, file)
     }
 
     fn copy_out(&self, blob: Hash, to: &Path) -> Result<()> {
@@ -775,7 +806,7 @@ impl Runner<'_> {
         // One that is only linked into something wanted stays in the cache.
         if plan.wanted.is_empty() || plan.wanted.contains(&node.subject) {
             let name = &node.subject;
-            self.place(archive, &self.output(&plan.build, &format!("lib{name}.a"), name))?;
+            self.place(archive, &self.output(&plan.build, &archive_file(name), name))?;
         }
         Ok(Turn::Done(Made { archive: Some(archive), ..Made::default() }))
     }
@@ -800,6 +831,28 @@ impl Runner<'_> {
     fn note(&self, kind: &'static str, node: &Node) {
         self.ran.lock().unwrap().push(Ran { kind, subject: node.subject.clone(), context: node.context });
     }
+}
+
+/// What makes clang take any file for a module's interface.
+const MODULE: [&str; 2] = ["-x", "c++-module"];
+
+/// Where clang can read a BMI. The path names its contents, so no other build ever changes it.
+fn bmi_path(bmi: Hash) -> String {
+    format!(".robin/bmi/{bmi}.pcm")
+}
+
+fn module_file(name: &str, bmi: Hash) -> String {
+    format!("-fmodule-file={name}={}", bmi_path(bmi))
+}
+
+/// Where a file in a build's folder of outputs is.
+fn output_path(build: &str, file: &str) -> String {
+    format!(".robin/out/{build}/{file}")
+}
+
+/// The file of a library's archive.
+fn archive_file(library: &str) -> String {
+    format!("lib{library}.a")
 }
 
 /// An archive member's name: the source's path, so that files with the same name can be told apart.
@@ -1018,7 +1071,7 @@ fn within(root: &Path, path: &str) -> String {
     }
 }
 
-fn find_tool(tool: &str, names: &[String]) -> Result<PathBuf> {
+pub(crate) fn find_tool(tool: &str, names: &[String]) -> Result<PathBuf> {
     if let Some(found) = names.iter().find_map(|name| find_program(name)) {
         return Ok(found);
     }

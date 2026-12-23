@@ -3,10 +3,38 @@ use crate::files::Hash;
 use crate::{Error, Result, fail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::fs::File;
+use std::fs::{File, Metadata};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+/// An entry's modification time says when it was last used, to within this. The time of its last access will not do,
+/// since not every system keeps that, and backups change it.
+pub const MARKED_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// When an entry was last used.
+pub fn mark(about: &Metadata) -> SystemTime {
+    about.modified().unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Notes that the entry at `path` is used now.
+fn used(path: &Path, about: &Metadata) {
+    if !mark(about).elapsed().is_ok_and(|age| age < MARKED_EVERY) {
+        // Failing that, it only goes sooner.
+        let _ = File::options().write(true).open(path).and_then(|file| file.set_modified(SystemTime::now()));
+    }
+}
+
+/// Reads an entry, which counts as a use of it.
+fn read(path: &Path) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let about = file.metadata().ok()?;
+    let mut bytes = Vec::with_capacity(about.len() as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    used(path, &about);
+    Some(bytes)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Kind {
@@ -23,6 +51,8 @@ pub struct Cache {
     /// Locked for as long as this lasts, so that others can tell whether we are alive.
     lease: File,
     next: AtomicU64,
+    /// How many bytes of entries this has stored.
+    stored: AtomicU64,
 }
 
 impl Cache {
@@ -46,7 +76,7 @@ impl Cache {
                 break lease;
             }
         };
-        Ok(Cache { dir, id, lease, next: AtomicU64::new(0) })
+        Ok(Cache { dir, id, lease, next: AtomicU64::new(0), stored: AtomicU64::new(0) })
     }
 
     pub fn lease(&self) -> &str {
@@ -64,20 +94,35 @@ impl Cache {
         }
     }
 
+    pub fn stored(&self) -> u64 {
+        self.stored.load(Ordering::Relaxed)
+    }
+
+    /// When the first of the other processes that use the cache now began to.
+    pub fn others_began(&self) -> Option<SystemTime> {
+        let leases = std::fs::read_dir(self.dir.join("leases")).into_iter().flatten().flatten();
+        let names = leases.filter_map(|entry| entry.file_name().into_string().ok());
+        let others = names.filter(|lease| *lease != self.id && self.is_alive(lease));
+        // A name that we cannot read is another version's.
+        others.map(|lease| began(&lease).unwrap_or(SystemTime::UNIX_EPOCH)).min()
+    }
+
     /// Stores a file's contents.
     pub fn put_file(&self, path: &Path) -> Result<Hash> {
         let bytes = std::fs::read(path).map_err(|e| Error(format!("cannot read {}: {e}", path.display())))?;
         let hash = Hash::of_bytes(&bytes);
         // A damaged copy would otherwise stay for good.
         if !self.verify(hash) {
-            self.publish(&self.blob(hash), &bytes)?;
+            self.publish_entry(&self.blob(hash), &bytes)?;
         }
         Ok(hash)
     }
 
     /// Whether the contents are stored. They may still turn out to be damaged.
     pub fn has(&self, blob: Hash) -> bool {
-        self.blob(blob).is_file()
+        let path = self.blob(blob);
+        let about = std::fs::metadata(&path).ok().filter(Metadata::is_file);
+        about.inspect(|about| used(&path, about)).is_some()
     }
 
     /// Puts stored contents at `dst`, unless they are there already. False if the cache has lost or damaged them; a
@@ -89,7 +134,7 @@ impl Cache {
             return Ok(true);
         }
         let stored = self.blob(blob);
-        let Ok(bytes) = std::fs::read(&stored) else { return Ok(false) };
+        let Some(bytes) = read(&stored) else { return Ok(false) };
         if Hash::of_bytes(&bytes) != blob {
             let _ = std::fs::remove_file(stored);
             return Ok(false);
@@ -105,7 +150,7 @@ impl Cache {
     /// Like `has`, but reads the contents to be sure, and removes a damaged copy.
     pub fn verify(&self, blob: Hash) -> bool {
         let stored = self.blob(blob);
-        let Ok(bytes) = std::fs::read(&stored) else { return false };
+        let Some(bytes) = read(&stored) else { return false };
         let good = Hash::of_bytes(&bytes) == blob;
         if !good {
             let _ = std::fs::remove_file(stored);
@@ -148,7 +193,7 @@ impl Cache {
 
     /// None if there is no record, or it is damaged.
     pub fn get<T: DeserializeOwned>(&self, kind: Kind, key: Hash) -> Option<T> {
-        let bytes = std::fs::read(self.record(kind, key)).ok()?;
+        let bytes = read(&self.record(kind, key))?;
         let split = bytes.iter().position(|b| *b == b'\n')?;
         let (check, value) = (&bytes[..split], &bytes[split + 1..]);
         if check != Hash::of_bytes(value).to_string().as_bytes() {
@@ -161,7 +206,7 @@ impl Cache {
         let value = serde_json::to_vec(value).map_err(|e| Error(e.to_string()))?;
         let mut bytes = format!("{}\n", Hash::of_bytes(&value)).into_bytes();
         bytes.extend(value);
-        self.publish(&self.record(kind, key), &bytes)
+        self.publish_entry(&self.record(kind, key), &bytes)
     }
 
     fn blob(&self, blob: Hash) -> PathBuf {
@@ -181,6 +226,11 @@ impl Cache {
         format!("{}-{}", self.id, self.next.fetch_add(1, Ordering::Relaxed))
     }
 
+    fn publish_entry(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.stored.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.publish(path, bytes)
+    }
+
     /// Readers see all of a file or none of it.
     pub fn publish(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let aside = self.dir.join("tmp").join(self.scratch_name());
@@ -190,6 +240,12 @@ impl Cache {
             Error(format!("cannot write to the cache at {}: {e}", path.display()))
         })
     }
+}
+
+/// When the process with this lease opened the cache.
+fn began(lease: &str) -> Option<SystemTime> {
+    let since = u128::from_str_radix(lease.split('-').nth(1)?, 16).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(since.try_into().ok()?))
 }
 
 impl Drop for Cache {

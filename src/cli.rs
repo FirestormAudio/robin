@@ -1,10 +1,11 @@
 //! The command line.
 use crate::cache::Cache;
-use crate::exec::{self, Options, Request};
+use crate::exec::{self, Options, Request, compdb};
 use crate::fetch::Fetcher;
-use crate::{Error, Result, budget, fail, manifest, resolve, test};
+use crate::{Error, Result, budget, fail, manifest, resolve, test, trim};
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,6 +22,10 @@ enum Command {
     Build(BuildArgs),
     /// Build one build's tests and run them
     Test(TestArgs),
+    /// Print what a build consists of, as JSON
+    Query(QueryArgs),
+    /// Write compile_commands.json, for editors and other tools, and build the modules it needs
+    Compdb(CompdbArgs),
 }
 
 #[derive(clap::Args)]
@@ -50,6 +55,29 @@ struct TestArgs {
     /// Write the results to a JUnit XML file
     #[arg(long, value_name = "FILE")]
     junit: Option<PathBuf>,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(clap::Args)]
+struct QueryArgs {
+    /// The build to describe
+    build: String,
+    /// Describe only these targets, and those they depend on
+    targets: Vec<String>,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(clap::Args)]
+struct CompdbArgs {
+    /// The build whose commands to write
+    build: String,
+    /// Replace only the commands of these sources, whose paths are absolute or relative to the workspace
+    files: Vec<String>,
+    /// The file to write [default: compile_commands.json in the workspace]
+    #[arg(long, value_name = "FILE")]
+    output: Option<PathBuf>,
     #[command(flatten)]
     common: CommonArgs,
 }
@@ -93,13 +121,18 @@ pub fn main() -> ExitCode {
     let done = match &command {
         Command::Build(args) => build(args),
         Command::Test(args) => test(args),
+        Command::Query(args) => query(args),
+        Command::Compdb(args) => compdb(args),
     };
     match done {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err((e, code)) => {
             eprintln!("error: {e}");
-            let (Command::Build(BuildArgs { common, .. }) | Command::Test(TestArgs { common, .. })) = &command;
+            let (Command::Build(BuildArgs { common, .. })
+            | Command::Test(TestArgs { common, .. })
+            | Command::Query(QueryArgs { common, .. })
+            | Command::Compdb(CompdbArgs { common, .. })) = &command;
             if let Some(root) = manifest::around(&common.directory).filter(|_| code == 2) {
                 eprintln!("{} looks like the workspace; run robin there, or with -C", root.display());
             }
@@ -137,18 +170,97 @@ fn test(args: &TestArgs) -> Outcome<bool> {
         resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
     let mut tests = std::mem::take(&mut resolved.tests);
     test::choose(&mut tests, &args.filters, &args.label, &args.exclude_label).map_err(mistake)?;
-    let programs: BTreeSet<String> = tests.values().map(|t| t.run.clone()).collect();
-    let request = Request { resolved, targets: programs.into_iter().collect() };
+    // Each test runs an executable, which is built first, or a tool.
+    let mut programs = BTreeMap::new();
+    let mut targets = BTreeSet::new();
+    for (name, test) in &tests {
+        match ws.tools.get(&test.run) {
+            None => _ = targets.insert(test.run.clone()),
+            Some(tool) => {
+                let found = exec::find_tool(&test.run, &tool.find);
+                let found = found.map_err(|e| failure(Error(format!("{}: test `{name}`: {e}", test.file))))?;
+                programs.insert(test.run.clone(), found);
+            }
+        }
+    }
+    // A request without targets would be one for everything.
+    let targets: Vec<String> = targets.into_iter().collect();
+    let requests = if targets.is_empty() { vec![] } else { vec![Request { resolved, targets }] };
     let options = options(&args.common, false).map_err(mistake)?;
-    let report = run(&args.common, &ws, vec![request], &options).map_err(failure)?;
+    let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
     if !report.failures.is_empty() {
         return Ok(false);
     }
-    test::run(&ws.root, &args.build, &tests, &report.programs, &options, args.junit.as_deref()).map_err(failure)
+    programs.extend(report.programs.into_iter().map(|((_, name), path)| (name, PathBuf::from(path))));
+    test::run(&ws.root, &args.build, &tests, &programs, &options, args.junit.as_deref()).map_err(failure)
+}
+
+fn query(args: &QueryArgs) -> Outcome<bool> {
+    let wanted = args.targets.iter().map(|t| Some(t.clone())).collect::<Option<BTreeSet<_>>>();
+    let ws = load(&args.common, wanted.filter(|targets| !targets.is_empty()))?;
+    check_targets(&ws, args.targets.iter()).map_err(mistake)?;
+    let resolved = resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
+    let targets = if args.targets.is_empty() { everything(&ws) } else { args.targets.clone() };
+    let options = options(&args.common, false).map_err(mistake)?;
+    let (document, report) =
+        exec::query::query(&ws, &Request { resolved, targets }, args.targets.is_empty(), &options).map_err(failure)?;
+    write_report(&args.common, &report).map_err(failure)?;
+    let text = serde_json::to_string(&document).map_err(|e| failure(Error(e.to_string())))?;
+    match writeln!(std::io::stdout(), "{text}") {
+        // Whoever reads it has seen enough.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(true),
+        Err(e) => Err(failure(Error(format!("cannot print the result: {e}")))),
+        Ok(()) => Ok(true),
+    }
+}
+
+fn compdb(args: &CompdbArgs) -> Outcome<bool> {
+    let ws = load(&args.common, None)?;
+    let resolved = resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
+    let files = args.files.iter().map(|f| compdb::source(&ws.root, f)).collect::<Result<Vec<_>>>().map_err(mistake)?;
+    let mut targets = if files.is_empty() { everything(&ws) } else { vec![] };
+    for file in &files {
+        let has_it = |l: &&resolve::Library| l.units.iter().any(|u| u.source == *file);
+        let users: Vec<String> = resolved.libraries.iter().filter(has_it).map(|l| l.name.clone()).collect();
+        if users.is_empty() {
+            return Err(mistake(Error(format!("no target has the source {file}"))));
+        }
+        targets.extend(users);
+    }
+    let options = options(&args.common, true).map_err(mistake)?;
+    let output = args.output.clone().unwrap_or(ws.root.join("compile_commands.json"));
+    let request = Request { resolved, targets };
+    let (count, report) = compdb::write(&ws, &request, &files, &output, &options).map_err(failure)?;
+    report.failures.iter().for_each(|failure| eprintln!("{failure}\n"));
+    write_report(&args.common, &report).map_err(failure)?;
+    let seconds = report.ms as f64 / 1000.0;
+    eprint!("wrote {count} commands to {} in {seconds:.2} s", output.display());
+    match report.failures.len() {
+        0 => eprintln!(),
+        errors => eprintln!(", with {errors} errors"),
+    }
+    Ok(report.failures.is_empty())
+}
+
+fn check_targets<'t>(ws: &manifest::Workspace, mut targets: impl Iterator<Item = &'t String>) -> Result<()> {
+    match targets.find(|t| !ws.libraries.contains_key(*t)) {
+        Some(target) => fail!("there is no target `{target}`"),
+        None => Ok(()),
+    }
+}
+
+/// The targets of a request for everything, which is all of the workspace's own. An empty list stands for every
+/// target there is.
+fn everything(ws: &manifest::Workspace) -> Vec<String> {
+    if !ws.libraries.values().any(|l| l.fetched) {
+        return vec![];
+    }
+    ws.libraries.iter().filter(|(_, l)| !l.fetched).map(|(name, _)| name.clone()).collect()
 }
 
 fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
     let root = manifest::open(&args.directory).map_err(mistake)?;
+    let limit = cache_limit().map_err(mistake)?;
     let cache = Cache::open(&cache_folder().map_err(mistake)?).map_err(failure)?;
     // Here too, since a run may end before it builds anything.
     cache.sweep(&root.join(".robin/tmp"));
@@ -161,8 +273,20 @@ fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifes
     let ws = ws.map_err(|e| (e, if failed { 1 } else { 2 }))?;
     if fetched {
         fetcher.save().map_err(failure)?;
+        trim::after_build(&cache, limit);
     }
     Ok(ws)
+}
+
+/// `ROBIN_CACHE_SIZE`, or else 20 GB.
+fn cache_limit() -> Result<u64> {
+    match std::env::var("ROBIN_CACHE_SIZE") {
+        Err(_) => Ok(20 << 30),
+        Ok(text) => match budget::size(&text) {
+            Some(bytes) => Ok(bytes),
+            None => fail!("ROBIN_CACHE_SIZE must be a size such as 20G or 500M, not `{text}`"),
+        },
+    }
 }
 
 fn overrides(args: &CommonArgs) -> Result<BTreeMap<String, String>> {
@@ -185,11 +309,7 @@ fn requests(args: &BuildArgs, ws: &manifest::Workspace) -> Result<Vec<Request>> 
             Some((build, target)) => (build, Some(target)),
             None => (request.as_str(), None),
         };
-        if let Some(target) = target
-            && !ws.libraries.contains_key(target)
-        {
-            fail!("there is no target `{target}`");
-        }
+        check_targets(ws, target.map(String::from).iter())?;
         let at = builds.iter().position(|(b, ..)| *b == build).unwrap_or_else(|| {
             builds.push((build, vec![], false));
             builds.len() - 1
@@ -200,15 +320,8 @@ fn requests(args: &BuildArgs, ws: &manifest::Workspace) -> Result<Vec<Request>> 
         }
     }
     let mut requests = Vec::new();
-    // All of a build is all of the workspace's own.
-    let own = || ws.libraries.iter().filter(|(_, l)| !l.fetched).map(|(name, _)| name.clone()).collect();
-    let has_others = ws.libraries.values().any(|l| l.fetched);
     for (build, targets, all) in builds {
-        let targets = match (all, has_others) {
-            (true, true) => own(),
-            (true, false) => vec![],
-            (false, _) => targets,
-        };
+        let targets = if all { everything(ws) } else { targets };
         requests.push(Request { resolved: resolve::resolve(ws, build, &options)?, targets });
     }
     Ok(requests)
@@ -223,6 +336,7 @@ fn options(args: &CommonArgs, keep_going: bool) -> Result<Options> {
         rehash: args.rehash,
         verbose: args.verbose,
         cache: cache_folder()?,
+        cache_limit: cache_limit()?,
     })
 }
 
@@ -231,10 +345,7 @@ fn run(args: &CommonArgs, ws: &manifest::Workspace, requests: Vec<Request>, opti
     for failure in &report.failures {
         eprintln!("{failure}\n");
     }
-    if let Some(path) = &args.report {
-        let text = serde_json::to_vec_pretty(&report).map_err(|e| Error(e.to_string()))?;
-        std::fs::write(path, text).map_err(|e| Error(format!("cannot write {}: {e}", path.display())))?;
-    }
+    write_report(args, &report)?;
     let seconds = report.ms as f64 / 1000.0;
     if report.failures.is_empty() {
         eprintln!("built {} units in {seconds:.2} s: {} actions run", report.units, report.ran.len());
@@ -242,6 +353,14 @@ fn run(args: &CommonArgs, ws: &manifest::Workspace, requests: Vec<Request>, opti
         eprintln!("failed after {seconds:.2} s: {} errors", report.failures.len());
     }
     Ok(report)
+}
+
+fn write_report(args: &CommonArgs, report: &exec::Report) -> Result<()> {
+    if let Some(path) = &args.report {
+        let text = serde_json::to_vec_pretty(report).map_err(|e| Error(e.to_string()))?;
+        std::fs::write(path, text).map_err(|e| Error(format!("cannot write {}: {e}", path.display())))?;
+    }
+    Ok(())
 }
 
 fn cache_folder() -> Result<PathBuf> {

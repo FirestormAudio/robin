@@ -1,5 +1,9 @@
 # What src/base/CMakeLists.txt builds. Its comments say what each library is for.
 
+# The headers that every layer uses.
+[library.base]
+public.include_dirs = [".."]
+
 [library.numeric]
 use = ["library_warnings"]
 sources = ["numeric/*.cppm"]

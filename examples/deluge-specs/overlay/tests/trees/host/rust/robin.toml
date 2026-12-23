@@ -1,7 +1,15 @@
 # The Rust code that the specs link, the events' renderer among it.
 [cargo.deluge_test_rust]
 profile = "host-test"
+
+# The same with the sample engine's C interface.
+[cargo.deluge_test_rust_sim]
+package = "deluge_test_rust"
+profile = "host-test"
+features = ["sample_abi"]
+
 # DELUGE_CRATE_INCLUDE_DIRS in cmake/deluge_crate_includes.cmake: the crates' C headers, and what those include.
+[library.crate_headers]
 public.include_dirs = [
     "../../../../include",
     "../../../../src/base/alloc/include",

@@ -165,7 +165,7 @@ pub struct Fetch {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Test {
-    /// The executable to run.
+    /// The executable or tool to run.
     pub run: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -176,9 +176,28 @@ pub struct Test {
     /// How many seconds it may take.
     #[serde(default = "five_minutes")]
     pub timeout: u64,
+    /// The file for what it prints, in the build's folder of outputs.
+    pub output: Option<String>,
     /// The robin.toml it came from, for messages.
     #[serde(skip)]
     pub file: String,
+}
+
+/// The path of a test's output, written in one way only.
+fn output(path: &str) -> Result<String> {
+    use std::path::Component;
+    let mut parts = Vec::new();
+    for part in Path::new(&path.replace('\\', "/")).components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => fail!("`{path}` leaves the folder of outputs"),
+        }
+    }
+    if parts.is_empty() {
+        fail!("`{path}` names no file");
+    }
+    Ok(parts.join("/"))
 }
 
 fn five_minutes() -> u64 {
@@ -220,6 +239,8 @@ pub enum Intent {
 pub struct Settings {
     #[serde(rename = "use")]
     pub use_: Vec<String>,
+    /// For a library that is another one compiled again with other flags: which.
+    pub variant_of: Option<String>,
     pub sources: Vec<String>,
     pub flags: Vec<String>,
     pub cxx_flags: Vec<String>,
@@ -232,6 +253,8 @@ pub struct Settings {
     pub compile_deps: Vec<String>,
     /// Libraries it needs when linking only.
     pub link_deps: Vec<String>,
+    /// For executables: libraries of which it gets every object, also those that nothing calls.
+    pub link_whole: Vec<String>,
     /// Given to the link of every executable that this is part of.
     pub link_flags: Vec<String>,
     /// Libraries of the system's, without the `lib` and the ending.
@@ -425,7 +448,9 @@ pub fn load_with(
         }
         // A dependency's own tests are not ours to run.
         for (name, test) in test.into_iter().filter(|_| from.is_none()) {
-            if let Some(other) = tests.insert(name.clone(), Test { file: file.clone(), ..test }) {
+            let output = test.output.as_ref().map(|path| output(path)).transpose();
+            let output = output.map_err(|e| Error(format!("{file}: test `{name}`: {e}")))?;
+            if let Some(other) = tests.insert(name.clone(), Test { file: file.clone(), output, ..test }) {
                 fail!("test `{name}` is declared in both {} and {file}", other.file);
             }
         }
@@ -486,12 +511,33 @@ pub fn load_with(
             what: format!("{} `{name}`", library.kind),
             text: texts.get(&library.file),
         };
+        let is_variant = library.settings.variant_of.is_some();
+        let check_variant = |block: &Settings| match block.fixed().filter(|_| is_variant) {
+            Some(field) => Err(place.error(format!("a variant cannot have a `{field}` of its own, only flags"))),
+            None => Ok(()),
+        };
+        check_variant(&library.settings)?;
         ws.finish(&trees[tree], &place, &mut library.settings)?;
-        let settings = &library.settings;
-        for block in std::iter::once(settings).chain(settings.when.iter().map(|(_, s)| s)) {
+        let settings = &mut library.settings;
+        for block in std::iter::once(&*settings).chain(settings.when.iter().map(|(_, s)| s)) {
             if let Some(field) = block.misplaced(library.kind) {
                 return Err(place.error(format!("`{field}` means nothing here")));
             }
+            check_variant(block)?;
+            if library.kind != Kind::Executable && !block.link_whole.is_empty() {
+                return Err(place.error("`link_whole` is for executables"));
+            }
+        }
+        if settings.when.iter().any(|(_, s)| s.variant_of.is_some()) {
+            return Err(place.error("`variant_of` cannot appear inside `when`"));
+        }
+        if is_variant {
+            // Its sources import its own modules, which then have to be built with them too.
+            let as_flags = |block: &mut Settings| {
+                block.flags.extend(std::mem::take(&mut block.defines).iter().map(|d| format!("-D{d}")));
+            };
+            as_flags(settings);
+            settings.when.iter_mut().for_each(|(_, block)| as_flags(block));
         }
         ws.libraries.insert(name, library);
     }
@@ -569,9 +615,10 @@ struct Mentions<'a> {
 impl<'a> Mentions<'a> {
     fn settings(&mut self, s: &'a Settings) {
         self.presets.extend(s.use_.iter().map(|t| t.as_str()));
-        for deps in [&s.deps, &s.private_deps, &s.compile_deps, &s.link_deps] {
+        for deps in [&s.deps, &s.private_deps, &s.compile_deps, &s.link_deps, &s.link_whole] {
             self.deps.extend(deps.iter().map(|t| t.as_str()));
         }
+        self.deps.extend(s.variant_of.as_deref());
         let folders = [&s.include_dirs, &s.system_include_dirs, &s.public.include_dirs, &s.public.system_include_dirs];
         let flags =
             [&s.sources, &s.features, &s.flags, &s.cxx_flags, &s.c_flags, &s.defines, &s.public.defines, &s.link_flags];
@@ -618,9 +665,34 @@ impl Settings {
             ("optimize", self.optimize.is_some()),
             ("unity", self.unity.is_some()),
             ("files", !self.files.is_empty()),
+            ("variant_of", self.variant_of.is_some()),
         ];
         let misplaced = if kind == Kind::Cargo { &sources[..] } else { &cargo[..] };
         misplaced.iter().find(|(_, given)| *given).map(|(name, _)| *name)
+    }
+}
+
+impl Settings {
+    /// The first setting given that a variant takes from the original.
+    fn fixed(&self) -> Option<&'static str> {
+        let Public { defines, include_dirs, system_include_dirs } = &self.public;
+        let public = [defines, include_dirs, system_include_dirs];
+        let fixed = [
+            ("use", !self.use_.is_empty()),
+            ("sources", !self.sources.is_empty()),
+            ("include_dirs", !self.include_dirs.is_empty()),
+            ("system_include_dirs", !self.system_include_dirs.is_empty()),
+            ("deps", !self.deps.is_empty()),
+            ("private_deps", !self.private_deps.is_empty()),
+            ("compile_deps", !self.compile_deps.is_empty()),
+            ("link_deps", !self.link_deps.is_empty()),
+            ("link_flags", !self.link_flags.is_empty()),
+            ("system_libs", !self.system_libs.is_empty()),
+            ("unity", self.unity.is_some()),
+            ("public", public.iter().any(|list| !list.is_empty())),
+            ("files", !self.files.is_empty()),
+        ];
+        fixed.iter().find(|(_, given)| *given).map(|(name, _)| *name)
     }
 }
 
@@ -1007,12 +1079,32 @@ impl Workspace {
                 known(&self.commands, "command", command, NAME, &format!("toolchain `{name}`"))?;
             }
         }
+        let mut outputs: BTreeMap<String, String> = BTreeMap::new();
+        for (name, library) in &self.libraries {
+            let file = match library.kind {
+                Kind::Executable => format!("{name}{}", std::env::consts::EXE_SUFFIX),
+                _ => format!("lib{name}.a"),
+            };
+            outputs.insert(file, format!("the output of {} `{name}`", library.kind));
+        }
         for (name, test) in &self.tests {
+            if let Some(output) = &test.output
+                && let Some(other) = outputs.insert(output.clone(), format!("an output of test `{name}` too"))
+            {
+                fail!("{}: test `{name}`: `{output}` is {other}", test.file);
+            }
             if test.timeout == 0 {
                 fail!("{}: test `{name}`: `timeout` is a number of seconds above 0", test.file);
             }
-            if !self.libraries.get(&test.run).is_some_and(|l| l.kind == Kind::Executable) {
-                fail!("{}: test `{name}`: there is no executable `{}`", test.file, test.run);
+            let is_executable = self.libraries.get(&test.run).is_some_and(|l| l.kind == Kind::Executable);
+            match (is_executable, self.tools.contains_key(&test.run)) {
+                (false, false) => {
+                    fail!("{}: test `{name}`: there is no executable or tool `{}`", test.file, test.run)
+                }
+                (true, true) => {
+                    fail!("{}: test `{name}`: `{}` is both an executable and a tool", test.file, test.run)
+                }
+                _ => {}
             }
         }
         let owners = self.presets.iter().map(|(n, s)| (NAME, format!("preset `{n}`"), s));
@@ -1024,9 +1116,18 @@ impl Workspace {
             for preset in &settings.use_ {
                 known(&self.presets, "preset", preset, file, &what)?;
             }
+            if let Some(original) = &settings.variant_of {
+                match self.libraries.get(original).filter(|l| l.kind == Kind::Library) {
+                    None => fail!("{file}: {what}: there is no library `{original}`"),
+                    Some(l) if l.settings.variant_of.is_some() => {
+                        fail!("{file}: {what}: `{original}` is a variant itself")
+                    }
+                    Some(_) => {}
+                }
+            }
             for block in std::iter::once(settings).chain(settings.when.iter().map(|(_, s)| s)) {
                 let deps = block.deps.iter().chain(&block.private_deps);
-                for dep in deps.chain(&block.compile_deps).chain(&block.link_deps) {
+                for dep in deps.chain(&block.compile_deps).chain(&block.link_deps).chain(&block.link_whole) {
                     known(&self.libraries, "library", dep, file, &what)?;
                     if self.libraries[dep].kind == Kind::Executable {
                         fail!("{file}: {what}: `{dep}` is an executable, which nothing can depend on");

@@ -1,8 +1,22 @@
 # What deluge_specs_driver in tests/support/cmake/specs.cmake does: one program for a folder's specs, and one test for
 # each of them.
 
-# The folders of specs that this example builds.
-_FOLDERS = ["base/alloc", "base/numeric/unsafe_math", "effects", "music", "serialization"]
+# What every program is given, as deluge_specs_driver does.
+_DEPS = [
+    "spec_main",
+    "contract",
+    "numeric",
+    "containers",
+    "concurrency",
+    "text",
+    "dsp_core",
+    "dsp_vector",
+    "dsp_drivers",
+    "dsp_fixed",
+    "log",
+    "etl",
+    "third_party",
+]
 
 _MAIN = """// `<program> <spec> [CppSpec options]` runs the spec whose file is named <spec>.cpp.
 #include <cstdio>
@@ -56,10 +70,12 @@ def _specs(ctx):
             "-Wno-dollar-in-identifier-extension",
         ],
         include_dirs = [ctx.folder, "tests"] + ctx.attrs.include_dirs,
-        deps = ["spec_main"] + ctx.attrs.deps,
+        deps = _DEPS + ctx.attrs.deps,
+        link_whole = ctx.attrs.link_whole,
     )
     for stem in stems:
-        ctx.test(stem, run = ctx.name, args = [stem, "--verbose"], labels = ctx.attrs.labels)
+        name = ctx.name + "." + stem if stem in ctx.attrs.shared_names else stem
+        ctx.test(name, run = ctx.name, args = [stem, "--verbose"], labels = ctx.attrs.labels)
 
 specs = rule(
     implementation = _specs,
@@ -72,8 +88,11 @@ specs = rule(
         "use": attr.list(default = []),
         "include_dirs": attr.folders(default = []),
         "deps": attr.targets(default = []),
+        "link_whole": attr.targets(default = []),
         "labels": attr.list(default = []),
+        # Specs of which another program has one with the same name. Their tests are called <program>.<spec>.
+        "shared_names": attr.list(default = []),
     },
     # A spec that no program has would look like one that passed.
-    must_be_claimed = ["tests/unit/" + folder + "/**/*_spec.cpp" for folder in _FOLDERS],
+    must_be_claimed = ["tests/unit/**/*_spec.cpp"],
 )

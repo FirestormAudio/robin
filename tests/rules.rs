@@ -308,3 +308,48 @@ r = rule(implementation = _r, attrs = {})
     s.put("use_it/x.bin", "2");
     assert_eq!(s.build(&["debug:it"]).list().len(), 2);
 }
+
+#[test]
+fn a_rule_can_make_a_library_of_what_a_script_generates() {
+    let rule = r#"
+def _strings(ctx):
+    names = [path.split("/")[-1].removesuffix(".txt") for path in ctx.attrs.languages]
+    made = []
+    for name, path in zip(names, ctx.attrs.languages):
+        folder = ctx.run(ctx.name + "_" + name, run = ["{python}", ctx.attrs.script, path, "{out}/" + name + ".cpp"],
+                         inputs = [ctx.attrs.script, path], outputs = [name + ".cpp"])
+        made.append(folder + "/" + name + ".cpp")
+    ctx.library(ctx.name, sources = made + ctx.attrs.sources, public = {"include_dirs": [ctx.folder]})
+
+strings = rule(
+    implementation = _strings,
+    attrs = {"languages": attr.sources(), "script": attr.source(), "sources": attr.sources()},
+)
+"#;
+    let s = space(rule, "[strings.words]\nlanguages = [\"*.txt\"]\nscript = \"make.py\"\nsources = [\"use.cpp\"]\n");
+    s.put("robin.toml", &format!("{}\n[tool.python]\nfind = [\"python\", \"python3\"]\n", s.read("robin.toml")));
+    s.put("use_it/make.py", "import sys\nname = open(sys.argv[1]).read().strip()\nopen(sys.argv[2], \"w\").write('#include \"words.h\"\\nint ' + name + '() { return 1; }\\n')\n");
+    s.put("use_it/words.h", "int english();\nint german();\n");
+    s.put("use_it/use.cpp", "#include \"words.h\"\nint words() { return english() + german(); }\n");
+    s.put("use_it/en.txt", "english\n");
+    s.put("use_it/de.txt", "german\n");
+    let list = s.build(&["debug:words"]).list();
+    let count = |list: &[String], kind: &str| list.iter().filter(|r| r.starts_with(kind)).count();
+    assert_eq!((count(&list, "command "), count(&list, "compile ")), (2, 3), "{list:?}");
+    s.put("use_it/de.txt", "deutsch\n");
+    s.edit("use_it/words.h", "german", "deutsch");
+    s.edit("use_it/use.cpp", "german", "deutsch");
+    assert_eq!(count(&s.build(&["debug:words"]).list(), "command "), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rule_can_make_a_test_of_a_tool_that_keeps_what_it_prints() {
+    let rule = "def _said(ctx):\n    ctx.test(ctx.name, run = \"shell\", args = [\"-c\", \"echo \" + ctx.attrs.text], output = ctx.name + \".txt\")\nsaid = rule(implementation = _said, attrs = {\"text\": attr.text()})\n";
+    let s = space(rule, "[said.greeting]\ntext = \"hello\"\n");
+    s.put("robin.toml", &format!("{}\n[tool.shell]\nfind = [\"sh\"]\n", s.read("robin.toml")));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_robin"));
+    let out = command.args(["test", "-C"]).arg(&s.root).arg("debug").env("ROBIN_CACHE", &s.cache).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(s.read(".robin/out/debug/greeting.txt"), "hello\n");
+}

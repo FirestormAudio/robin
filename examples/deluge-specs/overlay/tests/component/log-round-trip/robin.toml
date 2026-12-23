@@ -1,0 +1,9 @@
+[executable.log_round_trip_host]
+sources = ["fixture.cpp", "host_main.cpp"]
+deps = ["log"]
+link_deps = ["abort_report"]
+
+[test.log_round_trip_host]
+run = "log_round_trip_host"
+labels = ["nightly"]
+output = "log-round-trip/host.jsonl"

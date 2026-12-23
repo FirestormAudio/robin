@@ -1,11 +1,13 @@
-"""Builds and runs Deluge's specs with Robin and compares them with CMake's.
+"""Builds and runs Deluge's host tests with Robin and compares them with CMake's.
 
 Usage: check.py <deluge checkout> <scratch folder> [--robin <program>] [--toolchain <folder>] [--commit <name>]
                 [--cmake <build folder> | --no-cmake] [--flags-only] [--plain-clang]
+                [--cache <folder>]
 """
 
 import argparse
 import collections
+import concurrent.futures
 import fnmatch
 import importlib.util
 import json
@@ -18,15 +20,18 @@ import sys
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
-from stage import SPECS, stage
+from stage import stage
 
 HERE = Path(__file__).resolve().parent
 MAC = sys.platform == "darwin"
 BUILD = "specs-mac" if MAC else "specs"
-# What of CMake's is in the specs: its base, DSP and other libraries, and those they come with.
-TARGETS = re.compile(
-    r"CMakeFiles/((?:alloc|base_unsafe_math|effects|music|serialization)_specs|c\+\+spec|argon_module"
-    r"|deluge_(?:base_\w+|dsp_\w+|effects|music|serialization|spec_main|test_dsp_closure|ui_gfx_oled))\.dir/Debug/"
+TESTS = 562 if MAC else 863
+# These fail with Clang 23.1.7, as the README says.
+FAIL_WITH_PLAIN_CLANG = {"low_pass_ladder_spec", "send_and_volume_kernel_spec", "shelf_pair_spec"}
+# What CMake compiles besides: its precompiled headers, the modules it compiles again for some of their users, and a
+# library that only Cargo's tests link.
+OTHERS = re.compile(
+    r"CMakeFiles/([^/]*@synth_\d+|__cmake_cxx_std_\d+|region_fill_differential_cc)\.dir/|cmake_pch\.hxx\.cxx( |$)"
 )
 
 
@@ -56,8 +61,9 @@ def cmake_name(tree, build):
     def rename(path):
         path = path.replace(f"{build}/std_module/", "generated/").replace(f"{build}/std_overlay", "std_overlay")
         path = path.replace(f"{build}/libs/serialization/generated", "generated")
+        path = path.replace(f"{tree}/src/deluge/gui/l10n/g_", "generated/g_")
         path = re.sub(rf"{re.escape(str(build))}/_deps/([\w-]+)-src", lambda m: f"fetch/{names.get(m[1], m[1])}", path)
-        path = path.replace(f"{tree}/", "")
+        path = path.replace(f"{build}/got", ".robin/out/got").replace(f"{tree}/", "").replace(f'"{tree}"', '"."')
         # A folder, or a define that names one.
         name, quote, value = path.partition('="')
         if quote:
@@ -72,31 +78,31 @@ def unit(root, source, name):
     path = root / source
     if re.search(r"_unity_\d+\.cpp$|/unity_\d+_cxx\.cxx$", str(path)):
         return "batch of " + " ".join(name(p) for p in re.findall(r'#include "(.*)"', path.read_text()))
-    if re.search(r"/main\.cpp$|_specs_main\.cpp$", str(path)):
+    if str(path).endswith("main.cpp") and "constexpr SpecEntry" in path.read_text():
         return "main of " + " ".join(sorted(re.findall(r"^int (\w+)\(int, char\*\*\);", path.read_text(), re.M)))
     return name(source)
 
 
 def cmake_commands(tree, build):
-    """{source: flags} of the Debug configuration."""
+    """{source: the sets of flags it is compiled with} of the Debug configuration."""
     name = cmake_name(tree, build)
-    found = {}
+    found = collections.defaultdict(set)
     for entry in json.loads((build / "compile_commands.json").read_text()):
-        if TARGETS.search(entry["command"]):
+        if "/Debug/" in entry["command"] and not OTHERS.search(entry["command"]):
             args = shlex.split(entry["command"])[1:]
-            found[unit(tree, entry["file"], name)] = BASE.flags_of(args, name)
+            found[unit(tree, entry["file"], name)].add(frozenset(BASE.flags_of(args, name)))
     return found
 
 
 def robin_commands(root, said):
-    found = {}
+    found = collections.defaultdict(set)
     for line in said.splitlines():
         if re.match(r"\S*clang\+\+ .* -c ", line):
             # Robin prints arguments as they are, and only defines have quotes.
             args = shlex.split(line.replace('"', '\\"'))[1:]
             source = args[args.index("-c") + 1]
             if not re.search(r"\.robin/gen/[0-9a-f]+/std\.", source):  # `import std` itself, which has no counterpart
-                found[unit(root, source, robin_name)] = BASE.flags_of(args, robin_name)
+                found[unit(root, source, robin_name)].add(frozenset(BASE.flags_of(args, robin_name)))
     return found
 
 
@@ -107,40 +113,65 @@ def allowed():
 
 
 def compare_flags(ours, theirs):
-    need(set(ours) <= set(theirs), f"only Robin compiles {sorted(set(ours) - set(theirs))}")
+    need(set(ours) == set(theirs), f"only one compiles {sorted(set(ours) ^ set(theirs))}")
     only, used, unknown = allowed(), set(), collections.defaultdict(list)
-    for source, flags in ours.items():
-        for who, mine, other in (("Robin", flags, theirs[source]), ("CMake", theirs[source], flags)):
-            for flag in set(mine) - set(other):
-                pattern = next((p for p in only[who] if fnmatch.fnmatchcase(flag, p)), None)
+
+    def differences(mine, other):
+        """[(who, flag, the README's pattern for it)] of the flags that only one of the two has."""
+        both = (("Robin", mine - other), ("CMake", other - mine))
+        matching = {who: lambda f, who=who: next((p for p in only[who] if fnmatch.fnmatchcase(f, p)), None) for who in only}
+        return [(who, flag, matching[who](flag)) for who, flags in both for flag in flags]
+
+    for source in ours:
+        # Several programs may compile a source, each in its own way. Each way must be the other build's too.
+        pairs = [[(mine, other) for other in theirs[source]] for mine in ours[source]]
+        pairs += [[(mine, other) for mine in ours[source]] for other in theirs[source]]
+        for choices in pairs:
+            found = min((differences(*pair) for pair in choices), key=lambda d: (sum(not p for _, _, p in d), len(d)))
+            for who, flag, pattern in found:
                 if pattern:
                     used.add((who, pattern))
                 else:
                     unknown[who, flag].append(source)
-    lines = [f"  only {who} passes `{flag}`: {len(of)} sources, such as {of[0]}" for (who, flag), of in unknown.items()]
+    lines = [f"  only {who} passes `{flag}`: {len(of)} times, such as for {of[0]}" for (who, flag), of in unknown.items()]
     need(not unknown, "differences that the README does not list:\n" + "\n".join(sorted(lines)))
     stale = {(who, p) for who in only for p in only[who]} - used
     need(not stale, f"the README lists differences that are none: {sorted(stale)}")
     batches = sum(source.startswith("batch") for source in ours)
-    print(f"{len(ours)} compiles, {batches} of them batches, have CMake's flags, but for the README's {len(used)}")
+    print(f"{len(ours)} sources, {batches} of them batches, have CMake's flags, but for the README's {len(used)}")
 
 
-def cmake_tests(build):
-    """{name: command} of the Debug configuration."""
-    found = {}
-    for folder in SPECS:
-        text = (build / "unit" / folder / "CTestTestfile.cmake").read_text()
-        for line in re.findall(r"^\s*add_test\((.*)\)$", text, re.MULTILINE):
-            name, *command = shlex.split(line)
-            if "/Debug/" in command[0]:
-                found[name] = command
+def cmake_tests(build, only_names):
+    """[(name, command)] of the Debug configuration, but for the test of CMake's own files."""
+    listed = subprocess.run(
+        ["ctest", "-C", "Debug", "--show-only=json-v1"], cwd=build, capture_output=True, check=True, text=True
+    )
+    found = []
+    for test in json.loads(listed.stdout)["tests"]:
+        # Without a program, it is one that was never built.
+        command = test.get("command", [])
+        need(command or only_names, f"CMake has not built the program of {test['name']}")
+        # Those that write a file go through a script.
+        program = next((arg.removeprefix("-DPROGRAM=") for arg in command if arg.startswith("-DPROGRAM=")), None)
+        if test["name"] != "layer_rules":
+            found.append((test["name"], [program] if program else command))
     return found
 
 
 def said_by(command, folder):
-    """Whether a spec passes, and what it says but for its times."""
-    done = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=300)
+    """Whether a test passes, and what it says but for its times."""
+    done = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=600)
     return done.returncode, re.sub(r"\d+(\.\d+)? ?(ms|s|us|seconds)\b", "<time>", done.stdout)
+
+
+def compare_test(root, tree, build, name, command):
+    """How a test says something else than CMake's does, if it does."""
+    program = root / ".robin/out" / BUILD / Path(command[0]).name
+    args = [arg.replace(f"{tree}/", "") for arg in command[1:]]
+    mine, other = said_by([str(program), *args], root), said_by(command, build)
+    # A spec may name the checkout.
+    other = other[0], other[1].replace(f"{tree}/", "").replace(str(tree), ".")
+    return None if mine == other else f"{name} says something else:\n--- Robin's\n{mine}\n--- CMake's\n{other}"
 
 
 def main():
@@ -151,44 +182,68 @@ def main():
     parser.add_argument("--toolchain", type=Path)
     parser.add_argument("--commit", default="HEAD", help="the Deluge commit to build")
     parser.add_argument("--cmake", type=Path, help="CMake's build of the same commit (default: build/test-host)")
-    parser.add_argument("--no-cmake", action="store_true", help="only build and run the specs")
+    parser.add_argument("--no-cmake", action="store_true", help="only build and run the tests")
     parser.add_argument("--flags-only", action="store_true", help="CMake's build is only configured: compare no output")
     parser.add_argument("--plain-clang", action="store_true", help="for a Clang with the bug that the README describes")
+    parser.add_argument("--cache", type=Path, help="keep Robin's cache in this folder; only with --no-cmake")
     options = parser.parse_args()
+    # The flags are those of the commands that ran.
+    if options.cache and not options.no_cmake:
+        parser.error("--cache needs --no-cmake")
+    cache = options.cache.resolve() if options.cache else options.scratch.resolve() / "robin-deluge-specs/cache"
     scratch = options.scratch.resolve() / "robin-deluge-specs"
     shutil.rmtree(scratch, ignore_errors=True)
     root = scratch / "checkout"
     stage(options.deluge.resolve(), root, options.toolchain, options.commit, options.plain_clang)
 
+    def robin(*args):
+        command = [str(options.robin), *args, "-C", str(root), "-v"]
+        environment = {**os.environ, "ROBIN_CACHE": str(cache)}
+        # A test says why it failed in whatever bytes it likes.
+        return subprocess.run(
+            command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+        )
+
     results = scratch / "results.xml"
-    command = [str(options.robin), "test", BUILD, "-C", str(root), "-v", "--junit", str(results)]
-    if MAC:
-        command += ["--exclude-label", "linux"]
-    environment = {**os.environ, "ROBIN_CACHE": str(scratch / "cache")}
-    done = subprocess.run(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    done = robin("test", BUILD, "--junit", str(results), "--exclude-label", "linux" if MAC else "mac")
     if done.returncode != 0 and results.exists():
         for case in ElementTree.parse(results).getroot().iter("testcase"):
             if case.find("failure") is not None:
                 print(f"{case.get('name')} failed:", *case.itertext(), sep="\n")
-    need(done.returncode == 0, f"robin test:\n{done.stdout[-8000:]}")
+    if not results.exists():
+        # The build failed. This names all that is wrong, not only the first of it.
+        again = robin("build", BUILD, "--keep-going").stdout.splitlines()
+        lines = [line[:1000] for line in again if not re.match(r"\S*clang\+\+ ", line)]
+        need(False, "robin test:\n" + "\n".join(lines[-200:]))
     cases = ElementTree.parse(results).getroot().iter("testcase")
     ours = {case.get("name"): case.find("failure") is None for case in cases}
-    need(len(ours) == (67 if MAC else 69) and all(ours.values()), f"{len(ours)} specs: {ours}")
-    print(f"{len(ours)} specs pass")
+    failed = {name for name, passed in ours.items() if not passed}
+    unknown = failed - (FAIL_WITH_PLAIN_CLANG if options.plain_clang else set())
+    need(len(ours) == TESTS and not unknown, f"{len(ours)} tests ran, and these failed: {sorted(unknown)}")
+    need(done.returncode == 0 or failed, f"robin test:\n{done.stdout[-8000:]}")
+    print(f"{len(ours) - len(failed)} tests pass" + (f", known to fail: {sorted(failed)}" if failed else ""))
+    # No test runs these.
+    rest = robin("build", *(f"{BUILD}:{name}" for name in ("schema_lock", "StarfieldPreview", "RainfallPreview")))
+    need(rest.returncode == 0, f"robin build:\n{rest.stdout[-8000:]}")
 
     if not options.no_cmake:
         build = (options.cmake or options.deluge / "build/test-host").resolve()
         home = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$", (build / "CMakeCache.txt").read_text(), re.MULTILINE)
         tree = Path(home[1]).parents[2]
-        compare_flags(robin_commands(root, done.stdout), cmake_commands(tree, build))
-        theirs = cmake_tests(build)
-        need(set(ours) == set(theirs), f"only one has {sorted(set(ours) ^ set(theirs))}")
-        for name, command in () if options.flags_only else theirs.items():
-            program = root / ".robin/out" / BUILD / Path(command[0]).name
-            mine, other = said_by([str(program), *command[1:]], root), said_by(command, build)
-            need(mine == other, f"{name} says something else:\n--- Robin's\n{mine}\n--- CMake's\n{other}")
+        compare_flags(robin_commands(root, done.stdout + rest.stdout), cmake_commands(tree, build))
+        theirs = cmake_tests(build, options.flags_only)
+        # Where two programs have a spec of one name, CMake has two tests of that name.
+        names = collections.Counter(name.split(".")[-1] for name in ours)
+        listed = collections.Counter(name for name, _ in theirs)
+        differ = (names - listed) | (listed - names)
+        need(not differ, f"only one has {sorted(differ)}")
         if not options.flags_only:
-            print(f"{len(theirs)} specs say what CMake's do")
+            programs = [(name, command) for name, command in theirs if name != "layers"]
+            with concurrent.futures.ThreadPoolExecutor(os.cpu_count() // 4 or 1) as pool:
+                found = pool.map(lambda test: compare_test(root, tree, build, *test), programs)
+                wrong = [text for text in found if text]
+            need(not wrong, "\n".join(text[:4000] for text in wrong))
+            print(f"{len(programs)} tests say what CMake's do")
     print("all checks passed")
 
 

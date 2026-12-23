@@ -11,18 +11,28 @@ deps = ["numeric", "contract"]
 
 [library.dsp_vector]
 sources = ["vector.cppm", "vector/*.cppm"]
-deps = ["dsp_core", "argon", "numeric", "contract"]
+deps = ["dsp_core", "argon", "contract"]
+private_deps = ["neon"]
 
 [library.dsp_drivers]
 sources = ["drivers.cppm", "drivers/*.cppm"]
-deps = ["dsp_core", "dsp_vector", "argon", "numeric", "contract"]
+deps = ["dsp_core", "dsp_vector", "argon", "contract"]
+private_deps = ["neon"]
 
 [library.dsp_fixed]
 use = ["deluge_library"]
 sources = ["fixed/**/*.cpp", "fixed/**/*.cppm"]
 deps = ["dsp_core", "dsp_vector", "dsp_drivers", "argon", "numeric", "contract"]
+private_deps = ["neon"]
 
 [library.dsp_float]
 use = ["deluge_library"]
 sources = ["float/**/*.cpp"]
 deps = ["dsp_core", "dsp_vector", "dsp_drivers", "argon", "numeric", "contract"]
+private_deps = ["neon"]
+link_deps = ["dsp_closure"]
+
+# For processors that can multiply and add with one rounding.
+[library.dsp_float_fma]
+variant_of = "dsp_float"
+flags = ["-mfma"]

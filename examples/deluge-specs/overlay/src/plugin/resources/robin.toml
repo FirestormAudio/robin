@@ -1,0 +1,5 @@
+[library.resources]
+use = ["deluge_library"]
+sources = ["resource_provider.cpp", "wav_reader.cpp", "host_seams.cpp"]
+public.include_dirs = ["../.."]
+deps = ["plugin", "dsp_float", "contract", "numeric", "dsp_core"]

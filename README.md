@@ -109,6 +109,21 @@ args = ["--check"]
 env = { LANG = "C" }
 labels = ["fast"]
 timeout = 60                     # in seconds; the default is 300
+output = "greet.txt"             # keep what it prints in .robin/out/<build>/greet.txt
+```
+
+`output` is optional. The file gets the standard output, without error messages, and is there only if the test has
+passed. `run` can also name a tool, for a test that is a
+script:
+
+```toml
+# robin.toml
+[tool.python]
+find = ["python3", "python"]     # the first of these on PATH
+
+[test.style]
+run = "python"
+args = ["scripts/check_style.py"]
 ```
 
 ```sh
@@ -121,6 +136,35 @@ robin test debug --label fast --junit results.xml
 
 `unity = 8` in a library or preset compiles its C++ sources eight at a time, in their listed order. Module units and
 sources with settings of their own under `files` are still compiled one by one.
+
+## Variants
+
+A variant is a library compiled again with other flags:
+
+```toml
+[library.filters_fma]
+variant_of = "filters"
+flags = ["-mfma"]
+```
+
+It has the sources, dependencies and public settings of `filters`, and can add `flags`, `c_flags`, `cxx_flags`,
+`defines` and `optimize`. A program that lists it, or gets it through a library, is linked with it in place of `filters`
+everywhere. Other programs keep the original.
+
+The variant's settings are only for its own sources. Whoever imports a module of `filters` always gets the original's
+interface, even in a program with the variant. So use `defines` only for what is inside source files, not for anything
+that changes an exported declaration or an inline function.
+
+## Linking a library whole
+
+A program gets only those objects of a library that something in it calls. `link_whole` gives it every object, for
+libraries whose parts register themselves when the program starts:
+
+```toml
+[executable.synth]
+sources = ["main.cpp"]
+link_whole = ["effects"]
+```
 
 ## Rust
 
@@ -176,6 +220,23 @@ robin build debug --option log=trace   # set an option that robin.toml declares,
 
 `robin build --help` lists all the options.
 
+### Editors
+
+```sh
+robin compdb debug                     # write compile_commands.json for every source in the build `debug`
+robin compdb debug greet/greet.cppm    # replace only the commands of these sources
+```
+
+clangd, clang-tidy and similar tools read this file. Robin also builds the modules that the commands need, so that
+`import` works, but links nothing. Run it again after you change a module's interface, to see the change in the sources
+that import it. If some code does not compile, Robin says so and still writes the commands. clangd and clang-tidy have
+to be of the same version as the Clang of the build, or they cannot read its modules.
+
+### For scripts
+
+`robin query debug` prints the targets, sources, flags, included files, imports and tests of a build as JSON, without
+compiling anything. [docs/query.md](docs/query.md) describes the format.
+
 ## Configuration
 
 | Variable | Meaning | Default |
@@ -183,10 +244,12 @@ robin build debug --option log=trace   # set an option that robin.toml declares,
 | `ROBIN_CORES` | Cores that all running builds share | All cores |
 | `ROBIN_MEMORY` | Memory that all running builds share, such as `16G` | 75% of the machine's memory |
 | `ROBIN_FETCH_TIMEOUT` | Seconds that a server may stay silent during a fetch | 60 |
+| `ROBIN_CACHE_SIZE` | How large the cache may grow, such as `50G` | 20 GB |
 | `ROBIN_CACHE` | The cache folder | `~/.cache/robin`, `~/Library/Caches/robin` or `%LOCALAPPDATA%\robin` |
 
-On Linux, the cache follows `XDG_CACHE_HOME` if that is set. Robin does not limit the cache's size. You can delete the
-folder whenever no build is running.
+On Linux, the cache follows `XDG_CACHE_HOME` if that is set. When a build ends with the cache above its limit, Robin
+removes what was not used for the longest time, down to 80% of the limit. It keeps what running builds have used. You
+can delete the folder whenever no build is running.
 
 ## Limitations
 
@@ -197,6 +260,8 @@ folder whenever no build is running.
   uses both avoids that.
 - Robin sees which files inline assembly reads with `.incbin` or `.include` only if they are named in a string. It warns
   about names that a macro makes.
+- With some versions of Clang, such as 23.1.7, a file that `#embed` reads has to be named in the directive itself, not
+  by a macro. Otherwise the build fails and names the file.
 - On Linux, a process that a test starts in a session of its own and without its environment is not noticed.
 - On a Mac, a process that a test starts in a session of its own is stopped if the test times out, but not noticed if
   the test ends by itself.

@@ -509,3 +509,21 @@ fn a_silent_server_is_given_up_on() {
         assert!(ended.is_some_and(|status| !status.success()), "{from}: {ended:?}");
     }
 }
+
+#[test]
+fn query_lists_tests_that_run_tools_beside_a_dependency() {
+    let (s, _) = from_git();
+    s.edit(
+        "robin.toml",
+        "[toolchain.host]",
+        "[tool.git]\nfind = [\"git\"]\n\n[test.check]\nrun = \"git\"\n\n[toolchain.host]",
+    );
+    let tests = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_robin"));
+        let out = command.args(["query", "-C"]).arg(&s.root).args(args).env("ROBIN_CACHE", &s.cache).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["tests"].clone()
+    };
+    assert_eq!(tests(&["debug"])["check"]["run"], "git");
+    assert_eq!(tests(&["debug", "text"]), serde_json::json!({}));
+}

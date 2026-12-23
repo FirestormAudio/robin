@@ -1,4 +1,4 @@
 [specs.music_specs]
 sources = ["**/*_spec.cpp"]
-include_dirs = ["../../support/mocks", "../../../src"]
-deps = ["music", "contract", "log", "numeric"]
+include_dirs = ["../../../tests/support/mocks", "../../../src"]
+deps = ["music"]

@@ -137,3 +137,43 @@ fn nothing_can_depend_on_an_executable() {
     let out = s.try_build(&["debug"]);
     assert!(out.status.code() == Some(2) && stderr(&out).contains("`hello`"), "{}", stderr(&out));
 }
+
+/// `parts` has an object that nothing calls, which adds to a count before `main` starts.
+fn registered(program: &str) -> Space {
+    let s = Space::small();
+    s.put("parts/robin.toml", "[library.parts]\nsources = [\"*.cpp\"]\n");
+    s.put("parts/count.cpp", "int count = 0;\n");
+    s.put("parts/part.cpp", "extern int count;\nstatic int added = ++count;\n");
+    s.put("prog/robin.toml", &format!("[executable.prog]\nsources = [\"main.cpp\"]\n{program}"));
+    s.put("prog/main.cpp", "#include <cstdio>\nextern int count;\nint main() { std::printf(\"%d\", count); }\n");
+    s
+}
+
+#[test]
+fn link_whole_keeps_every_object() {
+    let s = registered("deps = [\"parts\"]\n");
+    s.build(&["debug:prog"]);
+    assert_eq!(run(&s, "debug/prog"), "0");
+    s.edit("prog/robin.toml", "deps", "link_whole");
+    assert_eq!(links(&s, &["debug:prog"]), ["link prog"]);
+    assert_eq!(run(&s, "debug/prog"), "1");
+}
+
+#[test]
+fn link_whole_of_a_library_keeps_every_object_of_its_variant() {
+    let s = registered("link_whole = [\"parts\"]\ndeps = [\"parts_fast\"]\n");
+    s.put("fast/robin.toml", "[library.parts_fast]\nvariant_of = \"parts\"\nflags = [\"-O2\"]\n");
+    // A program that lists both itself is refused, so one comes through another library.
+    s.put("between/robin.toml", "[library.between]\nlink_deps = [\"parts_fast\"]\n");
+    s.edit("prog/robin.toml", "\"parts_fast\"", "\"between\"");
+    s.build(&["debug:prog"]);
+    assert_eq!(run(&s, "debug/prog"), "1");
+}
+
+#[test]
+fn only_a_program_can_link_a_library_whole() {
+    let s = registered("deps = [\"parts\"]\n");
+    s.put("other/robin.toml", "[library.other]\nlink_whole = [\"parts\"]\n");
+    let out = s.try_build(&["debug:prog"]);
+    assert!(stderr(&out).contains("library `other`: `link_whole` is for executables"), "{}", stderr(&out));
+}
