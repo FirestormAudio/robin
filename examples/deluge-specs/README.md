@@ -31,6 +31,10 @@ Clang 23.1.7 does not finish evaluating some calls of a `consteval` function fro
 linker, which finds no such function. The names of `_f` in `src/base/site/text.cppm` run into this. `--plain-clang`
 makes that function `constexpr` in the copied sources, which gives the same programs.
 
+On Linux, `low_pass_ladder_spec`, `send_and_volume_kernel_spec` and `shelf_pair_spec` fail with it at `-Og`. They pass
+without optimisation, and at `-Og` with Clang 24. With `--plain-clang`, `check.py` reports these three but does not count
+them as errors.
+
 ## On a Mac
 
 - `src/serialization/value.cpp` reads a `double` with `std::from_chars`, which needs macOS 26.

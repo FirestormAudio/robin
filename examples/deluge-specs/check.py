@@ -25,6 +25,8 @@ HERE = Path(__file__).resolve().parent
 MAC = sys.platform == "darwin"
 BUILD = "specs-mac" if MAC else "specs"
 TESTS = 562 if MAC else 863
+# These fail with Clang 23.1.7, as the README says.
+FAIL_WITH_PLAIN_CLANG = {"low_pass_ladder_spec", "send_and_volume_kernel_spec", "shelf_pair_spec"}
 # What CMake compiles besides: its precompiled headers, the modules it compiles again for some of their users, and a
 # library that only Cargo's tests link.
 OTHERS = re.compile(
@@ -202,11 +204,15 @@ def main():
         for case in ElementTree.parse(results).getroot().iter("testcase"):
             if case.find("failure") is not None:
                 print(f"{case.get('name')} failed:", *case.itertext(), sep="\n")
-    need(done.returncode == 0, f"robin test:\n{done.stdout[-8000:]}")
+    # Without results, the build failed.
+    need(results.exists(), f"robin test:\n{done.stdout[-8000:]}")
     cases = ElementTree.parse(results).getroot().iter("testcase")
     ours = {case.get("name"): case.find("failure") is None for case in cases}
-    need(len(ours) == TESTS and all(ours.values()), f"{len(ours)} tests: {ours}")
-    print(f"{len(ours)} tests pass")
+    failed = {name for name, passed in ours.items() if not passed}
+    unknown = failed - (FAIL_WITH_PLAIN_CLANG if options.plain_clang else set())
+    need(len(ours) == TESTS and not unknown, f"{len(ours)} tests ran, and these failed: {sorted(unknown)}")
+    need(done.returncode == 0 or failed, f"robin test:\n{done.stdout[-8000:]}")
+    print(f"{len(ours) - len(failed)} tests pass" + (f", known to fail: {sorted(failed)}" if failed else ""))
     # No test runs these.
     rest = robin("build", *(f"{BUILD}:{name}" for name in ("schema_lock", "StarfieldPreview", "RainfallPreview")))
     need(rest.returncode == 0, f"robin build:\n{rest.stdout[-8000:]}")
