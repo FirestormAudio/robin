@@ -17,7 +17,7 @@ jobs:
     uses: ./.github/workflows/check.yml
     with:
       runner: ubuntu-latest
-      container: archlinux:latest # it has clang 23 and a libstdc++ with `import std`
+      container: ubuntu:26.04 # with clang 23, the oldest that Robin supports
       toolchain: dbt-toolchain-30-linux-x86_64.tar.gz
       builds: device-debug device-release host
   # There, Robin only cross-compiles.

@@ -32,8 +32,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Install clang (Linux)
-        if: runner.os == 'Linux'
+      - name: Install git
+        if: startsWith(inputs.container, 'ubuntu')
+        run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates git
+      - name: Install clang (Arch)
+        if: startsWith(inputs.container, 'archlinux')
         run: |
           pacman -Syu --noconfirm --needed base-devel clang cmake git lld llvm ninja openssl python rustup
           git config --global --add safe.directory '*'
@@ -50,6 +53,13 @@ jobs:
           repository: SynthstromAudible/DelugeFirmware
           ref: ac62ec254ac142576874add4b74398eda6f350ce
           path: target/deluge
+      - name: Install clang (Ubuntu)
+        if: startsWith(inputs.container, 'ubuntu')
+        run: |
+          .github/ubuntu.sh
+          echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
+          echo ROBIN_TEST_LLVM=/usr/lib/llvm-23 >> "$GITHUB_ENV"
+          echo DELUGE_HOST_LLVM=/usr/lib/llvm-23 >> "$GITHUB_ENV"
       - name: Get Deluge's toolchain
         env:
           ARCHIVE: ${{ inputs.toolchain }}
@@ -61,6 +71,11 @@ jobs:
       - run: cargo test --no-fail-fast
         if: ${{ !inputs.deluge }}
         timeout-minutes: 35 # a Mac needs about 20
+      - name: Robin's tests with the small standard library
+        if: ${{ !cancelled() && !inputs.deluge && startsWith(inputs.container, 'ubuntu') }}
+        run: cargo test --no-fail-fast
+        env:
+          ROBIN_TEST_SMALL_STD: 1
       - name: A build with nothing to do
         if: ${{ !cancelled() && env.DBT && !inputs.deluge }} # also after a failed test
         run: cargo test --release --test noop -- --ignored --nocapture
