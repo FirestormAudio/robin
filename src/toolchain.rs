@@ -2,7 +2,7 @@
 use crate::cache::{Cache, Kind};
 use crate::files::{Files, Hash};
 use crate::manifest::Workspace;
-use crate::process::{Cmd, run};
+use crate::process::{Cmd, Long, run};
 use crate::resolve::{expand, link};
 use crate::{Error, Result, fail};
 use std::path::{Path, PathBuf};
@@ -58,7 +58,13 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
         None => {
             let ask = |question: &str| -> Result<String> {
                 let args = vec!["--no-default-config".into(), question.into()];
-                let cmd = Cmd { program: clang.clone(), args, cwd: ws.root.clone(), env: Default::default() };
+                let cmd = Cmd {
+                    program: clang.clone(),
+                    args,
+                    cwd: ws.root.clone(),
+                    env: Default::default(),
+                    long: Long::Direct,
+                };
                 let done = run(&cmd, &ws.root)?;
                 if !done.ok {
                     fail!("{} {question} failed: {}", clang.display(), String::from_utf8_lossy(&done.stderr));
@@ -111,7 +117,8 @@ pub fn search_folders(toolchain: &Toolchain, flags: &[String], root: &Path) -> R
     let mut args = flags.to_vec();
     let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
     args.extend(["-v", "-fsyntax-only", "-x", "c++", nothing].map(String::from));
-    let cmd = Cmd { program: toolchain.clang.clone(), args, cwd: root.into(), env: Default::default() };
+    let program = toolchain.clang.clone();
+    let cmd = Cmd { program, args, cwd: root.into(), env: Default::default(), long: Long::File };
     let done = run(&cmd, root)?;
     let said = String::from_utf8_lossy(&done.stderr);
     if !done.ok {
@@ -184,7 +191,8 @@ fn xcrun(question: &[&str], cwd: &Path) -> Result<String> {
     let args = question.iter().map(|a| a.to_string()).collect();
     let mut env = std::collections::BTreeMap::new();
     env.extend(std::env::var("DEVELOPER_DIR").ok().map(|dir| ("DEVELOPER_DIR".to_string(), dir)));
-    let done = run(&Cmd { program: "/usr/bin/xcrun".into(), args, cwd: cwd.into(), env }, cwd)?;
+    let cmd = Cmd { program: "/usr/bin/xcrun".into(), args, cwd: cwd.into(), env, long: Long::Direct };
+    let done = run(&cmd, cwd)?;
     let path = String::from_utf8_lossy(&done.stdout).trim().to_string();
     if !done.ok || path.is_empty() {
         fail!("xcrun {} found nothing: {}", question.join(" "), String::from_utf8_lossy(&done.stderr));

@@ -4,7 +4,7 @@ use crate::cache::{Cache, Kind};
 use crate::files::{self, Files, Hash};
 use crate::graph::{self, Action, Node, Wanted};
 use crate::manifest::Workspace;
-use crate::process::{Cmd, Done, find_program, run};
+use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, is_module_unit, parse_depfile};
 use crate::toolchain::{self, Toolchain};
@@ -260,7 +260,8 @@ impl Runner<'_> {
         };
         let (answer, peak) = run()?;
         if last != Some(peak) {
-            self.cache.put(Kind::Stats, stat, &peak)?;
+            // They only make the next guess better.
+            let _ = self.cache.put(Kind::Stats, stat, &peak);
         }
         Ok(Turn::Done(answer))
     }
@@ -529,8 +530,8 @@ impl Runner<'_> {
         if lists_files {
             args.extend(["-MD", "-MT", "x", "-MF", &depfile].map(String::from));
         }
-        let cmd =
-            Cmd { program: plan.toolchain.clang.clone(), args, cwd: self.ws.root.clone(), env: Default::default() };
+        let program = plan.toolchain.clang.clone();
+        let cmd = Cmd { program, args, cwd: self.ws.root.clone(), env: Default::default(), long: Long::File };
         let flag_files = self.flag_files(&cmd.args);
         let (done, said) = self.run(&cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
         if lists_files {
@@ -692,7 +693,9 @@ impl Runner<'_> {
             let mut args = vec!["qcsD".to_string(), "out.a".into()];
             args.extend(members.iter().map(|(name, _)| name.clone()));
             let program = plan.toolchain.ar.clone();
-            let cmd = Cmd { program, args, cwd: self.ws.root.join(&folder), env: Default::default() };
+            // On Windows, it would otherwise read the file by the rules there.
+            let long = Long::FileAfter("--rsp-quoting=posix");
+            let cmd = Cmd { program, args, cwd: self.ws.root.join(&folder), env: Default::default(), long };
             let what = format!("archive {}", node.subject);
             let (done, said) = self.run(&cmd, &what)?;
             self.show(key, &what, &said);
@@ -911,11 +914,10 @@ impl Commands<'_> {
             fail!("`run` is empty");
         }
         let program = PathBuf::from(full.remove(0));
+        let long = if program == self.toolchain.clang { Long::File } else { Long::Direct };
         let start = SystemTime::now();
-        let (done, said) = runner.run(
-            &Cmd { program, args: full, cwd: root.clone(), env: Default::default() },
-            &format!("command {name}"),
-        )?;
+        let cmd = Cmd { program, args: full, cwd: root.clone(), env: Default::default(), long };
+        let (done, said) = runner.run(&cmd, &format!("command {name}"))?;
 
         let mut deps = Vec::new();
         if let Some(depfile) = &command.depfile {

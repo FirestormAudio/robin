@@ -3,7 +3,7 @@ use crate::budget::Claims;
 use crate::cache::{Cache, Kind};
 use crate::files::{self, Files, Hash};
 use crate::manifest::Fetch;
-use crate::process::{Cmd, Done, find_program, run};
+use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::{Error, Result, fail};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -279,7 +279,7 @@ impl<'a> Fetcher<'a> {
             .collect();
         env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
         let Some(path) = find_program(program) else { fail!("there is no `{program}` on PATH, which this needs") };
-        run(&Cmd { program: path, args, cwd: cwd.into(), env }, cwd)
+        run(&Cmd { program: path, args, cwd: cwd.into(), env, long: Long::Direct }, cwd)
     }
 }
 

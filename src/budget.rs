@@ -1,10 +1,12 @@
 //! Limits that hold across every Robin this user runs, and claims that keep two of them from doing the same work.
 use crate::cache::Cache;
-use crate::files::Hash;
+use crate::files::{Hash, is_at};
 use crate::{Error, Result, fail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,11 +52,26 @@ pub fn size(text: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(unit).filter(|n| *n > 0)
 }
 
-/// The lowest memory cap on a process's control group and those around it. `own` is its `/proc/self/cgroup`.
+/// The lowest memory cap on a process's control group and those around it, or the lowest use at which the system
+/// slows them down. `own` is its `/proc/self/cgroup`.
 pub fn cgroup_cap(mounted: &Path, own: &str) -> Option<u64> {
-    let group = own.lines().find_map(|line| line.strip_prefix("0::/"))?;
-    let read = |dir: &Path| std::fs::read_to_string(mounted.join(dir).join("memory.max")).ok()?.trim().parse().ok();
-    Path::new(group).ancestors().filter_map(read).min()
+    let caps = own.lines().filter_map(|line| {
+        let (_, rest) = line.split_once(':')?;
+        let (resources, group) = rest.split_once(":/")?;
+        // The first version of control groups has a tree for each resource, the second one for all.
+        let (tree, files): (_, &[&str]) = if resources.is_empty() {
+            (mounted.to_path_buf(), &["memory.max", "memory.high"])
+        } else if resources.split(',').any(|r| r == "memory") {
+            (mounted.join("memory"), &["memory.limit_in_bytes"])
+        } else {
+            return None;
+        };
+        let read = |path: PathBuf| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
+        let around = Path::new(group).ancestors();
+        around.map(|dir| tree.join(dir)).flat_map(|dir| files.iter().map(move |f| dir.join(f))).filter_map(read).min()
+    });
+    // The first version's way to say that there is none.
+    caps.filter(|cap| *cap < 1 << 60).min()
 }
 
 /// The computer's memory in bytes.
@@ -81,6 +98,8 @@ pub struct Budget<'a> {
     cache: &'a Cache,
     limits: Limits,
     next: AtomicU64,
+    /// Our slots that are free again. The file may not say so yet, if the disk was full.
+    freed: Mutex<HashSet<u64>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,7 +118,7 @@ pub struct Slot<'a> {
 
 impl<'a> Budget<'a> {
     pub fn new(cache: &'a Cache, limits: Limits) -> Budget<'a> {
-        Budget { cache, limits, next: AtomicU64::new(0) }
+        Budget { cache, limits, next: AtomicU64::new(0), freed: Mutex::default() }
     }
 
     /// A slot for an action that needs `bytes`, or None if there is no room now. One that needs more than there is
@@ -156,19 +175,25 @@ impl<'a> Budget<'a> {
         let path = self.cache.dir.join("budget.json");
         let before = std::fs::read(&path).unwrap_or_default();
         let mut entries: Vec<Entry> = serde_json::from_slice(&before).unwrap_or_default();
+        let own = self.cache.lease();
+        let mut freed = self.freed.lock().unwrap();
+        entries.retain(|e| e.lease != own || !freed.contains(&e.id));
         let result = f(&mut entries);
         let after = serde_json::to_vec(&entries).map_err(|e| Error(e.to_string()))?;
         let written = if after == before { Ok(()) } else { self.cache.publish(&path, &after) };
         // By hand, since a process forked at this moment would hold a copy of the lock a little longer.
         let _ = lock.unlock();
+        if written.is_ok() {
+            freed.clear();
+        }
         written.map(|()| result)
     }
 }
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        let own = self.budget.cache.lease();
-        let _ = self.budget.change(|entries| entries.retain(|e| e.id != self.id || e.lease != own));
+        self.budget.freed.lock().unwrap().insert(self.id);
+        let _ = self.budget.change(|_| ());
     }
 }
 
@@ -188,9 +213,6 @@ impl Claims {
     }
 
     /// None if someone has claimed `key`. The system releases a dead process's claims.
-    ///
-    /// The file is removed at the end, so in rare cases two can hold a claim on one key. That costs time, not
-    /// correctness: whoever is second finds the work done, or does it again with the same result.
     pub fn try_claim(&self, key: Hash) -> Result<Option<Claim>> {
         let path = self.dir.join(key.to_string());
         let failed = |e| Error(format!("cannot lock {}: {e}", path.display()));
@@ -201,7 +223,8 @@ impl Claims {
             Err(e) => return Err(failed(e)),
         };
         match file.try_lock() {
-            Ok(()) => Ok(Some(Claim { path, file })),
+            // The last holder may have removed the file after we opened it, and another may have made a new one.
+            Ok(()) => Ok(if is_at(&file, &path) { Some(Claim { path, file }) } else { None }),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => Err(failed(e)),
         }

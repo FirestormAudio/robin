@@ -1,7 +1,7 @@
 //! What a source includes, provides and imports.
 use crate::cache::{Cache, Kind};
 use crate::files::{self, Files, Hash};
-use crate::process::{Cmd, Done, run};
+use crate::process::{Cmd, Done, Long, run};
 use crate::resolve::Language;
 use crate::toolchain::Toolchain;
 use crate::{Error, Result, fail};
@@ -125,7 +125,7 @@ impl Scanner<'_> {
         all.extend(["-c", source, "-o", "x", "-MD", "-MT", "x", "-MF"].map(String::from));
         all.push(depfile.display().to_string());
         let program = self.toolchain.scan_deps.clone();
-        let cmd = Cmd { program, args: all, cwd: self.root.into(), env: Default::default() };
+        let cmd = Cmd { program, args: all, cwd: self.root.into(), env: Default::default(), long: Long::File };
         // Again, if a file it read was being saved at the time.
         let mut tries = 0;
         loop {

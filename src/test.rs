@@ -4,7 +4,7 @@ use crate::cache::{Cache, Kind};
 use crate::exec::{Options, SMALL, Turn, schedule};
 use crate::files::Hash;
 use crate::manifest::{Test, glob};
-use crate::process::{Cmd, watch};
+use crate::process::{Cmd, Long, watch};
 use crate::{Error, Result, fail};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -78,7 +78,8 @@ pub fn run(root: &Path, build: &str, tests: &Tests, options: &Options, junit: Op
         let failed = |e| Error(format!("cannot keep what test {name} says: {e}"));
         let file = std::fs::File::create(&output).map_err(failed)?;
         let program = Path::new(".robin/out").join(build).join(&test.run);
-        let cmd = Cmd { program, args: test.args.clone(), cwd: root.into(), env: test.env.clone() };
+        let (args, env) = (test.args.clone(), test.env.clone());
+        let cmd = Cmd { program, args, cwd: root.into(), env, long: Long::Direct };
         if options.verbose {
             eprintln!("{} {}", cmd.program.display(), cmd.args.join(" "));
         }
@@ -89,7 +90,7 @@ pub fn run(root: &Path, build: &str, tests: &Tests, options: &Options, junit: Op
         };
         let seconds = start.elapsed().as_secs_f64();
         if let Some(peak) = peak.filter(|peak| last != Some(*peak)) {
-            cache.put(Kind::Stats, stat, &peak)?;
+            let _ = cache.put(Kind::Stats, stat, &peak);
         }
         let said = tail(&output).map_err(failed)?;
         let _ = std::fs::remove_file(&output);

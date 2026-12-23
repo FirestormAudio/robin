@@ -984,6 +984,9 @@ impl Workspace {
             }
         }
         for (name, test) in &self.tests {
+            if test.timeout == 0 {
+                fail!("{}: test `{name}`: `timeout` is a number of seconds above 0", test.file);
+            }
             if !self.libraries.get(&test.run).is_some_and(|l| l.kind == Kind::Executable) {
                 fail!("{}: test `{name}`: there is no executable `{}`", test.file, test.run);
             }

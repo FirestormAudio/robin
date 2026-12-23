@@ -54,9 +54,9 @@ int main(int argc, char** argv) {
 		std::this_thread::sleep_for(50ms);
 		return 0;
 	}
-	// `hang` waits for its child, and `leave` does not. A daemon also has a session of its own.
+	// `hang` and `escape` wait for their child, and `leave` does not. Some have a session of their own.
 	if (fork() == 0) {
-		if (what == "daemon") {
+		if (what == "daemon" || what == "escape") {
 			setsid();
 		}
 		std::ofstream("child") << getpid() << std::flush;
@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
 	while (!std::filesystem::exists("child") || std::filesystem::file_size("child") == 0) {
 		std::this_thread::sleep_for(1ms);
 	}
-	std::this_thread::sleep_for(what == "hang" ? 100s : 0s);
+	std::this_thread::sleep_for(what == "hang" || what == "escape" ? 100s : 0s);
 }
 "#;
 
@@ -188,11 +188,23 @@ fn leaving_a_process_behind_is_a_failure() {
 }
 
 #[test]
+fn a_child_with_its_own_session_is_stopped_at_a_timeout() {
+    let s = space(&format!("{}timeout = 1\n", test("escape")));
+    assert!(fails(&s, &["debug"]).contains("still running after 1 s"));
+    assert!(child_is_gone(&s));
+}
+
+#[test]
 fn a_process_of_its_own_session_does_not_hold_the_run_up() {
     let s = space(&test("daemon"));
     s.build(&["debug:tester"]);
     let begun = Instant::now();
-    passes(&s, &["debug"]);
+    if cfg!(target_os = "linux") {
+        assert!(fails(&s, &["debug"]).contains("left processes running"));
+        assert!(child_is_gone(&s));
+    } else {
+        passes(&s, &["debug"]);
+    }
     assert!(begun.elapsed() < Duration::from_secs(4), "{:?}", begun.elapsed());
 }
 
@@ -268,15 +280,40 @@ fn tests_share_the_core_limit() {
 }
 
 #[test]
-fn ctrl_c_stops_the_tests() {
-    let s = space(&test("hang"));
+fn a_timeout_of_nothing_is_refused() {
+    let s = space(&format!("{}timeout = 0\n", test("pass")));
+    let out = run(&s, &["debug"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("checks/robin.toml: test `pass`: `timeout`"), "{}", stderr(&out));
+}
+
+/// Starts the test `what`, and gives Robin a signal once the test's child runs.
+fn stopped_by(what: &str, signal: i32) -> (Space, std::process::ExitStatus) {
+    let s = space(&test(what));
     let mut robin = command(&s, &["debug"]).spawn().unwrap();
     while !std::fs::read_to_string(s.root.join("child")).is_ok_and(|text| !text.is_empty()) {
         assert!(robin.try_wait().unwrap().is_none(), "it ended early");
         std::thread::sleep(Duration::from_millis(5));
     }
     // SAFETY: it only sends a signal, to a child we have not waited for.
-    unsafe { libc::kill(robin.id() as i32, libc::SIGINT) };
-    assert_eq!(robin.wait().unwrap().code(), Some(130));
+    unsafe { libc::kill(robin.id() as i32, signal) };
+    let status = robin.wait().unwrap();
+    (s, status)
+}
+
+#[test]
+fn ctrl_c_stops_the_tests() {
+    let (s, status) = stopped_by("hang", libc::SIGINT);
+    assert_eq!(status.code(), Some(130));
     assert!(child_is_gone(&s));
+}
+
+#[test]
+fn tests_do_not_outlive_a_killed_robin() {
+    let (s, _) = stopped_by("hang", libc::SIGKILL);
+    assert!(child_is_gone(&s));
+    if cfg!(target_os = "linux") {
+        let (s, _) = stopped_by("escape", libc::SIGKILL);
+        assert!(child_is_gone(&s));
+    }
 }

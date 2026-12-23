@@ -81,7 +81,8 @@ impl Runner<'_> {
         }
         args.extend(["-o".to_string(), out.clone()]);
         let start = SystemTime::now();
-        let cmd = Cmd { program: plan.toolchain.clang.clone(), args, cwd: root.clone(), env: Default::default() };
+        let program = plan.toolchain.clang.clone();
+        let cmd = Cmd { program, args, cwd: root.clone(), env: Default::default(), long: Long::File };
         let (done, said) = self.run(&cmd, &format!("link {name}"))?;
 
         let listed =

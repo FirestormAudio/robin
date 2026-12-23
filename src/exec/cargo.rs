@@ -39,7 +39,13 @@ impl Runner<'_> {
             Some((name.into_string().ok()?, value.into_string().ok()?))
         };
         let env = std::env::vars_os().filter_map(own).collect();
-        let cmd = Cmd { program: find_tool("cargo", &["cargo".into()])?, args, cwd: root.join(&cargo.dir), env };
+        let cmd = Cmd {
+            program: find_tool("cargo", &["cargo".into()])?,
+            args,
+            cwd: root.join(&cargo.dir),
+            env,
+            long: Long::Direct,
+        };
         let line = format!("{} {}", cmd.program.display(), cmd.args.join(" "));
         if self.options.verbose {
             eprintln!("{line}");

@@ -78,6 +78,8 @@ struct CommonArgs {
 
 /// 0 is success, 1 a failed build, and 2 a mistake in the request or the manifests.
 pub fn main() -> ExitCode {
+    // First, while there is only one thread.
+    crate::process::guard();
     let command = Cli::parse().command;
     // What it leaves behind is a dead run's, which the next one clears.
     let stop = ctrlc::set_handler(|| {
