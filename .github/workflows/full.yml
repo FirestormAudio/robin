@@ -12,7 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: full-${{ github.ref }}
+  # Those of every night take hours, and pushes do not wait for them.
+  group: full-${{ github.event_name }}-${{ github.ref }}
 
 jobs:
   macos:
@@ -90,7 +91,8 @@ jobs:
         run: |
           cd target/deluge
           cmake -S ${{ matrix.tree }} -B build/${{ matrix.build }} -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            ${{ matrix.settings || '-DCMAKE_C_COMPILER=$DELUGE_LLVM_ROOT/bin/clang -DCMAKE_CXX_COMPILER=$DELUGE_LLVM_ROOT/bin/clang++' }}
+            -DCMAKE_C_COMPILER=$DELUGE_LLVM_ROOT/bin/clang -DCMAKE_CXX_COMPILER=$DELUGE_LLVM_ROOT/bin/clang++ \
+            ${{ matrix.settings }}
       - name: Build and check
         run: |
           cargo build --release

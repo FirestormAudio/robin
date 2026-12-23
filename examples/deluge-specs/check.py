@@ -184,6 +184,7 @@ def compare_flags(ours, theirs, headings, queried=False):
     """`queried`: whether `ours` are those of `robin query`, which do not tell what is batched or is about modules."""
     if queried:
         theirs = without_batches(theirs)
+    need(ours, "there are no sources to compare")
     need(set(ours) == set(theirs), f"only one compiles {sorted(set(ours) ^ set(theirs))}")
     only, needed = allowed(headings)
     used, unknown = set(), collections.defaultdict(list)

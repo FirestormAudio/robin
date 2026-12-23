@@ -36,7 +36,7 @@ MEMORY = {
     "slicer_preview_spec",
     "song_preview_decode_spec",
 }
-BUILDS = {"specs-ubsan": COMMON, "specs-asan": COMMON | MEMORY, "stress": set()}
+BUILDS = {"specs-ubsan": (863, COMMON), "specs-asan": (863, COMMON | MEMORY), "stress": (8, set())}
 
 
 def main():
@@ -74,8 +74,10 @@ def main():
         need(results.exists(), f"robin test {build}:\n{done.stdout[-8000:]}")
         cases = list(ElementTree.parse(results).getroot().iter("testcase"))
         failed = {case.get("name") for case in cases if case.find("failure") is not None}
-        wrong = (failed ^ BUILDS[build]) - (FAIL_WITH_PLAIN_CLANG if options.plain_clang else set())
-        need(cases and not wrong, f"{build}: other tests fail than expected: {sorted(wrong)}\n{done.stdout[-8000:]}")
+        count, known = BUILDS[build]
+        wrong = (failed ^ known) - (FAIL_WITH_PLAIN_CLANG if options.plain_clang else set())
+        need(len(cases) == count, f"{build}: {len(cases)} tests ran, not {count}")
+        need(not wrong, f"{build}: other tests fail than expected: {sorted(wrong)}\n{done.stdout[-8000:]}")
         print(f"{build}: {len(cases) - len(failed)} tests pass" + (f", {len(failed)} known to fail" if failed else ""))
     if "specs-asan" in builds:
         # Nothing runs it: it goes on until it finds something.
