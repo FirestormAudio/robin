@@ -65,8 +65,8 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
     let ((units, failures), mut report, placed) =
         session(ws, options, &cache, false, |runner| runner.build(&requests))?;
     if failures.is_empty() {
-        let has_target = |name: &str| !ws.whole || ws.libraries.contains_key(name) || ws.tests.contains_key(name);
-        tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), has_target);
+        let is_wanted = |path: &str, owner: &str| !ws.whole || tidy::is_wanted(ws, path, owner);
+        tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), is_wanted);
         tidy::sweep(&ws.root);
     }
     (report.units, report.failures) = (units, failures);

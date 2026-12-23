@@ -345,6 +345,22 @@ fn a_test_writes_its_output_to_a_file() {
 }
 
 #[test]
+fn an_output_with_a_new_name_replaces_the_old_file() {
+    // The test has the name of its program, whose own file has to stay.
+    let named = test("pass").replace("[test.pass]", "[test.tester]");
+    let s = space(&format!("{named}output = \"said/pass.txt\"\n"));
+    passes(&s, &["debug"]);
+    s.edit("checks/robin.toml", "said/pass.txt", "heard.txt");
+    passes(&s, &["debug"]);
+    assert_eq!(s.read(".robin/out/debug/heard.txt"), "all is well\n");
+    assert!(!s.root.join(".robin/out/debug/said").exists());
+    s.edit("checks/robin.toml", "output = \"heard.txt\"", "");
+    s.build(&["debug"]);
+    assert!(!s.root.join(".robin/out/debug/heard.txt").exists());
+    assert!(s.root.join(".robin/out/debug/tester").exists());
+}
+
+#[test]
 fn a_failed_test_leaves_no_output_file() {
     let s = space(&format!("{}output = \"said.txt\"\n", test("pass")));
     passes(&s, &["debug"]);

@@ -76,7 +76,7 @@ pub fn run(
     std::fs::create_dir_all(&scratch).map_err(|e| Error(format!("cannot create {}: {e}", scratch.display())))?;
     let folder = root.join(".robin/out").join(build);
     let all: Vec<(&String, &Test)> = tests.iter().collect();
-    let outputs = tests.iter().filter_map(|(name, test)| Some((test.output.clone()?, name.clone())));
+    let outputs = tests.iter().filter_map(|(name, test)| Some((test.output.clone()?, tidy::of_test(name))));
     tidy::placed(root, &cache, build, outputs.collect());
     let results: Vec<Mutex<Option<Ran>>> = all.iter().map(|_| Mutex::new(None)).collect();
     let errors = schedule(&vec![vec![]; all.len()], options.jobs, true, |i| {
