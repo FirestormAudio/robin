@@ -284,3 +284,11 @@ fn a_limit_hit_in_a_file_names_the_file() {
     let said = fails(&s, &["debug:words"]);
     assert!(said.contains("rules/x.star"), "{said}");
 }
+
+#[test]
+fn a_wrong_when_of_a_rule_names_no_line() {
+    let rule = "def _r(ctx):\n    ctx.library(ctx.name, when = {\"nowhere\": {\"defines\": [\"X\"]}})\n\nr = rule(implementation = _r, attrs = {})\n";
+    let said = fails(&space(rule, "\n\n[r.it]\n"), &["debug"]);
+    // Its settings are in no file that has lines.
+    assert!(said.contains("use_it/robin.toml (r `it`): library `it`: when.nowhere"), "{said}");
+}

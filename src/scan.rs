@@ -18,6 +18,8 @@ pub struct Scan {
     /// The module it is the interface of; `a:b` for a partition.
     pub provides: Option<String>,
     pub requires: Vec<String>,
+    /// What Robin has to say about it.
+    pub said: String,
 }
 
 pub struct Scanner<'a> {
@@ -48,6 +50,10 @@ pub struct Asks {
     names: BTreeSet<String>,
     /// Whether some `__has_include` is of a name only the preprocessor knows.
     any: bool,
+    /// The files its inline assembly reads.
+    embeds: BTreeSet<String>,
+    /// A directive in its inline assembly that does not say which file it reads.
+    hidden: Option<String>,
 }
 
 /// How many versions of a source's headers to remember.
@@ -57,7 +63,7 @@ impl Scanner<'_> {
     /// What a scan of `source` compiled with `args` is stored under.
     pub fn key(&self, args: &[String], source: &str) -> Result<Hash> {
         let (id, own) = (self.toolchain.id.to_string(), self.files.hash(source)?.to_string());
-        let mut parts: Vec<&[u8]> = vec![b"scan 2", source.as_bytes(), id.as_bytes(), own.as_bytes()];
+        let mut parts: Vec<&[u8]> = vec![b"scan 3", source.as_bytes(), id.as_bytes(), own.as_bytes()];
         parts.extend(args.iter().map(|a| a.as_bytes()));
         Ok(Hash::of(&parts))
     }
@@ -80,14 +86,29 @@ impl Scanner<'_> {
         let mut before = None;
         let (scan, peak, asks, candidates) = loop {
             let start = SystemTime::now();
-            let (scan, peak) = self.run(args, source)?;
+            let (mut scan, peak) = self.run(args, source)?;
+            let mut embedded = Vec::new();
             let mut asks = Asks::default();
             for (path, hash) in &scan.deps {
                 let one = self.asks(path, *hash);
                 asks.names.extend(one.names.iter().cloned());
                 // A system header's own macros do not ask for the workspace's files.
                 asks.any |= one.any && is_project(path);
+                // Nobody assembles a system header's files from the workspace.
+                if is_project(path) || path.starts_with(".robin/fetch/") {
+                    asks.embeds.extend(one.embeds.iter().cloned());
+                    embedded.extend(one.embeds.iter().map(|name| (path.clone(), name.clone())));
+                    if let Some(directive) = &one.hidden {
+                        scan.said += &format!(
+                            "warning: {path}: `{directive}` does not name its file outright, so Robin will not notice \
+                             when that changes\n"
+                        );
+                    }
+                }
             }
+            scan.said.truncate(scan.said.trim_end().len());
+            let Some(()) = self.embed(&mut scan.deps, &embedded, args)? else { continue };
+            asks.names.extend(asks.embeds.iter().cloned());
             let (candidates, dirs) = self.candidates(&scan, &asks, &folders);
             // A header added while clang ran may be among the candidates and yet not have been found. The last round's
             // are from before this scan, so if they are the same, nothing that matters was added.
@@ -114,7 +135,7 @@ impl Scanner<'_> {
             loop {
                 let mut deps = Vec::new();
                 if self.add(&mut deps, source, SystemTime::now())? && self.assembled(&mut deps, args)? {
-                    return Ok((Scan { deps, provides: None, requires: vec![] }, 0));
+                    return Ok((Scan { deps, provides: None, requires: vec![], said: String::new() }, 0));
                 }
             }
         }
@@ -177,7 +198,7 @@ impl Scanner<'_> {
         requires.sort();
         requires.dedup();
         let provides = rule.provides.into_iter().next().map(|m| m.logical_name);
-        Ok(Some(Scan { deps, provides, requires }))
+        Ok(Some(Scan { deps, provides, requires, said: String::new() }))
     }
 
     /// Adds a file that was read since `start` to `deps`. False if it has changed since.
@@ -201,9 +222,7 @@ impl Scanner<'_> {
             let from = deps[next].0.clone();
             let text = std::fs::read(self.root.join(&from)).map_err(|e| Error(format!("cannot read {from}: {e}")))?;
             for name in assembler_files(&String::from_utf8_lossy(&text)).map_err(|e| Error(format!("{from}: {e}")))? {
-                // From the root, where clang runs, and then in the include folders.
-                let places = std::iter::once(name.clone()).chain(folders.iter().map(|f| format!("{f}/{name}")));
-                let Some(path) = places.map(|p| files::normal(&p)).find(|p| self.files.is_file(p)) else { continue };
+                let Some(path) = self.find(&name, &folders) else { continue };
                 if !deps.iter().any(|(known, _)| *known == path) && !self.add(deps, &path, start)? {
                     return Ok(false);
                 }
@@ -211,6 +230,35 @@ impl Scanner<'_> {
             next += 1;
         }
         Ok(true)
+    }
+
+    /// Adds the files that inline assembly reads, each named in some file, and those they read. None if one changed.
+    fn embed(&self, deps: &mut Vec<(String, Hash)>, names: &[(String, String)], args: &[String]) -> Result<Option<()>> {
+        if names.is_empty() {
+            return Ok(Some(()));
+        }
+        let folders = include_folders(args);
+        let mut found = Vec::new();
+        for (_, name) in names {
+            if let Some(path) = self.find(name, &folders)
+                && !self.add(&mut found, &path, SystemTime::now())?
+            {
+                return Ok(None);
+            }
+        }
+        if !self.assembled(&mut found, args)? {
+            return Ok(None);
+        }
+        deps.extend(found);
+        deps.sort();
+        deps.dedup();
+        Ok(Some(()))
+    }
+
+    /// Where the assembler finds the file `name`: from the root, where clang runs, or in the include folders.
+    fn find(&self, name: &str, folders: &[String]) -> Option<String> {
+        let places = std::iter::once(name.to_string()).chain(folders.iter().map(|f| format!("{f}/{name}")));
+        places.map(|p| files::normal(&p)).find(|p| self.files.is_file(p))
     }
 
     fn asks(&self, path: &str, hash: Hash) -> Arc<Asks> {
@@ -289,8 +337,82 @@ impl Asks {
                 asks.names.extend(names.filter(|n| n.contains("../")).map(String::from));
             }
         }
+        // Looking for these takes longer, and hardly any file has them.
+        let has = |word: &str| text.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word.as_bytes()));
+        if text.contains("asm") && (has(".incbin") || has(".include")) {
+            for statement in strings(text).iter().flat_map(|s| s.split(['\n', ';'])) {
+                match assembler_files(statement) {
+                    Ok(names) => asks.embeds.extend(names),
+                    Err(_) => asks.hidden = Some(statement.trim().to_string()),
+                }
+            }
+        }
         asks
     }
+}
+
+/// The contents of the string literals in C or C++, with those that follow each other joined.
+fn strings(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    // The literal that the next one may continue.
+    let mut open: Option<String> = None;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let raw = rest.strip_prefix("R\"").and_then(|r| r.split_once('(')).filter(|(mark, _)| mark.len() <= 16);
+        if let Some((mark, inside)) = raw {
+            let end = format!("){mark}\"");
+            let (inside, after) = inside.split_once(end.as_str()).unwrap_or((inside, ""));
+            open.get_or_insert_default().push_str(inside);
+            rest = after;
+        } else if c == '"' || (c == '\'' && !text[..text.len() - rest.len()].ends_with(|c: char| c.is_ascii_digit())) {
+            // A quote after a digit separates it from others.
+            let mut inside = String::new();
+            let mut chars = rest[1..].char_indices();
+            let mut end = rest.len();
+            while let Some((at, next)) = chars.next() {
+                match next {
+                    '\\' => match chars.next() {
+                        Some((_, 'n')) => inside.push('\n'),
+                        Some((_, 't')) => inside.push('\t'),
+                        Some((_, '\n')) | None => {}
+                        Some((_, other)) => inside.push(other),
+                    },
+                    _ if next == c || next == '\n' => {
+                        end = at + 2;
+                        break;
+                    }
+                    _ => inside.push(next),
+                }
+            }
+            if c == '"' {
+                open.get_or_insert_default().push_str(&inside);
+            } else {
+                found.extend(open.take());
+            }
+            rest = &rest[end..];
+        } else if rest.starts_with("//") {
+            rest = rest.find('\n').map_or("", |at| &rest[at..]);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            if !c.is_whitespace() {
+                found.extend(open.take());
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    found.extend(open);
+    found
+}
+
+/// Whether a line of `text` imports `module`.
+pub fn imports(text: &str, module: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("export").map_or(line, str::trim_start);
+        let name = line.strip_prefix("import").map(str::trim_start).and_then(|rest| rest.strip_prefix(module));
+        name.is_some_and(|rest| rest.trim_start().starts_with(';'))
+    })
 }
 
 /// The files named by the `.include` and `.incbin` directives in `text`.
@@ -370,26 +492,36 @@ struct Module {
 }
 
 /// Whether a source belongs to a named module, as its interface, a partition or an implementation. Told from the
-/// first words of the source, since it decides flags the scan itself needs.
+/// first words of the source, since it decides flags the scan itself needs. They cannot be inside an `#if`.
 pub fn is_module_unit(text: &str) -> bool {
     let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
     let word = |rest: &str| rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len());
-    rest = skip_blank(rest);
+    let mut depth = 0;
+    rest = skip_blank(rest, &mut depth);
+    if depth > 0 {
+        return false;
+    }
     if rest[..word(rest)] == *"export" {
-        rest = skip_blank(&rest["export".len()..]);
+        rest = skip_blank(&rest["export".len()..], &mut depth);
     }
     if rest[..word(rest)] != *"module" {
         return false;
     }
-    rest = skip_blank(&rest["module".len()..]);
+    rest = skip_blank(&rest["module".len()..], &mut depth);
     rest.starts_with(|c: char| c == ';' || c == '_' || c.is_alphabetic())
 }
 
-/// Skips spaces, comments and preprocessor lines.
-fn skip_blank(mut rest: &str) -> &str {
+/// Skips spaces, comments and preprocessor lines. Counts in `depth` how many conditionals it is in then.
+fn skip_blank<'a>(mut rest: &'a str, depth: &mut usize) -> &'a str {
     loop {
         rest = rest.trim_start();
         if rest.starts_with("//") || rest.starts_with('#') {
+            let directive = rest.strip_prefix('#').map_or("", str::trim_start);
+            if directive.starts_with("if") {
+                *depth += 1;
+            } else if directive.starts_with("endif") {
+                *depth = depth.saturating_sub(1);
+            }
             // To the end of the line, or of the lines a backslash joins to it.
             loop {
                 let Some((line, more)) = rest.split_once('\n') else { return "" };
@@ -698,5 +830,20 @@ mod tests {
         f.put("w/robin.toml", "[toolchain.t]\nroot = \"../old\"\n");
         let e = f.scan("a.cpp", &[]).unwrap_err().to_string();
         assert!(e.contains("clang version 22.0.0") && e.contains("23.1") && e.contains("toolchain `t`"), "{e}");
+    }
+
+    #[test]
+    fn a_module_unit_starts_outside_of_conditionals() {
+        for text in [
+            "export module a;",
+            "// x\nmodule;\n#if A\nint x;\n#endif\nexport module a;",
+            "#if A\n#define B\n#endif\nmodule a;",
+        ] {
+            assert!(is_module_unit(text), "{text}");
+        }
+        // Clang refuses these, whether the condition holds or not.
+        for text in ["#if 0\nexport module a;\n#endif\nint x;", "#if A\nint x;\n#else\nmodule b;\n#endif", "int x;"] {
+            assert!(!is_module_unit(text), "{text}");
+        }
     }
 }

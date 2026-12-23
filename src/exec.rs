@@ -6,9 +6,9 @@ use crate::graph::{self, Action, Node, Wanted};
 use crate::manifest::Workspace;
 use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
-use crate::scan::{Scan, Scanner, is_module_unit, parse_depfile};
+use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
 use crate::toolchain::{self, Toolchain};
-use crate::{Error, Result, fail, std_provider};
+use crate::{Error, Result, fail, std_provider, tidy};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -42,6 +42,9 @@ pub struct Report {
     pub ran: Vec<Ran>,
     pub failures: Vec<String>,
     pub ms: u64,
+    /// Where the executables are, by build and name. No other build changes them there.
+    #[serde(skip)]
+    pub programs: BTreeMap<(String, String), String>,
 }
 
 /// An action that was run rather than taken from the cache.
@@ -82,6 +85,8 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         shown: Mutex::default(),
         flag_files: Mutex::default(),
         search_folders: Mutex::default(),
+        programs: Mutex::default(),
+        placed: Mutex::default(),
     };
     let mut done = runner.build(&requests);
     if runner.lost.load(Ordering::Relaxed) {
@@ -93,12 +98,19 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
     let _ = std::fs::remove_dir_all(ws.root.join(&runner.scratch));
     let (units, failures) = done?;
     saved?;
+    if failures.is_empty() {
+        let has_target = |name: &str| !ws.whole || ws.libraries.contains_key(name);
+        let placed = runner.placed.into_inner().unwrap();
+        tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), has_target);
+        tidy::sweep(&ws.root);
+    }
     Ok(Report {
         units,
         failures,
         scans: runner.scans.into_inner(),
         ran: runner.ran.into_inner().unwrap(),
         ms: begun.elapsed().as_millis() as u64,
+        programs: runner.programs.into_inner().unwrap(),
     })
 }
 
@@ -126,6 +138,9 @@ struct Runner<'a> {
     flag_files: Mutex<HashMap<String, Option<String>>>,
     /// The folders clang searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
+    programs: Mutex<BTreeMap<(String, String), String>>,
+    /// What this run put in each build's folder of outputs, or found there.
+    placed: Mutex<BTreeMap<String, tidy::Placed>>,
 }
 
 /// One build, ready to run.
@@ -350,6 +365,8 @@ impl Runner<'_> {
                 let known = || if distrusted { None } else { scanner.known(key, &args) };
                 Ok(match self.once(key, &["scan", source], SMALL, known, run)? {
                     Turn::Done(scan) => {
+                        // It may be scanned for several sets of flags, and say the same each time.
+                        self.show(Hash::of_bytes(scan.said.as_bytes()), &format!("scan {source}"), &scan.said);
                         *found[i].lock().unwrap() = Some(scan);
                         Turn::Done(())
                     }
@@ -363,10 +380,13 @@ impl Runner<'_> {
                 None => Ok(found.into_iter().map(|scan| scan.into_inner().unwrap().expect("it was scanned")).collect()),
             }
         };
-        let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)?;
+        let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)
+            .map_err(|e| self.name_importer(e))?;
         let build = resolved.build.clone();
         let links = nodes.iter().any(|n| n.action == Action::Link);
-        let linker = links.then(|| toolchain::linker(&resolved.toolchain, &self.ws.root, &self.files)).transpose()?;
+        let linker = links
+            .then(|| toolchain::linker(&resolved.toolchain, &self.ws.root, &self.files, self.cache))
+            .transpose()?;
         Ok(Planned { build, toolchain, common, nodes, linker, resolved, wanted: request.targets.clone() })
     }
 
@@ -389,12 +409,34 @@ impl Runner<'_> {
                 let aside = self.ws.root.join(&self.scratch).join(self.cache.scratch_name());
                 crate::cache::write_whole(&path, text.as_bytes(), &aside)?;
             }
+            tidy::used(&path);
             // The sources are named from the root. It comes last, so that it hides no header.
             let mut unit = Unit { source, ..batch[0].clone() };
             unit.local_flags.push("-I.".into());
             alone.push(unit);
         }
         Ok(alone)
+    }
+
+    /// If `e` says that a batch imports something, says it of the source in it that does.
+    fn name_importer(&self, e: Error) -> Error {
+        let Some((batch, rest)) = e.0.split_once(" imports `").filter(|(source, _)| source.starts_with(".robin/gen/"))
+        else {
+            return e;
+        };
+        let read = |path: &str| std::fs::read_to_string(self.ws.root.join(path)).unwrap_or_default();
+        let list = read(batch);
+        let all: Vec<&str> = list.lines().filter_map(|l| l.strip_prefix("#include \"")?.strip_suffix('"')).collect();
+        if all.is_empty() {
+            return e;
+        }
+        let module = rest.split('`').next().unwrap_or_default();
+        let mut named: Vec<&str> = all.iter().filter(|s| imports(&read(s), module)).copied().collect();
+        if named.is_empty() {
+            // It is in a header.
+            named = all;
+        }
+        Error(format!("{} imports `{rest}", named.join(" or ")))
     }
 
     /// All that a compile or scan of `source` is given but the source itself, the BMIs and the outputs.
@@ -651,10 +693,18 @@ impl Runner<'_> {
 
     fn place(&self, blob: Hash, path: &str) -> Result<()> {
         if self.files.hash(path).is_ok_and(|there| there == blob) {
+            tidy::used(&self.ws.root.join(path));
             return Ok(());
         }
         self.files.forget(path);
         self.copy_out(blob, &self.ws.root.join(path))
+    }
+
+    /// The path of an output of `target`, which goes on record.
+    fn output(&self, build: &str, file: &str, target: &str) -> String {
+        let mut placed = self.placed.lock().unwrap();
+        placed.entry(build.into()).or_default().insert(file.into(), target.into());
+        format!(".robin/out/{build}/{file}")
     }
 
     fn copy_out(&self, blob: Hash, to: &Path) -> Result<()> {
@@ -712,7 +762,8 @@ impl Runner<'_> {
         };
         // One that is only linked into something wanted stays in the cache.
         if plan.wanted.is_empty() || plan.wanted.contains(&node.subject) {
-            self.place(archive, &format!(".robin/out/{}/lib{}.a", plan.build, node.subject))?;
+            let name = &node.subject;
+            self.place(archive, &self.output(&plan.build, &format!("lib{name}.a"), name))?;
         }
         Ok(Turn::Done(Made { archive: Some(archive), ..Made::default() }))
     }

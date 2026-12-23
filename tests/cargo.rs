@@ -127,3 +127,26 @@ fn settings_of_the_wrong_kind_are_refused() {
     s.edit("prog/robin.toml", "deps =", "features = [\"x\"]\ndeps =");
     assert!(stderr(&s.try_build(&["debug:prog"])).contains("executable `prog`: `features`"));
 }
+
+#[test]
+fn cargo_is_given_the_memory_it_used_before() {
+    let s = counter();
+    s.build(&["debug:counter"]);
+    let kept = std::fs::read_dir(s.cache.join("v1/stats")).unwrap().count();
+    assert_eq!(kept, 1);
+}
+
+/// They share its folder, so only one can work at a time.
+#[test]
+fn two_builds_of_one_feature_set_take_turns() {
+    let first = counter();
+    for round in 0..3 {
+        first.edit("rust/src/lib.rs", "pub extern", &format!("/* {round} */ pub extern"));
+        std::thread::scope(|scope| {
+            scope.spawn(|| first.build(&["debug:counter"]));
+            scope.spawn(|| first.build(&["release:counter"]));
+        });
+        let outputs = first.outputs();
+        assert!(outputs["debug/libcounter.a"] == outputs["release/libcounter.a"]);
+    }
+}

@@ -125,3 +125,16 @@ fn other_languages_stay_out() {
     assert_eq!(members(&s)[0], "many__low.c.o");
     assert_eq!(batches(&s).len(), 3);
 }
+
+#[test]
+fn an_import_error_names_the_real_source() {
+    let s = many();
+    s.put("many/b.cpp", "import text;\nint b() { return length(\"four\"); }\n");
+    let said = stderr(&s.try_build(&["debug:many"]));
+    assert!(said.contains("many/b.cpp imports `text`") && !said.contains("unity"), "{said}");
+    // If only a header has it, any of them may be meant.
+    s.put("many/b.cpp", "#include \"text.h\"\nint b() { return 1; }\n");
+    s.put("many/text.h", "import nothing;\n");
+    let said = stderr(&s.try_build(&["debug:many"]));
+    assert!(said.contains("many/c.cpp or many/b.cpp imports `nothing`"), "{said}");
+}

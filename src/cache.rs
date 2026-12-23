@@ -94,8 +94,12 @@ impl Cache {
             let _ = std::fs::remove_file(stored);
             return Ok(false);
         }
-        write_whole(dst, &bytes, &scratch.join(self.scratch_name()))?;
-        Ok(true)
+        let done = write_whole(dst, &bytes, &scratch.join(self.scratch_name()));
+        // On Windows, another build that has just put it there may have it open.
+        if done.is_err() && std::fs::read(dst).is_ok_and(|b| Hash::of_bytes(&b) == blob) {
+            return Ok(true);
+        }
+        done.map(|()| true)
     }
 
     /// Like `has`, but reads the contents to be sure, and removes a damaged copy.
@@ -198,7 +202,7 @@ pub fn write_whole(path: &Path, bytes: &[u8], aside: &Path) -> Result<()> {
 }
 
 /// Renames over `to`. Windows refuses while another process has `to` open, so there it tries for a while.
-fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
     // Access denied, sharing violation, lock violation.
     let in_use = |e: &std::io::Error| cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33));
     let mut tries = 0;
@@ -285,6 +289,26 @@ mod tests {
         write_whole(&out, b"new", &f.dir.path().join("aside")).unwrap();
         reader.join().unwrap();
         assert_eq!(fs::read(&out).unwrap(), b"new");
+    }
+
+    /// Another build can be placing the same file, and have it open once it is there.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_someone_else_put_there_will_do() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = fixture();
+        let blob = f.cache.put_file(&f.dir.path().join("in")).unwrap();
+        let out = f.dir.path().join("out");
+        fs::write(&out, "old").unwrap();
+        const FILE_SHARE_READ: u32 = 1;
+        let mut open = fs::File::options().write(true).share_mode(FILE_SHARE_READ).open(&out).unwrap();
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::io::Write::write_all(&mut open, b"contents").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        });
+        assert!(f.cache.copy_out(blob, &out, f.dir.path()).unwrap());
+        other.join().unwrap();
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod rules;
 pub mod scan;
 pub mod std_provider;
 pub mod test;
+pub mod tidy;
 pub mod toolchain;
 
 /// A failure, worded for the person running the build.

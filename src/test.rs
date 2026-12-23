@@ -59,7 +59,14 @@ struct Ran {
 }
 
 /// Runs the tests of `build`, whose programs are built. True if all of them passed.
-pub fn run(root: &Path, build: &str, tests: &Tests, options: &Options, junit: Option<&Path>) -> Result<bool> {
+pub fn run(
+    root: &Path,
+    build: &str,
+    tests: &Tests,
+    programs: &BTreeMap<(String, String), String>,
+    options: &Options,
+    junit: Option<&Path>,
+) -> Result<bool> {
     let begun = Instant::now();
     let cache = Cache::open(&options.cache)?;
     let budget = Budget::new(&cache, options.limits);
@@ -77,7 +84,7 @@ pub fn run(root: &Path, build: &str, tests: &Tests, options: &Options, junit: Op
         let output = scratch.join(i.to_string());
         let failed = |e| Error(format!("cannot keep what test {name} says: {e}"));
         let file = std::fs::File::create(&output).map_err(failed)?;
-        let program = Path::new(".robin/out").join(build).join(&test.run);
+        let program = programs[&(build.to_string(), test.run.clone())].clone().into();
         let (args, env) = (test.args.clone(), test.env.clone());
         let cmd = Cmd { program, args, cwd: root.into(), env, long: Long::Direct };
         if options.verbose {

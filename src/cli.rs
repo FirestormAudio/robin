@@ -99,6 +99,10 @@ pub fn main() -> ExitCode {
         Ok(false) => ExitCode::from(1),
         Err((e, code)) => {
             eprintln!("error: {e}");
+            let (Command::Build(BuildArgs { common, .. }) | Command::Test(TestArgs { common, .. })) = &command;
+            if let Some(root) = manifest::around(&common.directory).filter(|_| code == 2) {
+                eprintln!("{} looks like the workspace; run robin there, or with -C", root.display());
+            }
             ExitCode::from(code)
         }
     }
@@ -120,7 +124,8 @@ fn build(args: &BuildArgs) -> Outcome<bool> {
     let ws = load(&args.common, targets)?;
     let requests = requests(args, &ws).map_err(mistake)?;
     let options = options(&args.common, args.keep_going).map_err(mistake)?;
-    run(&args.common, &ws, requests, &options).map_err(failure)
+    let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
+    Ok(report.failures.is_empty())
 }
 
 fn test(args: &TestArgs) -> Outcome<bool> {
@@ -135,10 +140,11 @@ fn test(args: &TestArgs) -> Outcome<bool> {
     let programs: BTreeSet<String> = tests.values().map(|t| t.run.clone()).collect();
     let request = Request { resolved, targets: programs.into_iter().collect() };
     let options = options(&args.common, false).map_err(mistake)?;
-    if !run(&args.common, &ws, vec![request], &options).map_err(failure)? {
+    let report = run(&args.common, &ws, vec![request], &options).map_err(failure)?;
+    if !report.failures.is_empty() {
         return Ok(false);
     }
-    test::run(&ws.root, &args.build, &tests, &options, args.junit.as_deref()).map_err(failure)
+    test::run(&ws.root, &args.build, &tests, &report.programs, &options, args.junit.as_deref()).map_err(failure)
 }
 
 fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
@@ -220,7 +226,7 @@ fn options(args: &CommonArgs, keep_going: bool) -> Result<Options> {
     })
 }
 
-fn run(args: &CommonArgs, ws: &manifest::Workspace, requests: Vec<Request>, options: &Options) -> Result<bool> {
+fn run(args: &CommonArgs, ws: &manifest::Workspace, requests: Vec<Request>, options: &Options) -> Result<exec::Report> {
     let report = exec::build(ws, requests, options)?;
     for failure in &report.failures {
         eprintln!("{failure}\n");
@@ -235,7 +241,7 @@ fn run(args: &CommonArgs, ws: &manifest::Workspace, requests: Vec<Request>, opti
     } else {
         eprintln!("failed after {seconds:.2} s: {} errors", report.failures.len());
     }
-    Ok(report.failures.is_empty())
+    Ok(report)
 }
 
 fn cache_folder() -> Result<PathBuf> {

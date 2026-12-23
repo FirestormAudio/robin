@@ -578,6 +578,9 @@ flags = ["-second"]
         for f in ["a.cpp", "b.cpp", "c.cpp"] {
             std::fs::write(dir.path().join(f), "").unwrap();
         }
+        for folder in ["inc", "sys"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
         resolve(&load(dir.path())?, name, &BTreeMap::new())
     }
 

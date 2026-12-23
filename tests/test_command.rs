@@ -31,6 +31,12 @@ int main(int argc, char** argv) {
 		std::fputs("said on stderr\n", stderr);
 		return 3;
 	}
+	if (what == "break") {
+		// As a build that finishes meanwhile might.
+		std::filesystem::remove(".robin/out/debug/tester");
+		std::ofstream(".robin/out/debug/tester").put('x');
+		return 0;
+	}
 	if (what == "crash") {
 		std::raise(SIGSEGV);
 	}
@@ -141,6 +147,12 @@ fn a_failed_build_runs_no_tests() {
     s.put("checks/main.cpp", "int main() { return nonsense; }\n");
     let said = fails(&s, &["debug"]);
     assert!(said.contains("nonsense") && !said.contains("tests"), "{said}");
+}
+
+#[test]
+fn a_build_meanwhile_does_not_change_what_is_tested() {
+    let s = space(&(test("break") + &test("pass")));
+    passes(&s, &["debug", "-j", "1"]);
 }
 
 #[test]

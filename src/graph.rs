@@ -455,6 +455,7 @@ mod tests {
 
     fn scan(provides: &str, imports: &str) -> Scan {
         Scan {
+            said: String::new(),
             deps: vec![],
             provides: (!provides.is_empty()).then(|| provides.replace('/', ":")),
             requires: imports.split(',').filter(|i| !i.is_empty()).map(|i| i.replace('/', ":")).collect(),

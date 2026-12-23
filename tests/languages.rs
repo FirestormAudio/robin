@@ -105,3 +105,38 @@ fn unknown_kind_of_source_is_an_error() {
     let out = s.try_build(&["debug:low"]);
     assert!(stderr(&out).contains("low/low.f90") && out.status.code() == Some(1), "{}", stderr(&out));
 }
+
+#[test]
+fn files_that_inline_assembly_reads_count() {
+    let s = space(&[
+        (
+            "a.cpp",
+            "#include \"table.h\"\nasm(\".data\\n\" /* here */ \"a_data: .incbin \\\"low/a.bin\\\"\\n\");\nint a;\n",
+        ),
+        ("b.c", "__asm__(\".data; b_data: .incbin \\\"b.bin\\\"\");\nint b;\n"),
+        ("c.cpp", "// asm: .incbin \"low/a.bin\"\nint c;\n"),
+    ]);
+    s.edit("low/robin.toml", "defines", "include_dirs = [\"parts\"]\ndefines");
+    s.put("low/table.h", "asm(R\"(.data\n.incbin \"low/h.bin\"\n)\");\n");
+    for file in ["low/a.bin", "low/parts/b.bin", "low/h.bin"] {
+        s.put(file, "1");
+    }
+    s.build(&["debug:low"]);
+    for (file, user) in [("low/a.bin", "a.cpp"), ("low/parts/b.bin", "b.c"), ("low/h.bin", "a.cpp")] {
+        s.put(file, "2");
+        assert_eq!(s.build(&["debug:low"]).list(), ["archive low".to_string(), format!("compile low/{user}")]);
+    }
+}
+
+#[test]
+fn a_file_named_by_a_macro_in_inline_assembly_is_warned_of() {
+    let text = "#define FILE \"low/a.bin\"\nasm(\".data\\n.incbin \\\"\" FILE \"\\\"\\n\");\nint a;\n";
+    let s = space(&[("a.cpp", text)]);
+    s.put("low/a.bin", "1");
+    // Every build says so, not only the one that scans.
+    for _ in 0..2 {
+        let out = s.try_build(&["debug:low"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stderr(&out).contains("low/a.cpp") && stderr(&out).contains(".incbin"), "{}", stderr(&out));
+    }
+}

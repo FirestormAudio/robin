@@ -94,7 +94,8 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
         None => {}
         // Only a Mac has one, so a manifest can ask for it whatever the system.
         Some("xcrun") if !cfg!(target_os = "macos") => {}
-        Some("xcrun") => base_flags.extend(["-isysroot".to_string(), mac_sdk(&ws.root)?]),
+        Some("xcrun") => base_flags
+            .extend(["-isysroot".to_string(), xcrun(&["--sdk", "macosx", "--show-sdk-path"], &ws.root, cache)?]),
         Some(path) => base_flags.push(format!("--sysroot={}", folder(path)?)),
     }
     for flag in &spec.flags {
@@ -163,9 +164,9 @@ fn libraries(folder: &Path, programs: &[PathBuf]) -> Vec<PathBuf> {
 
 /// The linker for a toolchain's programs, and what stands for its contents. A Mac's own is the one that knows its
 /// systems best.
-pub fn linker(name: &str, root: &Path, files: &Files) -> Result<(String, Hash)> {
+pub fn linker(name: &str, root: &Path, files: &Files, cache: &Cache) -> Result<(String, Hash)> {
     let path = if cfg!(target_os = "macos") {
-        xcrun(&["--find", "ld"], root)?
+        xcrun(&["--find", "ld"], root, cache)?
     } else {
         format!("{}/bin/ld.lld{}", link(name, "root"), std::env::consts::EXE_SUFFIX)
     };
@@ -182,12 +183,33 @@ pub fn linker(name: &str, root: &Path, files: &Files) -> Result<(String, Hash)> 
     Ok((path, Hash::of(&id.iter().map(|h| h.as_bytes()).collect::<Vec<_>>())))
 }
 
-fn mac_sdk(cwd: &Path) -> Result<String> {
-    xcrun(&["--sdk", "macosx", "--show-sdk-path"], cwd)
+/// What stands for the Xcode in use and its version, if that can be told without asking it.
+fn xcode(chosen: Option<&Path>) -> Option<Hash> {
+    let chosen = match chosen {
+        Some(chosen) => chosen.to_path_buf(),
+        None => std::fs::read_link("/var/db/xcode_select_link").ok()?,
+    };
+    // An update puts another SDK there. The second is for the command line tools alone.
+    let folders = ["Platforms/MacOSX.platform/Developer/SDKs", "SDKs"];
+    let modified = |folder| std::fs::metadata(chosen.join(folder)).and_then(|about| about.modified()).ok();
+    let modified = folders.into_iter().find_map(modified)?;
+    Some(Hash::of(&[b"xcode", text(&chosen).ok()?.as_bytes(), format!("{modified:?}").as_bytes()]))
 }
 
-/// Asks where something of Xcode's is.
-fn xcrun(question: &[&str], cwd: &Path) -> Result<String> {
+/// Asks where something of Xcode's is. Starting `xcrun` takes long, so the answer is kept for the next build.
+fn xcrun(question: &[&str], cwd: &Path, cache: &Cache) -> Result<String> {
+    let chosen = std::env::var_os("DEVELOPER_DIR").map(PathBuf::from);
+    let Some(id) = xcode(chosen.as_deref()) else { return ask_xcrun(question, cwd) };
+    let key = Hash::of(&[b"xcrun 1", id.to_string().as_bytes(), question.join(" ").as_bytes()]);
+    if let Some(path) = cache.get::<String>(Kind::Actions, key).filter(|path| Path::new(path).exists()) {
+        return Ok(path);
+    }
+    let path = ask_xcrun(question, cwd)?;
+    cache.put(Kind::Actions, key, &path)?;
+    Ok(path)
+}
+
+fn ask_xcrun(question: &[&str], cwd: &Path) -> Result<String> {
     let args = question.iter().map(|a| a.to_string()).collect();
     let mut env = std::collections::BTreeMap::new();
     env.extend(std::env::var("DEVELOPER_DIR").ok().map(|dir| ("DEVELOPER_DIR".to_string(), dir)));
@@ -274,5 +296,17 @@ mod tests {
             std::os::unix::fs::symlink("libLLVM.so.22.1", at("libLLVM-22.so")).unwrap();
             assert_eq!(names("static").len(), 4, "a link is not another library");
         }
+    }
+
+    #[test]
+    fn an_updated_xcode_is_another() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(xcode(Some(dir.path())), None);
+        std::fs::create_dir(dir.path().join("SDKs")).unwrap();
+        let first = xcode(Some(dir.path()));
+        assert!(first.is_some() && first == xcode(Some(dir.path())));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::create_dir(dir.path().join("SDKs/MacOSX99.sdk")).unwrap();
+        assert_ne!(first, xcode(Some(dir.path())));
     }
 }

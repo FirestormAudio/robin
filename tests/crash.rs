@@ -182,6 +182,20 @@ fn keep_going_finishes_unrelated_work() {
     assert_eq!(s.build(&["debug"]).list(), ["archive app", "compile app/other.cpp"]);
 }
 
+/// It is easy to start a build in one of the workspace's folders.
+#[test]
+fn a_folder_inside_the_workspace_is_pointed_out() {
+    let s = Space::small();
+    let mut inside = Space::empty();
+    inside.root = s.root.join("app");
+    let out = inside.try_build(&["debug"]);
+    assert_eq!(out.status.code(), Some(2));
+    let root = s.root.canonicalize().unwrap();
+    let name = root.file_name().unwrap().to_str().unwrap();
+    assert!(stderr(&out).contains(&format!("{name} looks like the workspace")), "{}", stderr(&out));
+    assert!(!stderr(&s.try_build(&["nonsense"])).contains("looks like"));
+}
+
 #[cfg(unix)]
 #[test]
 fn ctrl_c_exits_promptly_and_leaves_no_children() {

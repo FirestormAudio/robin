@@ -10,12 +10,17 @@ impl Runner<'_> {
         cargo.features.iter().chain(&cargo.target).for_each(|part| variant.add(part));
         let folder = format!(".robin/cargo/{name}-{}", &variant.finish().to_string()[..8]);
         let root = &self.ws.root;
+        // What its largest process took when it last had work to do.
+        let stat = Hash::of(&[b"cargo", folder.as_bytes()]);
+        let last = self.cache.get::<u64>(Kind::Stats, stat);
         // Nobody else may replace the library before it is copied.
         let whole = root.join(&folder).display().to_string();
         let Some(_claim) = self.claims.try_claim(Hash::of(&[b"cargo", whole.as_bytes()]))? else {
             return Ok(Turn::Claimed);
         };
-        let Some(_slot) = self.budget.try_take(LARGE)? else { return Ok(Turn::Full) };
+        let Some(_slot) = self.budget.try_take(last.map_or(LARGE, |peak| peak + peak / 10))? else {
+            return Ok(Turn::Full);
+        };
         // More cores if there are any to spare, but no more than half of them.
         let mut more = Vec::new();
         while more.len() + 1 < self.budget.cores() / 2 {
@@ -68,13 +73,18 @@ impl Runner<'_> {
         };
         if worked {
             self.note("cargo", node);
+            if last != Some(done.peak_bytes) {
+                let _ = self.cache.put(Kind::Stats, stat, &done.peak_bytes);
+            }
         }
         // It may hold the paths of this checkout, so it is not kept in the cache, only beside the other link inputs.
         let made = files::normal(&within(root, &library));
         let hash = self.files.hash(&made)?;
-        self.copy_local(&made, hash, &format!(".robin/link/{hash}.a"))?;
+        let input = format!(".robin/link/{hash}.a");
+        self.copy_local(&made, hash, &input)?;
+        tidy::used(&root.join(&input));
         if plan.wanted.is_empty() || plan.wanted.contains(name) {
-            self.copy_local(&made, hash, &format!(".robin/out/{}/lib{name}.a", plan.build))?;
+            self.copy_local(&made, hash, &self.output(&plan.build, &format!("lib{name}.a"), name))?;
         }
         Ok(Turn::Done(Made { archive: Some(hash), ..Made::default() }))
     }
@@ -91,7 +101,9 @@ impl Runner<'_> {
         let target = root.join(to);
         std::fs::create_dir_all(target.parent().expect("it is in a folder")).map_err(failed)?;
         self.files.forget(to);
-        std::fs::rename(&aside, &target).map_err(failed)
+        let done = crate::cache::replace(&aside, &target).map_err(failed);
+        // On Windows, another build that has just put it there may have it open.
+        if done.is_err() && self.files.hash(to).is_ok_and(|there| there == hash) { Ok(()) } else { done }
     }
 }
 

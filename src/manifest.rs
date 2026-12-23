@@ -26,6 +26,8 @@ pub struct Workspace {
     pub tests: Map<Test>,
     pub commands: Map<Command>,
     pub libraries: Map<Library>,
+    /// Whether all of it was loaded, rather than what some targets need.
+    pub whole: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -342,7 +344,7 @@ pub fn load_with(
             parse(&file, &text, &NESTED)?
         };
         instances.extend(made_by_rules.into_iter().map(|i| (dir.clone(), file.clone(), i)));
-        manifests.push(Manifest { dir: dir.clone(), file, text, targets, tree: 0, from: None });
+        manifests.push(Manifest { dir: dir.clone(), file, text: Some(text), targets, tree: 0, from: None });
     }
     // Without rule files there is no need to start the interpreter.
     let mut rules = if top.rules.is_empty() { None } else { Some(Rules::load(&root, &top.rules)?) };
@@ -363,7 +365,7 @@ pub fn load_with(
             let dir = fetch::folder(name);
             described.insert(
                 name.clone(),
-                Manifest { dir, file: file.clone(), text, targets, tree: 0, from: Some(name.clone()) },
+                Manifest { dir, file: file.clone(), text: Some(text), targets, tree: 0, from: Some(name.clone()) },
             );
         }
     }
@@ -390,7 +392,7 @@ pub fn load_with(
                     parse_other(&file, &text, &NESTED)?
                 };
                 let from = Some(name.clone());
-                manifests.push(Manifest { dir: dir.clone(), file, text, targets, tree: number, from });
+                manifests.push(Manifest { dir: dir.clone(), file, text: Some(text), targets, tree: number, from });
             }
         }
         trees.push(tree);
@@ -427,7 +429,7 @@ pub fn load_with(
                 fail!("test `{name}` is declared in both {} and {file}", other.file);
             }
         }
-        texts.insert(file, text);
+        texts.extend(text.map(|text| (file, text)));
     }
     // Nothing wanted needs what was not fetched, but other targets still name it.
     let absent = || {
@@ -458,6 +460,7 @@ pub fn load_with(
     }
     let mut ws = Workspace {
         root,
+        whole: wanted.is_none(),
         toolchains: top.toolchain,
         platforms: top.platform,
         profiles: top.profile,
@@ -472,7 +475,7 @@ pub fn load_with(
     };
     ws.check_names()?;
     for (name, mut settings) in top.preset {
-        let place = Place { file: NAME, dir: "", what: format!("preset `{name}`"), text: &texts[NAME] };
+        let place = Place { file: NAME, dir: "", what: format!("preset `{name}`"), text: texts.get(NAME) };
         ws.finish(&trees[0], &place, &mut settings)?;
         ws.presets.insert(name, settings);
     }
@@ -481,7 +484,7 @@ pub fn load_with(
             file: &library.file,
             dir: &library.dir,
             what: format!("{} `{name}`", library.kind),
-            text: &texts[&library.file],
+            text: texts.get(&library.file),
         };
         ws.finish(&trees[tree], &place, &mut library.settings)?;
         let settings = &library.settings;
@@ -525,6 +528,19 @@ pub fn open(root: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+/// The workspace that the folder `dir` seems to be a part of, if it is not one itself.
+pub fn around(dir: &Path) -> Option<PathBuf> {
+    let has_toolchain = |dir: &Path| {
+        let text = std::fs::read_to_string(dir.join(NAME)).unwrap_or_default();
+        text.parse::<toml::Table>().is_ok_and(|table| table.contains_key("toolchain"))
+    };
+    let dir = plain(std::fs::canonicalize(dir).ok()?);
+    if has_toolchain(&dir) {
+        return None;
+    }
+    dir.ancestors().skip(1).find(|dir| has_toolchain(dir)).map(PathBuf::from)
+}
+
 fn read(root: &Path, file: &str) -> Result<String> {
     std::fs::read_to_string(root.join(file)).map_err(|e| Error(format!("{file}: {e}")))
 }
@@ -533,7 +549,8 @@ fn read(root: &Path, file: &str) -> Result<String> {
 struct Manifest {
     dir: String,
     file: String,
-    text: String,
+    /// None if a rule made it, so that no file has its lines.
+    text: Option<String>,
     targets: NestedFile,
     /// Which of the trees its patterns search.
     tree: usize,
@@ -647,11 +664,13 @@ impl RootFile {
                 let aside = path.with_added_extension(std::process::id().to_string());
                 crate::cache::write_whole(&path, text.as_bytes(), &aside).map_err(at)?;
             }
+            crate::tidy::used(&path);
         }
         let text = toml::to_string(&made.targets).map_err(|e| at(Error(e.to_string())))?;
         let targets = toml::from_str(&text).map_err(|e| at(Error(e.message().to_string())))?;
         // Its paths are from the root, whatever folder the robin.toml is in.
-        Ok(Manifest { dir: String::new(), file: format!("{file} ({what})"), text, targets, tree: 0, from: None })
+        let file = format!("{file} ({what})");
+        Ok(Manifest { dir: String::new(), file, text: None, targets, tree: 0, from: None })
     }
 
     /// An attribute's value as its rule gets it, with paths from the root.
@@ -850,7 +869,7 @@ struct Place<'a> {
     file: &'a str,
     dir: &'a str,
     what: String,
-    text: &'a str,
+    text: Option<&'a String>,
 }
 
 impl Place<'_> {
@@ -875,7 +894,8 @@ impl Workspace {
         finish_paths(tree, place, settings)?;
         let mut when = Vec::new();
         for (name, block) in std::mem::take(&mut settings.raw_when) {
-            let at = format!("{}:{}: {}: when.{name}", place.file, line(place.text, block.span().start), place.what);
+            let line = place.text.map_or(String::new(), |text| format!(":{}", line(text, block.span().start)));
+            let at = format!("{}{line}: {}: when.{name}", place.file, place.what);
             let typed = |table: toml::Table| -> Result<Settings> {
                 let mut inner: Settings = table.try_into().map_err(|e: toml::de::Error| {
                     let message = e.message().to_string();
@@ -1047,6 +1067,10 @@ fn finish_paths(tree: &Tree, place: &Place, settings: &mut Settings) -> Result<(
     ] {
         for path in list {
             *path = inside(place.dir, path).map_err(|e| place.error(e))?;
+            // Clang says nothing of a folder that is not there. What `{…}` stands for is only known later.
+            if !path.contains('{') && !tree.root.join(&*path).is_dir() {
+                return Err(place.error(format!("there is no folder `{path}` to include from")));
+            }
         }
     }
     let files = std::mem::take(&mut settings.files);

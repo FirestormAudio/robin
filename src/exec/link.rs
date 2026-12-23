@@ -4,6 +4,9 @@ use super::*;
 /// How often to link again because a file the linker read was being written.
 const TRIES: usize = 5;
 
+/// How old Apple's linker finds its inputs, whatever the checkout.
+const LINKED: Duration = Duration::from_secs(1_000_000_000);
+
 impl Runner<'_> {
     /// Links `node`'s inputs, in their order, into an executable.
     pub(super) fn link(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
@@ -38,11 +41,13 @@ impl Runner<'_> {
         args.iter().for_each(|a| key.add(a));
         let key = self.with_flag_files(key.finish(), &flags)?;
         let what = format!("link {name}");
+        // Apple's debugger finds the debug information in them, whoever linked the program.
+        if cfg!(target_os = "macos") {
+            self.place_inputs(&objects)?;
+        }
         let known = || self.recorded(key, &what);
         let run = || {
-            for (blob, path) in &objects {
-                self.place(*blob, path)?;
-            }
+            self.place_inputs(&objects)?;
             let mut tries = 0;
             let (made, peak) = loop {
                 match self.run_link(plan, name, &args)? {
@@ -63,8 +68,26 @@ impl Runner<'_> {
             Turn::Claimed => return Ok(Turn::Claimed),
             Turn::Full => return Ok(Turn::Full),
         };
-        self.place_program(made.outputs[0].1, &format!(".robin/out/{}/{name}", plan.build))?;
+        self.place_program(plan, name, made.outputs[0].1)?;
         Ok(Turn::Done(Made::default()))
+    }
+
+    fn place_inputs(&self, objects: &[(Hash, String)]) -> Result<()> {
+        for (blob, path) in objects {
+            self.place(*blob, path)?;
+            // Apple's linker writes down how old they are, and its debugger wants them to stay so.
+            if cfg!(target_os = "macos") {
+                let file = self.ws.root.join(path);
+                let linked = SystemTime::UNIX_EPOCH + LINKED;
+                let failed = |e| Error(format!("cannot set the time of {path}: {e}"));
+                if std::fs::metadata(&file).and_then(|about| about.modified()).map_err(failed)? != linked {
+                    let file = std::fs::File::options().write(true).open(&file).map_err(failed)?;
+                    file.set_modified(linked).map_err(failed)?;
+                    self.files.forget(path);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// None if a file it read changed at the time.
@@ -114,9 +137,28 @@ impl Runner<'_> {
         Ok(Some((Generated { deps, outputs, said }, done.peak_bytes)))
     }
 
-    fn place_program(&self, blob: Hash, path: &str) -> Result<()> {
-        self.place(blob, path)?;
-        files::make_executable(&self.ws.root.join(path))
+    /// Puts a program where its contents name the folder, so that a build meanwhile does not change what a test runs,
+    /// and in the folder of outputs, as the same file if the disk can do that.
+    fn place_program(&self, plan: &Planned, name: &str, blob: Hash) -> Result<()> {
+        let root = &self.ws.root;
+        let own = format!(".robin/run/{}/{name}", &blob.to_string()[..16]);
+        self.place(blob, &own)?;
+        files::make_executable(&root.join(&own))?;
+        self.programs.lock().unwrap().insert((plan.build.clone(), name.into()), own.clone());
+
+        let path = self.output(&plan.build, name, name);
+        if !self.files.hash(&path).is_ok_and(|there| there == blob) {
+            self.files.forget(&path);
+            let to = root.join(&path);
+            let aside = root.join(&self.scratch).join(self.cache.scratch_name());
+            let linked = std::fs::create_dir_all(to.parent().expect("it is in a folder"))
+                .and_then(|()| std::fs::hard_link(root.join(&own), &aside))
+                .and_then(|()| crate::cache::replace(&aside, &to));
+            if linked.is_err() {
+                self.copy_out(blob, &to)?;
+            }
+        }
+        files::make_executable(&root.join(path))
     }
 }
 
