@@ -1,0 +1,181 @@
+//! Links executables.
+use super::*;
+
+/// How often to link again because a file the linker read was being written.
+const TRIES: usize = 5;
+
+/// How old Apple's linker finds its inputs, whatever the checkout.
+const LINKED: Duration = Duration::from_secs(1_000_000_000);
+
+impl Runner<'_> {
+    /// Links `node`'s inputs, in their order, into an executable.
+    pub(super) fn link(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
+        let name = &node.subject;
+        let (linker, linker_id) = plan.linker.as_ref().expect("found if anything is linked");
+        // Named by their contents, so that no other build changes them, and the same in every checkout.
+        let mut objects = Vec::new();
+        for input in inputs {
+            let (blob, ending) = match (input.archive, input.object) {
+                (Some(archive), _) => (archive, "a"),
+                (None, object) => (object.expect("a link's inputs are objects and archives"), "o"),
+            };
+            objects.push((blob, format!(".robin/link/{blob}.{ending}")));
+        }
+        let program = plan.resolved.library(name);
+        let parts: Vec<_> = std::iter::once(program).chain(plan.resolved.linked(name)).collect();
+
+        let mut args = plan.toolchain.base_flags.clone();
+        args.extend(plan.resolved.platform_flags.iter().cloned());
+        // Those are for compiling, and a link has no use for many of them.
+        args.extend(["-Wno-unused-command-line-argument".to_string(), format!("--ld-path={linker}")]);
+        args.extend(plan.resolved.link_flags.iter().cloned());
+        args.extend(parts.iter().flat_map(|p| &p.link_flags).cloned());
+        let flags = args.clone();
+        args.extend(objects.iter().map(|(_, path)| path.clone()));
+        args.extend(parts.iter().flat_map(|p| &p.system_libs).map(|l| format!("-l{l}")));
+
+        let mut key = Key::new("link 1");
+        key.add(plan.toolchain.id);
+        key.add(linker_id);
+        key.add(name);
+        args.iter().for_each(|a| key.add(a));
+        let key = self.with_flag_files(key.finish(), &flags)?;
+        let what = format!("link {name}");
+        // Apple's debugger finds the debug information in them, whoever linked the program.
+        if cfg!(target_os = "macos") {
+            self.place_inputs(&objects)?;
+        }
+        let known = || self.recorded(key, &what);
+        let run = || {
+            self.place_inputs(&objects)?;
+            let mut tries = 0;
+            let (made, peak) = loop {
+                match self.run_link(plan, name, &args)? {
+                    Some(done) => break done,
+                    None if tries == TRIES => fail!("{what}: the files it reads keep changing; build again"),
+                    None => tries += 1,
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            };
+            self.check_unchanged(self.flag_files(&flags).iter())?;
+            self.show(key, &what, &made.said);
+            self.record(key, made.clone())?;
+            self.note("link", node);
+            Ok((made, peak))
+        };
+        let made = match self.once(key, &["link", name], LARGE, known, run)? {
+            Turn::Done(made) => made,
+            Turn::Claimed => return Ok(Turn::Claimed),
+            Turn::Full => return Ok(Turn::Full),
+        };
+        self.place_program(plan, name, made.outputs[0].1)?;
+        Ok(Turn::Done(Made::default()))
+    }
+
+    fn place_inputs(&self, objects: &[(Hash, String)]) -> Result<()> {
+        for (blob, path) in objects {
+            self.place(*blob, path)?;
+            // Apple's linker writes down how old they are, and its debugger wants them to stay so.
+            if cfg!(target_os = "macos") {
+                let file = self.ws.root.join(path);
+                let linked = SystemTime::UNIX_EPOCH + LINKED;
+                let failed = |e| Error(format!("cannot set the time of {path}: {e}"));
+                if std::fs::metadata(&file).and_then(|about| about.modified()).map_err(failed)? != linked {
+                    let file = std::fs::File::options().write(true).open(&file).map_err(failed)?;
+                    file.set_modified(linked).map_err(failed)?;
+                    self.files.forget(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// None if a file it read changed at the time.
+    fn run_link(&self, plan: &Planned, name: &str, args: &[String]) -> Result<Option<(Generated, u64)>> {
+        let root = &self.ws.root;
+        let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
+        let (out, list) = (format!("{aside}.out"), format!("{aside}.d"));
+        let mut args = args.to_vec();
+        if cfg!(target_os = "macos") {
+            // The debug information names the objects, which should not depend on the checkout.
+            args.extend([format!("-Wl,-dependency_info,{list}"), "-Wl,-oso_prefix,.".into()]);
+        } else {
+            args.push(format!("-Wl,--dependency-file={list}"));
+        }
+        args.extend(["-o".to_string(), out.clone()]);
+        let start = SystemTime::now();
+        let program = plan.toolchain.clang.clone();
+        let cmd = Cmd { program, args, cwd: root.clone(), env: Default::default(), long: Long::File };
+        let (done, said) = self.run(&cmd, &format!("link {name}"))?;
+
+        let listed =
+            std::fs::read(root.join(&list)).map_err(|e| Error(format!("the link of {name} listed no files: {e}")))?;
+        let read = if cfg!(target_os = "macos") {
+            parse_dependency_info(&listed)
+        } else {
+            parse_depfile(&String::from_utf8_lossy(&listed))
+        };
+        let mut deps: Vec<(String, Hash)> = Vec::new();
+        for path in read {
+            let path = files::normal(&within(root, &path));
+            // The key has Robin's own inputs already.
+            if path.starts_with(".robin/link/") || path.starts_with(".robin/tmp/") || !root.join(&path).is_file() {
+                continue;
+            }
+            let Some(hash) = self.files.hash_read(&path, start)? else {
+                self.check_unchanged([&path].into_iter().filter(|p| self.files.is_known(p)))?;
+                return Ok(None);
+            };
+            deps.push((path, hash));
+        }
+        deps.sort();
+        deps.dedup();
+        let outputs = vec![(name.to_string(), self.cache.put_file(&root.join(&out))?)];
+        for file in [out, list] {
+            let _ = std::fs::remove_file(root.join(file));
+        }
+        Ok(Some((Generated { deps, outputs, said }, done.peak_bytes)))
+    }
+
+    /// Puts a program where its contents name the folder, so that a build meanwhile does not change what a test runs,
+    /// and in the folder of outputs, as the same file if the disk can do that.
+    fn place_program(&self, plan: &Planned, name: &str, blob: Hash) -> Result<()> {
+        let root = &self.ws.root;
+        let own = format!(".robin/run/{}/{name}", &blob.to_string()[..16]);
+        self.place(blob, &own)?;
+        files::make_executable(&root.join(&own))?;
+        self.programs.lock().unwrap().insert((plan.build.clone(), name.into()), own.clone());
+
+        let path = self.output(&plan.build, name, name);
+        if !self.files.hash(&path).is_ok_and(|there| there == blob) {
+            self.files.forget(&path);
+            let to = root.join(&path);
+            let aside = root.join(&self.scratch).join(self.cache.scratch_name());
+            let linked = std::fs::create_dir_all(to.parent().expect("it is in a folder"))
+                .and_then(|()| std::fs::hard_link(root.join(&own), &aside))
+                .and_then(|()| crate::cache::replace(&aside, &to));
+            if linked.is_err() {
+                self.copy_out(blob, &to)?;
+            }
+        }
+        files::make_executable(&root.join(path))
+    }
+}
+
+/// The files Apple's linker says it read. Each record is a byte that tells its kind, a path and a zero.
+fn parse_dependency_info(bytes: &[u8]) -> Vec<String> {
+    const READ: u8 = 0x10;
+    let records = bytes.split(|b| *b == 0).filter_map(|record| record.split_first());
+    records.filter(|(kind, _)| **kind == READ).map(|(_, path)| String::from_utf8_lossy(path).into_owned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_dependency_info() {
+        let text = b"\x00ld-1200\0\x10/usr/lib/a.dylib\0\x11/none/b.dylib\0\x10m.o\0\x40out\0";
+        assert_eq!(parse_dependency_info(text), ["/usr/lib/a.dylib", "m.o"]);
+    }
+}

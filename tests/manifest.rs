@@ -102,9 +102,9 @@ fn duplicate_target_names_both_files() {
 
 #[test]
 fn unsupported_kinds_say_so() {
-    let dir = workspace(&[("a/robin.toml", "[test.x]\nsources = [\"x.cpp\"]\n")]);
+    let dir = workspace(&[("a/robin.toml", "[plugin.x]\nsources = [\"x.cpp\"]\n")]);
     let e = error(&dir);
-    assert!(e.contains("`test` targets are not supported"), "{e}");
+    assert!(e.contains("`plugin` targets are not supported"), "{e}");
 }
 
 #[test]

@@ -2,13 +2,17 @@ pub mod budget;
 pub mod cache;
 pub mod cli;
 pub mod exec;
+pub mod fetch;
 pub mod files;
 pub mod graph;
 pub mod manifest;
 pub mod process;
 pub mod resolve;
+pub mod rules;
 pub mod scan;
 pub mod std_provider;
+pub mod test;
+pub mod tidy;
 pub mod toolchain;
 
 /// A failure, worded for the person running the build.

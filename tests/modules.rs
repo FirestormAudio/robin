@@ -205,12 +205,12 @@ fn a_target_builds_only_what_it_needs() {
 }
 
 #[test]
-fn c_sources_are_refused() {
+fn a_cxx_flag_on_c_says_where_it_belongs() {
     let s = Space::small();
-    s.put("app/x.c", "");
+    s.put("app/x.c", "int x;\n");
     s.edit("app/robin.toml", "\"other.cpp\"", "\"other.cpp\", \"x.c\"");
-    let out = s.try_build(&["debug"]);
-    assert!(stderr(&out).contains("app/x.c") && stderr(&out).contains("not supported"), "{}", stderr(&out));
+    let said = stderr(&s.try_build(&["debug"]));
+    assert!(said.contains("app/x.c") && said.contains("-std=c++23") && said.contains("cxx_flags"), "{said}");
 }
 
 #[test]
@@ -369,4 +369,32 @@ fn std_is_found_where_clang_does_not_look() {
     s.put("alone/a.cpp", "int a;\n");
     let out = s.command(&["debug:alone"]).env("ROBIN_TEST_LLVM", &tools).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn a_missing_include_folder_is_an_error() {
+    let build = |setting: &str, target: &str| {
+        let s = Space::small();
+        s.put("a/robin.toml", &format!("[library.a]\nsources = [\"a.cpp\"]\n{setting}\n"));
+        s.put("a/a.cpp", "int a;\n");
+        s.put("a/inc/a.h", "");
+        s.try_build(&[target])
+    };
+    for setting in [
+        "include_dirs = [\"inc\", \"icn\"]",
+        "public.system_include_dirs = [\"icn\"]",
+        "when.debug.include_dirs = [\"icn\"]",
+    ] {
+        let said = stderr(&build(setting, "debug:a"));
+        assert!(said.contains("a/robin.toml: library `a`: there is no folder `a/icn`"), "{said}");
+    }
+    // It may be there on another system, or for whoever wants that library.
+    for (setting, target) in [
+        ("when.release.system_include_dirs = [\"/nowhere/include\"]", "debug:a"),
+        ("system_include_dirs = [\"/nowhere/include\"]", "debug:app"),
+        ("include_dirs = [\"inc\"]", "debug:a"),
+    ] {
+        let out = build(setting, target);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
 }

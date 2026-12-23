@@ -1,0 +1,139 @@
+//! Executables. Robin only cross-compiles on Windows, so there is nothing to run there.
+#![cfg(unix)]
+mod common;
+use common::{Space, stderr};
+use std::process::Command;
+
+/// The fixture, with a program `hello` that uses its two libraries.
+fn hello() -> Space {
+    let s = Space::small();
+    s.put("hello/robin.toml", "[executable.hello]\nsources = [\"main.cpp\"]\ndeps = [\"app\"]\n");
+    s.put("hello/main.cpp", "import std;\nstd::string greet();\nint main() {\n\tstd::println(\"{}\", greet());\n}\n");
+    s
+}
+
+fn run(s: &Space, program: &str) -> String {
+    let out = Command::new(s.root.join(".robin/out").join(program)).output().unwrap();
+    assert!(out.status.success(), "{program}: {}", stderr(&out));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn links(s: &Space, args: &[&str]) -> Vec<String> {
+    s.build(args).list().into_iter().filter(|r| r.starts_with("link ")).collect()
+}
+
+#[test]
+fn hello_with_import_std_runs() {
+    let s = hello();
+    let list = s.build(&["debug:hello"]).list();
+    assert!(list.contains(&"link hello".into()) && list.contains(&"archive text".into()), "{list:?}");
+    assert_eq!(run(&s, "debug/hello"), "hello 5 true\n");
+    let again = s.build(&["debug:hello"]);
+    assert_eq!((again.list(), again.scans), (vec![], 0));
+    s.build(&["release"]);
+    assert_eq!(run(&s, "release/hello"), "hello 5 true\n");
+}
+
+/// `one` is found only if `two`, which needs it, comes first.
+fn chain(two: &str) -> Space {
+    let s = Space::small();
+    s.put("one/robin.toml", "[library.one]\nsources = [\"one.cpp\"]\npublic.include_dirs = [\"include\"]\n");
+    s.put("one/include/one.h", "int one();\n");
+    s.put("one/one.cpp", "#include \"one.h\"\nint one() { return 1; }\n");
+    s.put("two/robin.toml", &format!("[library.two]\nsources = [\"two.cpp\"]\n{two} = [\"one\"]\n"));
+    s.put("two/two.cpp", "int one();\nint two() { return one() + 1; }\n");
+    s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\nprivate_deps = [\"two\"]\n");
+    s.put("prog/main.cpp", "int two();\nint main() { return two() - 2; }\n");
+    s
+}
+
+#[test]
+fn archives_go_dependents_first() {
+    for kind in ["deps", "private_deps", "link_deps"] {
+        let s = chain(kind);
+        s.build(&["debug:prog"]);
+        run(&s, "debug/prog");
+    }
+}
+
+#[test]
+fn link_deps_do_not_give_headers() {
+    let s = chain("link_deps");
+    s.put("two/two.cpp", "#include \"one.h\"\nint two() { return one() + 1; }\n");
+    let out = s.try_build(&["debug:prog"]);
+    assert!(!out.status.success() && stderr(&out).contains("one.h"), "{}", stderr(&out));
+}
+
+#[test]
+fn compile_deps_are_not_linked() {
+    let s = chain("compile_deps");
+    let out = s.try_build(&["debug:prog"]);
+    assert!(!out.status.success() && stderr(&out).contains("one()"), "{}", stderr(&out));
+}
+
+#[test]
+fn only_a_changed_object_relinks() {
+    let s = chain("deps");
+    s.build(&["release:prog"]);
+    s.edit("one/one.cpp", "return 1;", "return 1; /* one */");
+    assert_eq!(s.build(&["release:prog"]).list(), ["compile one/one.cpp"]);
+    s.edit("one/one.cpp", "return 1;", "return 3;");
+    assert_eq!(s.build(&["release:prog"]).list(), ["archive one", "compile one/one.cpp", "link prog"]);
+    assert_eq!(Command::new(s.root.join(".robin/out/release/prog")).status().unwrap().code(), Some(2));
+}
+
+#[test]
+fn second_checkout_links_nothing() {
+    let first = hello();
+    let mut second = hello();
+    second.cache = first.cache.clone();
+    assert!(!first.build(&["debug"]).list().is_empty());
+    assert_eq!(second.build(&["debug"]).list(), Vec::<String>::new());
+    assert_eq!(first.outputs(), second.outputs());
+    assert_eq!(run(&second, "debug/hello"), "hello 5 true\n");
+}
+
+#[test]
+fn long_link_line_uses_a_response_file() {
+    let s = chain("deps");
+    let folders: Vec<String> = (0..400).map(|i| format!("\"-L{}{i}\"", "folder with a space/".repeat(5))).collect();
+    s.edit("prog/robin.toml", "private_deps", &format!("link_flags = [{}]\nprivate_deps", folders.join(", ")));
+    s.build(&["debug:prog"]);
+    run(&s, "debug/prog");
+}
+
+#[test]
+fn a_file_the_linker_finds_counts() {
+    let s = chain("deps");
+    // A library that no manifest lists, found through its folder.
+    let make = |value: &str| {
+        s.put("extra.c", &format!("int extra(void) {{ return {value}; }}\n"));
+        let at = |name: &str| s.root.join(name);
+        let ok = |c: &mut Command| assert!(c.status().unwrap().success());
+        ok(Command::new(common::llvm("clang++"))
+            .args(["-x", "c", "-c"])
+            .arg(at("extra.c"))
+            .arg("-o")
+            .arg(at("extra.o")));
+        ok(Command::new(common::llvm("llvm-ar")).arg("qcsD").arg(at(&format!("lib{value}.a"))).arg(at("extra.o")));
+        std::fs::create_dir_all(at("found")).unwrap();
+        std::fs::rename(at(&format!("lib{value}.a")), at("found/libextra.a")).unwrap();
+    };
+    make("0");
+    s.edit("two/robin.toml", "deps", "system_libs = [\"extra\"]\nlink_flags = [\"-Lfound\"]\ndeps");
+    s.put("two/two.cpp", "extern \"C\" int extra();\nint one();\nint two() { return one() + 1 + extra(); }\n");
+    assert_eq!(links(&s, &["debug:prog"]), ["link prog"]);
+    run(&s, "debug/prog");
+    assert_eq!(links(&s, &["debug:prog"]), Vec::<String>::new());
+    make("5");
+    assert_eq!(links(&s, &["debug:prog"]), ["link prog"]);
+    assert_eq!(Command::new(s.root.join(".robin/out/debug/prog")).status().unwrap().code(), Some(5));
+}
+
+#[test]
+fn nothing_can_depend_on_an_executable() {
+    let s = hello();
+    s.edit("app/robin.toml", "deps = [\"text\"]", "deps = [\"text\", \"hello\"]");
+    let out = s.try_build(&["debug"]);
+    assert!(out.status.code() == Some(2) && stderr(&out).contains("`hello`"), "{}", stderr(&out));
+}

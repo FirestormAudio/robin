@@ -31,12 +31,12 @@ def link(at, target):
         at.symlink_to(target)
 
 
-def stage(deluge, dest, toolchain=None, commit="HEAD"):
-    """What `commit` of `deluge` has of WANTED, with the files that tell Robin how to build it."""
+def stage(deluge, dest, toolchain=None, commit="HEAD", more=()):
+    """What `commit` of `deluge` has of WANTED and `more`, with the files that tell Robin how to build it."""
     deluge, dest = Path(deluge), Path(dest)
     dest.mkdir(parents=True)
     archive = subprocess.run(
-        ["git", "-C", str(deluge), "archive", commit, "--", *WANTED], capture_output=True, check=True
+        ["git", "-C", str(deluge), "archive", commit, "--", *WANTED, *more], capture_output=True, check=True
     ).stdout
     with tarfile.open(fileobj=io.BytesIO(archive)) as files:
         files.extractall(dest, filter="data")

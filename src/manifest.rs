@@ -1,11 +1,14 @@
 //! `robin.toml`: its types, and loading every one in a workspace.
-use crate::{Error, Result, fail, files};
+use crate::rules::{Call, Rule, Rules, Type};
+use crate::{Error, Result, fail, fetch, files};
 use globset::GlobBuilder;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use toml::Spanned;
+use toml::de::{DeTable, DeValue};
 
 type Map<T> = BTreeMap<String, T>;
 
@@ -18,8 +21,13 @@ pub struct Workspace {
     pub options: Map<Choice>,
     pub builds: Map<Build>,
     pub tools: Map<Tool>,
+    /// The names of the dependencies it can fetch.
+    pub fetches: BTreeSet<String>,
+    pub tests: Map<Test>,
     pub commands: Map<Command>,
     pub libraries: Map<Library>,
+    /// Whether all of it was loaded, rather than what some targets need.
+    pub whole: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -59,8 +67,16 @@ pub struct Platform {
     pub toolchain: String,
     #[serde(default)]
     pub flags: Vec<String>,
+    /// Flags that only C++ sources get.
+    #[serde(default)]
+    pub cxx_flags: Vec<String>,
+    /// Flags that only C sources get.
+    #[serde(default)]
+    pub c_flags: Vec<String>,
     #[serde(default)]
     pub defines: Vec<String>,
+    #[serde(default)]
+    pub link_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,8 +84,16 @@ pub struct Platform {
 pub struct Profile {
     #[serde(default)]
     pub flags: Vec<String>,
+    /// Flags that only C++ sources get.
+    #[serde(default)]
+    pub cxx_flags: Vec<String>,
+    /// Flags that only C sources get.
+    #[serde(default)]
+    pub c_flags: Vec<String>,
     #[serde(default)]
     pub defines: Vec<String>,
+    #[serde(default)]
+    pub link_flags: Vec<String>,
     /// What each intent means in this profile.
     #[serde(default)]
     pub speed: Vec<String>,
@@ -120,11 +144,65 @@ pub struct Command {
     pub depfile: Option<String>,
 }
 
+/// Code from elsewhere, pinned by its contents.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fetch {
+    /// A repository, and which commit of it.
+    pub git: Option<String>,
+    pub commit: Option<String>,
+    /// Whether to get the repository's submodules too.
+    #[serde(default)]
+    pub submodules: bool,
+    /// An archive, and its hash.
+    pub url: Option<String>,
+    pub sha256: Option<String>,
+    /// A file in the workspace that stands for the robin.toml it does not have.
+    pub manifest: Option<String>,
+}
+
+/// A run of an executable that shows whether something works.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Test {
+    /// The executable to run.
+    pub run: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Map<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// How many seconds it may take.
+    #[serde(default = "five_minutes")]
+    pub timeout: u64,
+    /// The robin.toml it came from, for messages.
+    #[serde(skip)]
+    pub file: String,
+}
+
+fn five_minutes() -> u64 {
+    300
+}
+
+/// What becomes of a target's objects.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Library,
+    Executable,
+    /// A static library that Cargo builds.
+    Cargo,
+}
+
 pub struct Library {
+    pub kind: Kind,
     /// The folder of its robin.toml, relative to the root; empty at the root.
     pub dir: String,
     /// The robin.toml it came from, for messages.
     pub file: String,
+    /// Whether it is a dependency's rather than the workspace's own.
+    pub fetched: bool,
     pub settings: Settings,
 }
 
@@ -144,13 +222,28 @@ pub struct Settings {
     pub use_: Vec<String>,
     pub sources: Vec<String>,
     pub flags: Vec<String>,
+    pub cxx_flags: Vec<String>,
+    pub c_flags: Vec<String>,
     pub defines: Vec<String>,
     pub include_dirs: Vec<String>,
     pub system_include_dirs: Vec<String>,
     pub deps: Vec<String>,
     pub private_deps: Vec<String>,
     pub compile_deps: Vec<String>,
+    /// Libraries it needs when linking only.
+    pub link_deps: Vec<String>,
+    /// Given to the link of every executable that this is part of.
+    pub link_flags: Vec<String>,
+    /// Libraries of the system's, without the `lib` and the ending.
+    pub system_libs: Vec<String>,
     pub optimize: Option<Intent>,
+    /// How many C++ sources to compile as one. 0 or 1 compiles each by itself.
+    pub unity: Option<usize>,
+    /// For Cargo's targets: which package, if it is not named like the target, and how to build it.
+    pub package: Option<String>,
+    pub profile: Option<String>,
+    pub features: Vec<String>,
+    pub target: Option<String>,
     pub public: Public,
     pub files: Map<FileSettings>,
     #[serde(rename = "when")]
@@ -196,8 +289,14 @@ struct RootFile {
     option: Map<Choice>,
     build: Map<Build>,
     tool: Map<Tool>,
+    fetch: Map<Fetch>,
+    /// The files that define rules.
+    rules: Vec<String>,
     command: Map<Command>,
     library: Map<Settings>,
+    executable: Map<Settings>,
+    cargo: Map<Settings>,
+    test: Map<Test>,
 }
 
 #[derive(Default, Deserialize)]
@@ -205,54 +304,163 @@ struct RootFile {
 struct NestedFile {
     command: Map<Command>,
     library: Map<Settings>,
+    executable: Map<Settings>,
+    cargo: Map<Settings>,
+    test: Map<Test>,
 }
 
 const NAME: &str = "robin.toml";
-const UNSUPPORTED: [&str; 6] = ["test", "executable", "plugin", "cargo", "fetch", "rule"];
+const UNSUPPORTED: &str = "plugin";
+/// The fields of `NestedFile`, and those a `RootFile` has besides.
+const NESTED: [&str; 5] = ["command", "library", "executable", "cargo", "test"];
+const ROOT: [&str; 9] = ["toolchain", "platform", "profile", "preset", "option", "build", "tool", "fetch", "rules"];
 
+/// Loads the workspace at `root`, without any dependencies it would fetch.
 pub fn load(root: &Path) -> Result<Workspace> {
-    let root = match std::fs::canonicalize(root) {
-        Ok(root) => plain(root),
-        Err(e) => fail!("cannot open {}: {e}", root.display()),
-    };
-    if !root.join(NAME).is_file() {
-        fail!("no {NAME} in {}", root.display());
+    load_with(root, None, &mut |name, _| fail!("`{name}` has not been fetched"))
+}
+
+/// Loads the workspace at `root`. `fetch` is called for each dependency that `wanted`, or all of the workspace's own
+/// targets, may use in any build, and has to put its files in place.
+pub fn load_with(
+    root: &Path,
+    wanted: Option<&BTreeSet<String>>,
+    fetch: &mut dyn FnMut(&str, &Fetch) -> Result<()>,
+) -> Result<Workspace> {
+    let root = open(root)?;
+    let mut trees = vec![Tree::new(&root, files::walk(&root)?)];
+    let mut top = RootFile::default();
+    let mut manifests = Vec::new();
+    let mut instances = Vec::new();
+    let everything: Vec<&str> = ROOT.into_iter().chain(NESTED).collect();
+    for dir in &trees[0].manifests {
+        let file = under(dir, NAME);
+        let text = read(&root, &file)?;
+        let (targets, made_by_rules) = if dir.is_empty() {
+            let (own, made_by_rules) = parse(&file, &text, &everything)?;
+            top = own;
+            (top.targets(), made_by_rules)
+        } else {
+            parse(&file, &text, &NESTED)?
+        };
+        instances.extend(made_by_rules.into_iter().map(|i| (dir.clone(), file.clone(), i)));
+        manifests.push(Manifest { dir: dir.clone(), file, text: Some(text), targets, tree: 0, from: None });
     }
-    let tree = Tree::new(&root, files::walk(&root)?);
+    // Without rule files there is no need to start the interpreter.
+    let mut rules = if top.rules.is_empty() { None } else { Some(Rules::load(&root, &top.rules)?) };
+    for (dir, file, instance) in instances {
+        let known = rules.as_mut().and_then(|r| Some((r.all.get(&instance.kind)?.clone(), r)));
+        let Some((rule, rules)) = known else {
+            fail!("{}", no_rule(&file, &instance));
+        };
+        manifests.push(top.made(&root, &trees[0], (&dir, &file), instance, rules, &rule)?);
+    }
+    // The manifests that say what is in a dependency can be read before it is there.
+    let mut described = BTreeMap::new();
+    for (name, spec) in &top.fetch {
+        spec.check().map_err(|e| Error(format!("{NAME}: fetch `{name}`: {e}")))?;
+        if let Some(file) = &spec.manifest {
+            let text = read(&root, file)?;
+            let targets = parse_other(file, &text, &NESTED)?;
+            let dir = fetch::folder(name);
+            described.insert(
+                name.clone(),
+                Manifest { dir, file: file.clone(), text: Some(text), targets, tree: 0, from: Some(name.clone()) },
+            );
+        }
+    }
+    let mut fetched = BTreeSet::new();
+    loop {
+        let used = top.used(&manifests, &described, wanted);
+        let Some(name) = used.into_iter().find(|name| !fetched.contains(name)) else { break };
+        fetch(&name, &top.fetch[&name])?;
+        let dir = fetch::folder(&name);
+        let files = files::walk(&root.join(&dir))?.into_iter().map(|f| format!("{dir}/{f}")).collect();
+        let mut tree = Tree::new(&root, files);
+        let number = trees.len();
+        if let Some(manifest) = described.remove(&name) {
+            tree.manifests = BTreeSet::from([dir]);
+            manifests.push(Manifest { tree: number, ..manifest });
+        } else {
+            for dir in &tree.manifests {
+                let file = under(dir, NAME);
+                let text = read(&root, &file)?;
+                // Of the settings in its root only the targets are of use here.
+                let targets = if *dir == fetch::folder(&name) {
+                    parse_other::<RootFile>(&file, &text, &everything)?.targets()
+                } else {
+                    parse_other(&file, &text, &NESTED)?
+                };
+                let from = Some(name.clone());
+                manifests.push(Manifest { dir: dir.clone(), file, text: Some(text), targets, tree: number, from });
+            }
+        }
+        trees.push(tree);
+        fetched.insert(name);
+    }
+
+    let mut owners: Map<String> = BTreeMap::new();
     let mut texts: Map<String> = BTreeMap::new();
-    let mut targets: Map<String> = BTreeMap::new();
     let mut libraries = BTreeMap::new();
     let mut commands = BTreeMap::new();
-    let mut top = RootFile::default();
-    for dir in &tree.manifests {
-        let file = under(dir, NAME);
-        let text = match std::fs::read_to_string(root.join(&file)) {
-            Ok(text) => text,
-            Err(e) => fail!("{file}: {e}"),
-        };
-        let nested = if dir.is_empty() {
-            top = parse(&file, &text)?;
-            NestedFile { command: std::mem::take(&mut top.command), library: std::mem::take(&mut top.library) }
-        } else {
-            parse(&file, &text)?
-        };
-        for name in nested.command.keys().chain(nested.library.keys()) {
-            if let Some(other) = targets.insert(name.clone(), file.clone()) {
+    let mut tests: Map<Test> = BTreeMap::new();
+    for manifest in manifests {
+        let Manifest { dir, file, text, targets, tree, from } = manifest;
+        let NestedFile { command, library, executable, cargo, test } = targets;
+        for name in command.keys().chain(library.keys()).chain(executable.keys()).chain(cargo.keys()) {
+            if let Some(other) = owners.insert(name.clone(), file.clone()) {
                 fail!("target `{name}` is declared in both {other} and {file}");
             }
         }
-        for (name, mut command) in nested.command {
+        for (name, mut command) in command {
             let at = |e: Error| Error(format!("{file}: command `{name}`: {e}"));
-            command.inputs = tree.expand(dir, &command.inputs).map_err(at)?;
+            command.inputs = trees[tree].expand(&dir, &command.inputs).map_err(at)?;
             commands.insert(name, command);
         }
-        for (name, settings) in nested.library {
-            libraries.insert(name, Library { dir: dir.clone(), file: file.clone(), settings });
+        for (kind, targets) in [(Kind::Library, library), (Kind::Executable, executable), (Kind::Cargo, cargo)] {
+            for (name, settings) in targets {
+                let library = Library { kind, dir: dir.clone(), file: file.clone(), fetched: from.is_some(), settings };
+                libraries.insert(name, (library, tree));
+            }
         }
-        texts.insert(file, text);
+        // A dependency's own tests are not ours to run.
+        for (name, test) in test.into_iter().filter(|_| from.is_none()) {
+            if let Some(other) = tests.insert(name.clone(), Test { file: file.clone(), ..test }) {
+                fail!("test `{name}` is declared in both {} and {file}", other.file);
+            }
+        }
+        texts.extend(text.map(|text| (file, text)));
+    }
+    // Nothing wanted needs what was not fetched, but other targets still name it.
+    let absent = || {
+        (
+            Library {
+                kind: Kind::Library,
+                dir: String::new(),
+                file: NAME.into(),
+                fetched: true,
+                settings: Settings::default(),
+            },
+            0,
+        )
+    };
+    let unseen = top.fetch.iter().any(|(name, spec)| spec.manifest.is_none() && !fetched.contains(name));
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+    for manifest in described.into_values() {
+        missing.extend(manifest.targets.library.into_keys());
+        commands.extend(manifest.targets.command);
+    }
+    if unseen {
+        let mut named = Mentions::default();
+        libraries.values().for_each(|(library, _)| named.settings(&library.settings));
+        missing.extend(named.deps.into_iter().map(String::from));
+    }
+    for name in missing {
+        libraries.entry(name).or_insert_with(absent);
     }
     let mut ws = Workspace {
         root,
+        whole: wanted.is_none(),
         toolchains: top.toolchain,
         platforms: top.platform,
         profiles: top.profile,
@@ -260,27 +468,337 @@ pub fn load(root: &Path) -> Result<Workspace> {
         options: top.option,
         builds: top.build,
         tools: top.tool,
+        fetches: top.fetch.into_keys().collect(),
+        tests,
         commands,
         libraries: BTreeMap::new(),
     };
     ws.check_names()?;
     for (name, mut settings) in top.preset {
-        let place = Place { file: NAME, dir: "", what: format!("preset `{name}`"), text: &texts[NAME] };
-        ws.finish(&tree, &place, &mut settings)?;
+        let place = Place { file: NAME, dir: "", what: format!("preset `{name}`"), text: texts.get(NAME) };
+        ws.finish(&trees[0], &place, &mut settings)?;
         ws.presets.insert(name, settings);
     }
-    for (name, mut library) in libraries {
+    for (name, (mut library, tree)) in libraries {
         let place = Place {
             file: &library.file,
             dir: &library.dir,
-            what: format!("library `{name}`"),
-            text: &texts[&library.file],
+            what: format!("{} `{name}`", library.kind),
+            text: texts.get(&library.file),
         };
-        ws.finish(&tree, &place, &mut library.settings)?;
+        ws.finish(&trees[tree], &place, &mut library.settings)?;
+        let settings = &library.settings;
+        for block in std::iter::once(settings).chain(settings.when.iter().map(|(_, s)| s)) {
+            if let Some(field) = block.misplaced(library.kind) {
+                return Err(place.error(format!("`{field}` means nothing here")));
+            }
+        }
         ws.libraries.insert(name, library);
     }
     ws.check_references()?;
+    if let Some(rules) = &rules {
+        ws.check_claims(rules, &trees[0].files)?;
+    }
     Ok(ws)
+}
+
+fn no_rule(file: &str, instance: &Instance) -> String {
+    let Instance { kind, line, .. } = instance;
+    format!("{file}:{line}: there is no rule `{kind}`, nor anything else of that name")
+}
+
+/// A dependency's manifest, which has no rules to use.
+fn parse_other<T: DeserializeOwned>(file: &str, text: &str, known: &[&str]) -> Result<T> {
+    let (own, instances) = parse(file, text, known)?;
+    match instances.first() {
+        Some(instance) => fail!("{}", no_rule(file, instance)),
+        None => Ok(own),
+    }
+}
+
+/// The real path of the workspace at `root`.
+pub fn open(root: &Path) -> Result<PathBuf> {
+    let root = match std::fs::canonicalize(root) {
+        Ok(root) => plain(root),
+        Err(e) => fail!("cannot open {}: {e}", root.display()),
+    };
+    if !root.join(NAME).is_file() {
+        fail!("no {NAME} in {}", root.display());
+    }
+    Ok(root)
+}
+
+/// The workspace that the folder `dir` seems to be a part of, if it is not one itself.
+pub fn around(dir: &Path) -> Option<PathBuf> {
+    let has_toolchain = |dir: &Path| {
+        let text = std::fs::read_to_string(dir.join(NAME)).unwrap_or_default();
+        text.parse::<toml::Table>().is_ok_and(|table| table.contains_key("toolchain"))
+    };
+    let dir = plain(std::fs::canonicalize(dir).ok()?);
+    if has_toolchain(&dir) {
+        return None;
+    }
+    dir.ancestors().skip(1).find(|dir| has_toolchain(dir)).map(PathBuf::from)
+}
+
+fn read(root: &Path, file: &str) -> Result<String> {
+    std::fs::read_to_string(root.join(file)).map_err(|e| Error(format!("{file}: {e}")))
+}
+
+/// One robin.toml, or a file that stands for a dependency's.
+struct Manifest {
+    dir: String,
+    file: String,
+    /// None if a rule made it, so that no file has its lines.
+    text: Option<String>,
+    targets: NestedFile,
+    /// Which of the trees its patterns search.
+    tree: usize,
+    /// The dependency it describes.
+    from: Option<String>,
+}
+
+/// What is written in a target: the libraries it lists, and all other text, where placeholders may be.
+#[derive(Default)]
+struct Mentions<'a> {
+    deps: Vec<&'a str>,
+    texts: Vec<&'a str>,
+    presets: Vec<&'a str>,
+}
+
+impl<'a> Mentions<'a> {
+    fn settings(&mut self, s: &'a Settings) {
+        self.presets.extend(s.use_.iter().map(|t| t.as_str()));
+        for deps in [&s.deps, &s.private_deps, &s.compile_deps, &s.link_deps] {
+            self.deps.extend(deps.iter().map(|t| t.as_str()));
+        }
+        let folders = [&s.include_dirs, &s.system_include_dirs, &s.public.include_dirs, &s.public.system_include_dirs];
+        let flags =
+            [&s.sources, &s.features, &s.flags, &s.cxx_flags, &s.c_flags, &s.defines, &s.public.defines, &s.link_flags];
+        for texts in folders.into_iter().chain(flags) {
+            self.texts.extend(texts.iter().map(|t| t.as_str()));
+        }
+        for file in s.files.values() {
+            self.texts.extend(file.flags.iter().chain(&file.defines).map(|t| t.as_str()));
+        }
+        // Not typed yet, so any text may be a library's name. One too many does little harm.
+        s.raw_when.values().for_each(|block| block.get_ref().values().for_each(|value| self.any(value)));
+    }
+
+    fn any(&mut self, value: &'a toml::Value) {
+        match value {
+            toml::Value::String(text) => {
+                self.deps.push(text);
+                self.texts.push(text);
+            }
+            toml::Value::Array(values) => values.iter().for_each(|v| self.any(v)),
+            toml::Value::Table(table) => table.values().for_each(|v| self.any(v)),
+            _ => {}
+        }
+    }
+}
+
+impl Settings {
+    /// The first setting given that a target of this kind has no use for.
+    fn misplaced(&self, kind: Kind) -> Option<&'static str> {
+        let cargo = [
+            ("package", self.package.is_some()),
+            ("profile", self.profile.is_some()),
+            ("features", !self.features.is_empty()),
+            ("target", self.target.is_some()),
+        ];
+        let sources = [
+            ("sources", !self.sources.is_empty()),
+            ("flags", !self.flags.is_empty()),
+            ("cxx_flags", !self.cxx_flags.is_empty()),
+            ("c_flags", !self.c_flags.is_empty()),
+            ("defines", !self.defines.is_empty()),
+            ("include_dirs", !self.include_dirs.is_empty()),
+            ("system_include_dirs", !self.system_include_dirs.is_empty()),
+            ("optimize", self.optimize.is_some()),
+            ("unity", self.unity.is_some()),
+            ("files", !self.files.is_empty()),
+        ];
+        let misplaced = if kind == Kind::Cargo { &sources[..] } else { &cargo[..] };
+        misplaced.iter().find(|(_, given)| *given).map(|(name, _)| *name)
+    }
+}
+
+impl RootFile {
+    /// Has `rule` make its targets, which it writes as a robin.toml in the root would.
+    fn made(
+        &self,
+        root: &Path,
+        tree: &Tree,
+        (dir, file): (&str, &str),
+        instance: Instance,
+        rules: &mut Rules,
+        rule: &Rule,
+    ) -> Result<Manifest> {
+        let Instance { kind, name, line, attributes } = instance;
+        let what = format!("{kind} `{name}`");
+        let mut values = serde_json::Map::new();
+        for (key, line, value) in attributes {
+            let wrong = |e: Error| Error(format!("{file}:{line}: {what}: {e}"));
+            let Some(attribute) = rule.attributes.get(&key) else {
+                let all = rule.attributes.keys().cloned().collect::<Vec<_>>().join(", ");
+                return Err(wrong(Error(format!("there is no attribute `{key}` (it has {all})"))));
+            };
+            values.insert(key.clone(), self.attribute(tree, dir, &key, attribute.kind, value).map_err(wrong)?);
+        }
+        for (key, attribute) in &rule.attributes {
+            match &attribute.default {
+                Some(default) if !values.contains_key(key) => drop(values.insert(key.clone(), default.clone())),
+                None if !values.contains_key(key) => fail!("{file}:{line}: {what}: it needs `{key}`"),
+                _ => {}
+            }
+        }
+        let is_option = |key: &String| rule.attributes[key].kind == Type::Option;
+        let options = values.keys().filter(|key| is_option(key)).cloned().collect();
+        let at = |e: Error| Error(format!("{file}: {what}: {e}"));
+        let call = Call { rule: kind, name, folder: dir.into(), attributes: values, options };
+        let made = rules.call(&call).map_err(at)?;
+        for (path, text) in made.files {
+            let path = root.join(path);
+            if !std::fs::read(&path).is_ok_and(|there| there == text.as_bytes()) {
+                let aside = path.with_added_extension(std::process::id().to_string());
+                crate::cache::write_whole(&path, text.as_bytes(), &aside).map_err(at)?;
+            }
+            crate::tidy::used(&path);
+        }
+        let text = toml::to_string(&made.targets).map_err(|e| at(Error(e.to_string())))?;
+        let targets = toml::from_str(&text).map_err(|e| at(Error(e.message().to_string())))?;
+        // Its paths are from the root, whatever folder the robin.toml is in.
+        let file = format!("{file} ({what})");
+        Ok(Manifest { dir: String::new(), file, text: None, targets, tree: 0, from: None })
+    }
+
+    /// An attribute's value as its rule gets it, with paths from the root.
+    fn attribute(&self, tree: &Tree, dir: &str, key: &str, kind: Type, value: toml::Value) -> Result<Json> {
+        let list = |value: toml::Value| -> Result<Vec<String>> {
+            value.try_into().map_err(|_| Error(format!("`{key}` must be a list of strings")))
+        };
+        let text = |value: toml::Value| -> Result<String> {
+            value.try_into().map_err(|_| Error(format!("`{key}` must be a string")))
+        };
+        Ok(match kind {
+            Type::Text => text(value)?.into(),
+            Type::List | Type::Targets => list(value)?.into(),
+            Type::Folders => list(value)?.iter().map(|f| inside(dir, f)).collect::<Result<Vec<_>>>()?.into(),
+            Type::Sources => tree.expand(dir, &list(value)?)?.into(),
+            Type::Source => {
+                let files = tree.expand(dir, &[text(value)?])?;
+                match <[String; 1]>::try_from(files) {
+                    Ok([file]) => file.into(),
+                    Err(files) => fail!("`{key}` must be one file, not {}", files.len()),
+                }
+            }
+            Type::Option => {
+                let name = text(value)?;
+                let Some(option) = self.option.get(&name) else { fail!("there is no option `{name}`") };
+                serde_json::json!({ "name": name, "values": option.values })
+            }
+        })
+    }
+
+    fn targets(&mut self) -> NestedFile {
+        NestedFile {
+            command: std::mem::take(&mut self.command),
+            library: std::mem::take(&mut self.library),
+            executable: std::mem::take(&mut self.executable),
+            cargo: std::mem::take(&mut self.cargo),
+            test: std::mem::take(&mut self.test),
+        }
+    }
+
+    /// The dependencies that `wanted`, or all of the workspace's own targets, may use, as far as can be told from the
+    /// manifests there are.
+    fn used(
+        &self,
+        manifests: &[Manifest],
+        described: &Map<Manifest>,
+        wanted: Option<&BTreeSet<String>>,
+    ) -> BTreeSet<String> {
+        let mut targets: BTreeMap<&str, (&Manifest, &Settings)> = BTreeMap::new();
+        let mut commands: BTreeMap<&str, (&Manifest, &Command)> = BTreeMap::new();
+        for manifest in manifests.iter().chain(described.values()) {
+            let own =
+                manifest.targets.library.iter().chain(&manifest.targets.executable).chain(&manifest.targets.cargo);
+            targets.extend(own.map(|(name, settings)| (name.as_str(), (manifest, settings))));
+            commands.extend(manifest.targets.command.iter().map(|(name, c)| (name.as_str(), (manifest, c))));
+        }
+        let mut now = Mentions::default();
+        match wanted {
+            Some(names) => now.deps.extend(names.iter().map(|n| n.as_str())),
+            None => now.deps.extend(targets.iter().filter(|(_, (m, _))| m.from.is_none()).map(|(name, _)| *name)),
+        }
+        for platform in self.platform.values() {
+            let flags = [&platform.flags, &platform.cxx_flags, &platform.c_flags, &platform.defines];
+            now.texts.extend(flags.into_iter().chain([&platform.link_flags]).flatten().map(|t| t.as_str()));
+        }
+        for profile in self.profile.values() {
+            let flags = [&profile.flags, &profile.cxx_flags, &profile.c_flags, &profile.defines, &profile.speed];
+            let more = [&profile.size, &profile.debug, &profile.link_flags];
+            now.texts.extend(flags.into_iter().chain(more).flatten().map(|t| t.as_str()));
+        }
+        let std_commands = self.toolchain.values().filter_map(|t| t.std.as_ref()?.command.as_deref());
+        let mut names: Vec<&str> = std_commands.collect();
+
+        let mut used = BTreeSet::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut unknown = false;
+        loop {
+            if let Some(dep) = now.deps.pop() {
+                if seen.insert(dep) {
+                    match targets.get(dep) {
+                        Some((manifest, settings)) => {
+                            used.extend(manifest.from.clone());
+                            now.settings(settings);
+                        }
+                        None => unknown = true,
+                    }
+                }
+            } else if let Some(preset) = now.presets.pop() {
+                if let Some(settings) = self.preset.get(preset).filter(|_| seen.insert(preset)) {
+                    now.settings(settings);
+                }
+            } else if let Some(text) = now.texts.pop() {
+                names.extend(text.split('{').skip(1).filter_map(|rest| Some(rest.split_once('}')?.0)));
+            } else if let Some(name) = names.pop() {
+                if self.fetch.contains_key(name) {
+                    used.insert(name.to_string());
+                } else if let Some((manifest, command)) = commands.get(name).filter(|_| seen.insert(name)) {
+                    used.extend(manifest.from.clone());
+                    now.texts.extend(command.run.iter().chain(&command.inputs).map(|t| t.as_str()));
+                }
+            } else {
+                break;
+            }
+        }
+        if unknown {
+            // It may be in one that brings a manifest of its own.
+            used.extend(self.fetch.iter().filter(|(_, spec)| spec.manifest.is_none()).map(|(name, _)| name.clone()));
+        }
+        used
+    }
+}
+
+impl Fetch {
+    fn check(&self) -> Result<()> {
+        let hex = |text: &str, lengths: &[usize]| {
+            lengths.contains(&text.len()) && text.chars().all(|c| c.is_ascii_hexdigit())
+        };
+        match (&self.git, &self.commit, &self.url, &self.sha256) {
+            (Some(_), Some(commit), None, None) if hex(commit, &[40, 64]) => Ok(()),
+            (Some(_), Some(commit), None, None) => {
+                fail!("`{commit}` is not a full commit ID; the names of branches and tags can move")
+            }
+            (None, None, Some(_), Some(_)) if self.submodules => fail!("an archive has no `submodules`"),
+            (None, None, Some(_), Some(hash)) if hex(hash, &[64]) => Ok(()),
+            (None, None, Some(_), Some(hash)) => fail!("`{hash}` is not a SHA-256 hash, which has 64 hex digits"),
+            _ => fail!("it needs either `git` and `commit`, or `url` and `sha256`"),
+        }
+    }
 }
 
 /// Windows' canonical paths start with `\\?\`, which clang does not accept.
@@ -299,28 +817,74 @@ fn line(text: &str, at: usize) -> usize {
     text.as_bytes()[..at.min(text.len())].iter().filter(|b| **b == b'\n').count() + 1
 }
 
-fn parse<T: DeserializeOwned>(file: &str, text: &str) -> Result<T> {
+/// A table of a kind that only a rule can explain.
+struct Instance {
+    kind: String,
+    name: String,
+    line: usize,
+    /// Each attribute with its line.
+    attributes: Vec<(String, usize, toml::Value)>,
+}
+
+/// A manifest's own settings, and the targets in it that rules make.
+fn parse<T: DeserializeOwned>(file: &str, text: &str, known: &[&str]) -> Result<(T, Vec<Instance>)> {
     let located = |e: toml::de::Error| {
         let place = e.span().map_or(file.to_string(), |s| format!("{file}:{}", line(text, s.start)));
         Error(format!("{place}: {}", e.message()))
     };
-    let table: toml::Table = toml::from_str(text).map_err(located)?;
-    if let Some(kind) = UNSUPPORTED.iter().find(|kind| table.contains_key(**kind)) {
-        fail!("{file}: `{kind}` targets are not supported");
+    let mut table = DeTable::parse(text).map_err(located)?;
+    if table.get_ref().contains_key(UNSUPPORTED) {
+        fail!("{file}: `{UNSUPPORTED}` targets are not supported");
     }
-    toml::from_str(text).map_err(located)
+    let mut values: toml::Table = toml::from_str(text).map_err(located)?;
+    let other: Vec<_> = table.get_ref().keys().filter(|k| !known.contains(&&**k.get_ref())).cloned().collect();
+    let mut instances = Vec::new();
+    for kind in other {
+        let at = line(text, kind.span().start);
+        let kind = kind.into_inner().to_string();
+        let spans = table.get_mut().remove(kind.as_str()).map(|v| v.into_inner());
+        let (Some(DeValue::Table(spans)), Some(toml::Value::Table(mut values))) = (spans, values.remove(&kind)) else {
+            fail!("{file}:{at}: unknown field `{kind}`");
+        };
+        for (name, value) in spans {
+            let (line_of, name) = (line(text, name.span().start), name.into_inner().to_string());
+            let (DeValue::Table(spans), Some(toml::Value::Table(mut values))) =
+                (value.into_inner(), values.remove(&name))
+            else {
+                fail!("{file}:{line_of}: unknown field `{kind}`");
+            };
+            let attributes = spans
+                .into_iter()
+                .map(|(key, _)| (line(text, key.span().start), key.into_inner().to_string()))
+                .filter_map(|(at, key)| values.remove(&key).map(|value| (key, at, value)))
+                .collect();
+            instances.push(Instance { kind: kind.clone(), name, line: line_of, attributes });
+        }
+    }
+    let own = T::deserialize(toml::de::Deserializer::from(table)).map_err(located)?;
+    Ok((own, instances))
 }
 
 struct Place<'a> {
     file: &'a str,
     dir: &'a str,
     what: String,
-    text: &'a str,
+    text: Option<&'a String>,
 }
 
 impl Place<'_> {
     fn error(&self, message: impl std::fmt::Display) -> Error {
         Error(format!("{}: {}: {message}", self.file, self.what))
+    }
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Kind::Library => "library",
+            Kind::Executable => "executable",
+            Kind::Cargo => "cargo target",
+        })
     }
 }
 
@@ -330,7 +894,8 @@ impl Workspace {
         finish_paths(tree, place, settings)?;
         let mut when = Vec::new();
         for (name, block) in std::mem::take(&mut settings.raw_when) {
-            let at = format!("{}:{}: {}: when.{name}", place.file, line(place.text, block.span().start), place.what);
+            let line = place.text.map_or(String::new(), |text| format!(":{}", line(text, block.span().start)));
+            let at = format!("{}{line}: {}: when.{name}", place.file, place.what);
             let typed = |table: toml::Table| -> Result<Settings> {
                 let mut inner: Settings = table.try_into().map_err(|e: toml::de::Error| {
                     let message = e.message().to_string();
@@ -386,11 +951,34 @@ impl Workspace {
             ("build", self.builds.keys().collect()),
             ("option", self.options.keys().collect()),
         ];
+        for name in &self.fetches {
+            if self.options.contains_key(name) || self.commands.contains_key(name) || self.tools.contains_key(name) {
+                fail!(
+                    "{NAME}: fetch `{name}` has the name of an option, command or tool; `{{{name}}}` would be ambiguous"
+                );
+            }
+        }
         let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
         for (kind, names) in &kinds {
             for name in names {
                 if let Some(other) = seen.insert(name, kind) {
                     fail!("{NAME}: `{name}` is both a {other} and a {kind}; `when.{name}` would be ambiguous");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether some target has each file that a rule wants to see used.
+    fn check_claims(&self, rules: &Rules, files: &[String]) -> Result<()> {
+        let settings = self.libraries.values().map(|l| &l.settings);
+        let blocks = settings.flat_map(|s| std::iter::once(s).chain(s.when.iter().map(|(_, s)| s)));
+        let claimed: BTreeSet<&String> = blocks.flat_map(|s| &s.sources).collect();
+        for (name, rule) in &rules.all {
+            for pattern in &rule.must_be_claimed {
+                let matcher = glob(pattern).map_err(|e| Error(format!("rule `{name}`: {e}")))?;
+                if let Some(file) = files.iter().find(|f| matcher.is_match(f) && !claimed.contains(f)) {
+                    fail!("{file}: no target has this as a source, which rule `{name}` asks for");
                 }
             }
         }
@@ -419,9 +1007,17 @@ impl Workspace {
                 known(&self.commands, "command", command, NAME, &format!("toolchain `{name}`"))?;
             }
         }
+        for (name, test) in &self.tests {
+            if test.timeout == 0 {
+                fail!("{}: test `{name}`: `timeout` is a number of seconds above 0", test.file);
+            }
+            if !self.libraries.get(&test.run).is_some_and(|l| l.kind == Kind::Executable) {
+                fail!("{}: test `{name}`: there is no executable `{}`", test.file, test.run);
+            }
+        }
         let owners = self.presets.iter().map(|(n, s)| (NAME, format!("preset `{n}`"), s));
         let owners = owners.chain(self.libraries.iter().map(|(n, l)| {
-            let what = format!("library `{n}`");
+            let what = format!("{} `{n}`", l.kind);
             (l.file.as_str(), what, &l.settings)
         }));
         for (file, what, settings) in owners {
@@ -429,8 +1025,12 @@ impl Workspace {
                 known(&self.presets, "preset", preset, file, &what)?;
             }
             for block in std::iter::once(settings).chain(settings.when.iter().map(|(_, s)| s)) {
-                for dep in block.deps.iter().chain(&block.private_deps).chain(&block.compile_deps) {
+                let deps = block.deps.iter().chain(&block.private_deps);
+                for dep in deps.chain(&block.compile_deps).chain(&block.link_deps) {
                     known(&self.libraries, "library", dep, file, &what)?;
+                    if self.libraries[dep].kind == Kind::Executable {
+                        fail!("{file}: {what}: `{dep}` is an executable, which nothing can depend on");
+                    }
                 }
             }
         }

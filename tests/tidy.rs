@@ -1,0 +1,88 @@
+//! What Robin removes of its own once nobody needs it.
+mod common;
+use common::Space;
+use std::fs;
+use std::time::{Duration, SystemTime};
+
+fn age(s: &Space, path: &str, days: u64) {
+    let then = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+    let file = fs::File::options().write(true).open(s.root.join(path)).unwrap();
+    file.set_times(fs::FileTimes::new().set_accessed(then).set_modified(then)).unwrap();
+}
+
+#[test]
+fn working_files_nobody_used_for_long_are_removed() {
+    let s = Space::small();
+    s.edit("app/robin.toml", "[library.app]", "[library.app]\nunity = 2");
+    s.put("app/more.cpp", "int more;\n");
+    s.edit("app/robin.toml", "\"app.cpp\"", "\"app.cpp\", \"more.cpp\"");
+    s.build(&["debug"]);
+    let find = |folder: &str| {
+        let file = common::files(&s.root.join(folder)).pop().unwrap();
+        file.strip_prefix(&s.root).unwrap().to_str().unwrap().replace('\\', "/")
+    };
+    let batch = find(".robin/gen");
+    let old = [".robin/bmi/old.pcm", ".robin/link/old.a", ".robin/run/old/program", ".robin/gen/old/x.cpp"];
+    for path in old {
+        s.put(path, "x");
+        age(&s, path, 20);
+    }
+    s.put(".robin/bmi/recent.pcm", "x");
+    age(&s, ".robin/bmi/recent.pcm", 5);
+    age(&s, &batch, 20);
+    // It looks once a day.
+    s.build(&["debug"]);
+    assert!(old.iter().all(|path| s.root.join(path).exists()));
+    age(&s, ".robin/swept", 2);
+    s.build(&["debug"]);
+    for path in old {
+        assert!(!s.root.join(path).exists(), "{path}");
+    }
+    assert!(!s.root.join(".robin/gen/old").exists());
+    assert!(s.root.join(".robin/bmi/recent.pcm").exists() && s.root.join(&batch).exists());
+}
+
+#[test]
+fn outputs_of_removed_targets_go_too() {
+    let s = Space::small();
+    s.put("low/robin.toml", "[library.low]\nsources = [\"low.cpp\"]\n");
+    s.put("low/low.cpp", "int low;\n");
+    s.build(&["debug", "release"]);
+    s.put(".robin/out/debug/mine.txt", "x");
+    fs::remove_dir_all(s.root.join("low")).unwrap();
+    s.build(&["debug"]);
+    for build in ["debug", "release"] {
+        assert!(!s.root.join(format!(".robin/out/{build}/liblow.a")).exists(), "{build}");
+        assert!(s.root.join(format!(".robin/out/{build}/libapp.a")).exists(), "{build}");
+    }
+    // Robin did not make that.
+    assert!(s.root.join(".robin/out/debug/mine.txt").exists());
+    s.edit("robin.toml", "[build.release]", "[build.other]");
+    s.build(&["debug"]);
+    assert!(!s.root.join(".robin/out/release").exists());
+}
+
+/// Apple's debugger finds debug information in the files that were linked, and wants them to be as old as they were.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_from_the_cache_can_be_debugged() {
+    let first = Space::small();
+    first.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\n");
+    first.put("prog/main.cpp", "int main() { return 0; }\n");
+    let mut second = Space::small();
+    second.cache = first.cache.clone();
+    common::copy(&first.root.join("prog"), &second.root.join("prog"));
+    first.build(&["debug:prog"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(second.build(&["debug:prog"]).list(), Vec::<String>::new());
+    let tool = |args: &[&str]| {
+        let out = std::process::Command::new("xcrun").args(args).current_dir(&second.root).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &common::stderr(&out);
+        assert!(out.status.success(), "{said}");
+        said
+    };
+    let said = tool(&["dsymutil", ".robin/out/debug/prog", "-o", "prog.dSYM"]);
+    assert!(!said.contains("warning"), "{said}");
+    let found = tool(&["dwarfdump", "--name", "main", "prog.dSYM"]);
+    assert!(found.contains("DW_TAG_subprogram"), "{found}");
+}

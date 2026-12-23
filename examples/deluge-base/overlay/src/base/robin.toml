@@ -53,8 +53,7 @@ public.defines = ["DELUGE_CONTRACT_HOST=0"]
 [library.contract.when.sink.host]
 sources = ["contract/violation_host.cpp"]
 public.defines = ["DELUGE_CONTRACT_HOST=1"]
-# The renderer is a Rust library, which Robin does not build.
-defines = ["DELUGE_CONTRACT_RENDERER=0", "DELUGE_CONTRACT_STACKTRACE={stacktrace.index}"]
+defines = ["DELUGE_CONTRACT_RENDERER={renderer.index}", "DELUGE_CONTRACT_STACKTRACE={stacktrace.index}"]
 
 # Audits run wherever there is room for them.
 [library.contract.when.debug]

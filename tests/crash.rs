@@ -75,9 +75,9 @@ fn scratch(s: &Space) -> Vec<String> {
 
 #[test]
 fn next_run_clears_a_dead_runs_scratch() {
-    // Not every kill lands inside an action.
-    let killed = || Some(Space::small()).filter(|s| kill_at(s, 12, Duration::ZERO) && !scratch(s).is_empty());
-    let s = (0..50).find_map(|_| killed()).expect("no kill interrupted an action");
+    // Not every kill lands inside an action, and at some amounts of work none can: nothing runs between two builds.
+    let killed = |amount| Some(Space::small()).filter(|s| kill_at(s, amount, Duration::ZERO) && !scratch(s).is_empty());
+    let s = (8..24).cycle().take(48).find_map(killed).expect("no kill interrupted an action");
     s.build(&["debug"]);
     // A Mac cannot tie compilers to Robin, so a killed run's go on for a while, and may write as the next run tidies.
     let mut tries = if cfg!(target_os = "macos") { 40 } else { 0 };
@@ -87,6 +87,25 @@ fn next_run_clears_a_dead_runs_scratch() {
         tries -= 1;
     }
     assert_eq!(scratch(&s), [""; 0]);
+}
+
+#[test]
+fn a_run_that_goes_wrong_early_clears_scratch_too() {
+    let s = Space::small();
+    s.build(&["debug"]);
+    // As a process that no longer runs would have named it.
+    let left = s.root.join(".robin/tmp/1-1-0-5");
+    fs::create_dir_all(&left).unwrap();
+    // One that uses another cache may still be at it.
+    assert_eq!(s.try_build(&["nonsense"]).status.code(), Some(2));
+    assert!(left.exists());
+    // Windows opens no folders this way.
+    if cfg!(unix) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        fs::File::open(&left).unwrap().set_modified(old).unwrap();
+        assert_eq!(s.try_build(&["nonsense"]).status.code(), Some(2));
+        assert!(!left.exists());
+    }
 }
 
 #[test]
@@ -101,7 +120,10 @@ fn live_runs_scratch_is_left_alone() {
     }
     s.build(&["debug"]);
     assert!(ours.iter().all(|f| f.exists()));
+    // What it says of itself stays behind if it is killed.
+    let lease = s.cache.join("v1/leases").join(alive.lease());
     drop(alive);
+    fs::write(lease, "").unwrap();
     s.build(&["debug"]);
     assert!(!ours.iter().any(|f| f.exists()));
 }
@@ -171,6 +193,20 @@ fn keep_going_finishes_unrelated_work() {
     assert_eq!(s.build(&["debug"]).list(), ["archive app", "compile app/other.cpp"]);
 }
 
+/// It is easy to start a build in one of the workspace's folders.
+#[test]
+fn a_folder_inside_the_workspace_is_pointed_out() {
+    let s = Space::small();
+    let mut inside = Space::empty();
+    inside.root = s.root.join("app");
+    let out = inside.try_build(&["debug"]);
+    assert_eq!(out.status.code(), Some(2));
+    let root = s.root.canonicalize().unwrap();
+    let name = root.file_name().unwrap().to_str().unwrap();
+    assert!(stderr(&out).contains(&format!("{name} looks like the workspace")), "{}", stderr(&out));
+    assert!(!stderr(&s.try_build(&["nonsense"])).contains("looks like"));
+}
+
 #[cfg(unix)]
 #[test]
 fn ctrl_c_exits_promptly_and_leaves_no_children() {
@@ -186,9 +222,15 @@ fn ctrl_c_exits_promptly_and_leaves_no_children() {
     let status = child.wait().unwrap();
     assert!(pressed.elapsed() < Duration::from_secs(2), "{:?}", pressed.elapsed());
     assert_eq!(status.code(), Some(130));
-    std::thread::sleep(Duration::from_millis(50));
-    for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        assert_ne!(fs::read_link(process.path().join("cwd")).unwrap_or_default(), s.root);
+    // A killed process takes a moment to go, and longer on a busy machine.
+    let left = || {
+        let all = fs::read_dir("/proc").into_iter().flatten().flatten();
+        all.filter(|p| fs::read_link(p.path().join("cwd")).is_ok_and(|dir| dir == s.root)).count()
+    };
+    let killed = std::time::Instant::now();
+    while left() > 0 {
+        assert!(killed.elapsed() < Duration::from_secs(1), "{} still run", left());
+        std::thread::sleep(Duration::from_millis(10));
     }
     s.build(&["debug"]);
 }

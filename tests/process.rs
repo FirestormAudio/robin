@@ -1,5 +1,5 @@
 //! This program is both the tests and, with HELPER set, the child they run.
-use robin::process::{Cmd, Done, kill_all, run};
+use robin::process::{Cmd, Done, Long, kill_all, run};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -9,13 +9,16 @@ fn main() {
     if let Ok(role) = std::env::var("HELPER") {
         return helper(&role);
     }
-    let tests: [(&str, fn()); 7] = [
+    let tests: &[(&str, fn())] = &[
         ("environment_is_cleared", environment_is_cleared),
         ("failure_is_reported", failure_is_reported),
         ("missing_program_is_named", missing_program_is_named),
         ("peak_memory_is_measured", peak_memory_is_measured),
         ("long_arguments_survive_a_response_file", long_arguments_survive_a_response_file),
+        ("only_programs_that_read_response_files_get_one", only_programs_that_read_response_files_get_one),
         ("large_stdout_and_stderr_do_not_deadlock", large_stdout_and_stderr_do_not_deadlock),
+        #[cfg(unix)]
+        ("many_watched_at_once_leave_each_other_alone", many_watched_at_once_leave_each_other_alone),
         // Last: nothing can run after it.
         ("kill_all_stops_grandchildren", kill_all_stops_grandchildren),
     ];
@@ -25,7 +28,11 @@ fn main() {
         println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
         failed += !ok as i32;
     }
-    println!("test result: {}. {} passed; {failed} failed;", if failed == 0 { "ok" } else { "FAILED" }, 7 - failed);
+    println!(
+        "test result: {}. {} passed; {failed} failed;",
+        if failed == 0 { "ok" } else { "FAILED" },
+        tests.len() as i32 - failed
+    );
     std::process::exit((failed != 0) as i32);
 }
 
@@ -51,6 +58,7 @@ fn helper(role: &str) {
                 }
             }
         }
+        "raw" => std::env::args().skip(1).for_each(|arg| writeln!(out, "{arg}").unwrap()),
         "loud" => {
             let line = [b'x'; 1024];
             for _ in 0..4096 {
@@ -99,8 +107,12 @@ fn unquote(text: &str) -> Vec<String> {
 }
 
 fn start(role: &str, args: Vec<String>, dir: &Path) -> robin::Result<Done> {
+    start_with(role, args, dir, Long::File)
+}
+
+fn start_with(role: &str, args: Vec<String>, dir: &Path, long: Long) -> robin::Result<Done> {
     let env = BTreeMap::from([("HELPER".to_string(), role.to_string())]);
-    run(&Cmd { program: std::env::current_exe().unwrap(), args, cwd: dir.into(), env }, dir)
+    run(&Cmd { program: std::env::current_exe().unwrap(), args, cwd: dir.into(), env, long }, dir)
 }
 
 fn environment_is_cleared() {
@@ -122,7 +134,8 @@ fn failure_is_reported() {
 }
 
 fn missing_program_is_named() {
-    let cmd = Cmd { program: "/no/such/tool".into(), args: vec![], cwd: ".".into(), env: BTreeMap::new() };
+    let program = "/no/such/tool".into();
+    let cmd = Cmd { program, args: vec![], cwd: ".".into(), env: BTreeMap::new(), long: Long::Direct };
     assert!(run(&cmd, Path::new(".")).unwrap_err().to_string().contains("/no/such/tool"));
 }
 
@@ -141,6 +154,19 @@ fn long_arguments_survive_a_response_file() {
     let done = start("args", args.clone(), dir.path()).unwrap();
     assert_eq!(String::from_utf8(done.stdout).unwrap().lines().collect::<Vec<_>>(), args);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "the response file is removed");
+}
+
+fn only_programs_that_read_response_files_get_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let args: Vec<String> = (0..5000).map(|n| format!("argument-{n}")).collect();
+    let lines = |long: Long| -> robin::Result<Vec<String>> {
+        let done = start_with("raw", args.clone(), dir.path(), long)?;
+        Ok(String::from_utf8(done.stdout).unwrap().lines().map(String::from).collect())
+    };
+    let after = lines(Long::FileAfter("--first")).unwrap();
+    assert!(after.len() == 2 && after[0] == "--first" && after[1].starts_with('@'), "{after:?}");
+    // Windows allows no command line of that length.
+    assert_eq!(lines(Long::Direct).ok(), cfg!(unix).then_some(args.clone()));
 }
 
 fn large_stdout_and_stderr_do_not_deadlock() {
@@ -172,4 +198,26 @@ fn kill_all_stops_grandchildren() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(read(), last, "the grandchild is still writing");
     assert!(start("env", vec![], dir.path()).is_err(), "nothing starts after kill_all");
+}
+
+/// One that ends must not take another's processes for its own.
+#[cfg(unix)]
+fn many_watched_at_once_leave_each_other_alone() {
+    let nap = |number: usize| {
+        let seconds = if number.is_multiple_of(2) { "0.05" } else { "0.5" };
+        let cmd = Cmd {
+            program: "/bin/sleep".into(),
+            args: vec![seconds.into()],
+            cwd: "/".into(),
+            env: Default::default(),
+            long: Long::Direct,
+        };
+        let output = std::fs::File::options().write(true).open("/dev/null").unwrap();
+        robin::process::watch(&cmd, output, std::time::Duration::from_secs(20)).unwrap().problem
+    };
+    let problems: Vec<_> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..40).map(|number| scope.spawn(move || nap(number))).collect();
+        all.into_iter().filter_map(|one| one.join().unwrap()).collect()
+    });
+    assert_eq!(problems, Vec::<String>::new());
 }

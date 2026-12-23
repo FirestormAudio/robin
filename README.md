@@ -10,11 +10,11 @@ Robin is a build system for C++23 and C++26 modules, written in Rust and designe
   branch you have built before compiles nothing again.
 - **Identical output.** The same sources give the same bytes, whichever folder they are built in.
 - **Considerate of your machine.** Builds that run at the same time share one limit on cores and memory.
-- **Fast when idle.** Checking 3,000 up-to-date sources takes about 60 ms on a 32-core Linux machine.
+- **Fast when idle.** Checking 3,000 up-to-date sources takes less than a tenth of a second on a 32-core Linux machine.
 
 ## Requirements
 
-- Clang 23.1 or newer, with `clang-scan-deps` and `llvm-ar`
+- Clang 23.1 or newer, with `clang-scan-deps`, `llvm-ar` and `lld`
 - Linux, macOS or Windows (on Windows, for cross-compiling only)
 - Rust 1.97 or newer, to build Robin itself
 
@@ -69,14 +69,102 @@ export std::string greet(std::string_view name) {
 }
 ```
 
-Then build it:
+```toml
+# hello/robin.toml
+[executable.hello]
+sources = ["main.cpp"]
+deps = ["greet"]
+```
+
+```cpp
+// hello/main.cpp
+import std;
+import greet;
+
+int main() {
+	std::println("{}", greet("world"));
+}
+```
+
+Then build and run it:
 
 ```sh
 robin build debug
+.robin/out/debug/hello
 ```
 
 The library is written to `.robin/out/debug/libgreet.a`. Robin keeps all its files for a workspace in `.robin`,
-which Git ignores.
+which Git ignores. It removes those that no build has used for two weeks, and the outputs of targets that no longer
+exist.
+
+## Tests
+
+A test runs an executable, in the workspace's root folder. It fails if the program does not exit with 0, takes longer
+than its timeout, or leaves other processes running:
+
+```toml
+[test.greet]
+run = "hello"                    # an executable of the workspace
+args = ["--check"]
+env = { LANG = "C" }
+labels = ["fast"]
+timeout = 60                     # in seconds; the default is 300
+```
+
+```sh
+robin test debug                 # build and run all tests with the build `debug`
+robin test debug greet 'net*'    # those whose names contain `greet` or start with `net`
+robin test debug --label fast --junit results.xml
+```
+
+## Unity batches
+
+`unity = 8` in a library or preset compiles its C++ sources eight at a time, in their listed order. Module units and
+sources with settings of their own under `files` are still compiled one by one.
+
+## Rust
+
+Robin runs Cargo for the Rust parts of a program. The package must be a static library:
+
+```toml
+# parser/robin.toml, beside the package's Cargo.toml
+[cargo.parser]
+package = "my-parser"                  # if it is not named like the target
+profile = "release"                    # the default
+features = ["simd"]
+system_libs = ["pthread", "dl", "m"]   # what Rust's standard library needs on Linux
+public.include_dirs = ["include"]      # its C headers
+```
+
+A library or executable lists it in `deps` like any other. Cargo decides whether there is anything to compile, and
+programs are linked again only if the library has changed. Robin's cache does not hold the results of Cargo.
+
+## Rules
+
+A workspace can define target kinds of its own in [Starlark](https://github.com/bazelbuild/starlark). A rule can
+generate sources and make libraries, executables, commands and tests. [Writing rules](docs/rules.md) describes how.
+
+## Dependencies
+
+Robin can fetch code from elsewhere, pinned by its contents:
+
+```toml
+# robin.toml
+[fetch.fmt]
+git = "https://github.com/fmtlib/fmt"
+commit = "0123456789abcdef0123456789abcdef01234567"   # a full commit ID, not a branch or tag
+manifest = "deps/fmt.toml"                            # its robin.toml, if it has none of its own
+
+[fetch.zlib]
+url = "https://example.com/zlib.tar.gz"               # a .tar, .tar.gz, .tar.xz or .zip archive
+sha256 = "..."
+```
+
+Its targets can then be used like your own, and `{fmt}` stands for its folder. Robin fetches a dependency only when a
+target you build may use it, and once for all checkouts. This needs `git` or `curl`.
+
+For a repository with submodules, set `submodules = true`. If you change files in `.robin/fetch`, Robin puts them back
+and says so.
 
 ## Usage
 
@@ -94,6 +182,7 @@ robin build debug --option log=trace   # set an option that robin.toml declares,
 |---|---|---|
 | `ROBIN_CORES` | Cores that all running builds share | All cores |
 | `ROBIN_MEMORY` | Memory that all running builds share, such as `16G` | 75% of the machine's memory |
+| `ROBIN_FETCH_TIMEOUT` | Seconds that a server may stay silent during a fetch | 60 |
 | `ROBIN_CACHE` | The cache folder | `~/.cache/robin`, `~/Library/Caches/robin` or `%LOCALAPPDATA%\robin` |
 
 On Linux, the cache follows `XDG_CACHE_HOME` if that is set. Robin does not limit the cache's size. You can delete the
@@ -101,8 +190,16 @@ folder whenever no build is running.
 
 ## Limitations
 
-- Robin builds static libraries. It does not link executables.
-- C, assembly and Rust sources are not supported.
+- `robin test` does not work on Windows, where Robin only cross-compiles.
+- Libraries are static. Robin does not link shared libraries.
+- Linking needs `ld.lld` beside Clang, except on macOS, where Robin uses the system's linker.
+- Two Cargo targets in one program can clash, since each holds a copy of Rust's standard library. One package that
+  uses both avoids that.
+- Robin sees which files inline assembly reads with `.incbin` or `.include` only if they are named in a string. It warns
+  about names that a macro makes.
+- On Linux, a process that a test starts in a session of its own and without its environment is not noticed.
+- On a Mac, a process that a test starts in a session of its own is stopped if the test times out, but not noticed if
+  the test ends by itself.
 - Flags that read more flags from a file (`@file` and `--config`) are refused.
 - Changing a generated header recompiles every source that has the header's folder on its include path.
 

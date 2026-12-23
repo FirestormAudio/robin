@@ -130,18 +130,65 @@ struct Stat {
 }
 
 impl Stat {
+    #[cfg(unix)]
     fn read(path: &Path) -> std::io::Result<Stat> {
+        use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(path)?;
         let modified = meta.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        #[cfg(unix)]
-        let (changed, id) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.ctime() as u128 * 1_000_000_000 + meta.ctime_nsec() as u128, meta.ino())
-        };
-        #[cfg(not(unix))]
-        let (changed, id) = (0, 0);
-        Ok(Stat { size: meta.len(), modified, changed, id })
+        let changed = meta.ctime() as u128 * 1_000_000_000 + meta.ctime_nsec() as u128;
+        Ok(Stat { size: meta.len(), modified, changed, id: meta.ino() })
     }
+
+    #[cfg(windows)]
+    fn read(path: &Path) -> std::io::Result<Stat> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        // Without asking to read it, it can be opened even while another program has it to itself.
+        let file = std::fs::File::options().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+        let meta = file.metadata()?;
+        let modified = meta.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        // SAFETY: the structure is plain data, valid when zeroed, and its size is passed with it.
+        let changed = unsafe {
+            let mut times: FILE_BASIC_INFO = std::mem::zeroed();
+            let size = std::mem::size_of_val(&times) as u32;
+            let into = (&raw mut times).cast();
+            let known = GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo, into, size) != 0;
+            // In units of 100 ns since 1601. Some file systems have none.
+            if known { (times.ChangeTime as u128 * 100).saturating_sub(11_644_473_600_000_000_000) } else { 0 }
+        };
+        Ok(Stat { size: meta.len(), modified, changed, id: id(&file).unwrap_or_default().1 })
+    }
+}
+
+/// What tells `file` from every other: its disk's number and its own.
+#[cfg(unix)]
+fn id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    // SAFETY: the structure is plain data, valid when zeroed, and the handle is open.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let number = (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64;
+        Ok((info.dwVolumeSerialNumber as u64, number))
+    }
+}
+
+/// Whether `path` still leads to `file`, which was opened there.
+pub fn is_at(file: &std::fs::File, path: &Path) -> bool {
+    let there = std::fs::File::open(path).and_then(|there| id(&there));
+    // Some network drives of Windows have no such numbers.
+    let ours = id(file);
+    (ours.is_err() && cfg!(windows)) || there.is_ok_and(|there| ours.is_ok_and(|ours| ours == there))
 }
 
 /// Timestamps can be this coarse, so a file changed more recently than this may change again unseen.
@@ -150,7 +197,7 @@ const SETTLED: Duration = Duration::from_secs(2);
 /// How far the clock behind timestamps may lag the one programs read.
 const COARSE: Duration = Duration::from_millis(20);
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Known {
     stat: Stat,
     hash: Hash,
@@ -302,8 +349,8 @@ impl Files {
         all.iter().filter(|f| dirs.iter().any(|d| inside(f, d).is_some())).cloned().collect()
     }
 
-    /// Remembers this run's hashes for the next one, except those of files too new to trust.
-    /// Keeps what is known for the next run. `aside` is a path for the unfinished file.
+    /// Remembers this run's hashes for the next one, except those of files too new to trust. `aside` is a path for the
+    /// unfinished file.
     pub fn save(&self, aside: &Path) -> Result<()> {
         let mut all = self.before.clone();
         for (path, known) in self.now.lock().unwrap().iter() {
@@ -313,6 +360,9 @@ impl Files {
                 all.remove(path)
             };
         }
+        if all == self.before {
+            return Ok(());
+        }
         let text = serde_json::to_vec(&all).map_err(|e| crate::Error(e.to_string()))?;
         crate::cache::write_whole(&self.root.join(STATE), &text, aside)
     }
@@ -321,6 +371,37 @@ impl Files {
     fn remembered(&self) -> Vec<String> {
         self.before.keys().cloned().collect()
     }
+}
+
+/// Whether a file can be run. On Windows, that is nothing a file says of itself.
+pub fn is_executable(path: &Path, otherwise: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = otherwise;
+        std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        otherwise
+    }
+}
+
+/// Lets a file be run, where the system asks for that.
+pub fn make_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let failed = |e| crate::Error(format!("cannot make {} executable: {e}", path.display()));
+        let mut mode = std::fs::metadata(path).map_err(failed)?.permissions();
+        if mode.mode() & 0o111 == 0 {
+            mode.set_mode(mode.mode() | 0o755);
+            std::fs::set_permissions(path, mode).map_err(failed)?;
+        }
+    }
+    let _ = path;
+    Ok(())
 }
 
 /// The last part of a path.

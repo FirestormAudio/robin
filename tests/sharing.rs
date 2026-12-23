@@ -67,6 +67,57 @@ fn dead_process_releases_its_claim() {
     assert!(claims.try_claim(key).unwrap().is_some());
 }
 
+/// A claim's file is removed when it is given back, just as others open it.
+#[test]
+fn a_claim_has_one_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let held = AtomicBool::new(false);
+    let taken = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let claims = Claims::new(&cache);
+                while taken.load(Ordering::Relaxed) < 20_000 {
+                    let Some(claim) = claims.try_claim(Hash::of_bytes(b"key")).unwrap() else { continue };
+                    assert!(!held.swap(true, Ordering::SeqCst), "two hold it");
+                    taken.fetch_add(1, Ordering::Relaxed);
+                    std::thread::yield_now();
+                    held.store(false, Ordering::SeqCst);
+                    drop(claim);
+                }
+            });
+        }
+    });
+}
+
+/// A full disk, here a missing folder, can keep a slot from being written off.
+#[test]
+fn a_slot_is_free_again_even_if_that_cannot_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let budget = Budget::new(&cache, Limits { cores: 1, bytes: GB });
+    let slot = budget.try_take(1).unwrap().unwrap();
+    let (tmp, aside) = (cache.dir.join("tmp"), cache.dir.join("aside"));
+    std::fs::rename(&tmp, &aside).unwrap();
+    drop(slot);
+    std::fs::rename(&aside, &tmp).unwrap();
+    assert!(budget.try_take(1).unwrap().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn statistics_that_cannot_be_kept_do_not_fail_a_build() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Space::small();
+    drop(Cache::open(&s.cache).unwrap());
+    let stats = s.cache.join("v1/stats");
+    std::fs::set_permissions(&stats, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = s.try_build(&["debug"]);
+    std::fs::set_permissions(&stats, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(out.status.success(), "{}", common::stderr(&out));
+}
+
 #[test]
 fn oversized_action_runs_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -97,6 +148,14 @@ fn cgroup_cap_is_used() {
     put("a/b/memory.max", "1048576\n");
     assert_eq!(cgroup_cap(dir.path(), "0::/a/b\n"), Some(1 << 20));
     assert_eq!(cgroup_cap(dir.path(), "1:name=x:/a/b\n"), None);
+    put("a/b/memory.high", "4096\n");
+    assert_eq!(cgroup_cap(dir.path(), "0::/a/b\n"), Some(4096), "above this it is slowed down");
+    // The first version has a tree for each resource, and in a container the path may be the host's.
+    put("memory/memory.limit_in_bytes", "9223372036854771712\n");
+    put("memory/c/memory.limit_in_bytes", "8192\n");
+    assert_eq!(cgroup_cap(dir.path(), "5:cpu:/c\n4:memory:/c/d\n"), Some(8192));
+    put("memory/memory.limit_in_bytes", "2048\n");
+    assert_eq!(cgroup_cap(dir.path(), "4:rdma,memory:/elsewhere\n"), Some(2048));
     assert_eq!((size("5"), size("2K"), size("3m"), size("4G")), (Some(5), Some(2048), Some(3 << 20), Some(4 * GB)));
     assert_eq!((size("x"), size(""), size("0")), (None, None, None));
 }

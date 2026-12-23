@@ -3,8 +3,8 @@ use crate::cache::{Cache, Kind};
 use crate::files::{self, Hash};
 use crate::graph::StdModules;
 use crate::manifest::plain;
-use crate::process::{Cmd, run};
-use crate::resolve::{Resolved, Unit, link};
+use crate::process::{Cmd, Long, run};
+use crate::resolve::{Language, Resolved, Unit, link};
 use crate::toolchain::Toolchain;
 use crate::{Error, Result, fail};
 use serde::Deserialize;
@@ -43,7 +43,14 @@ pub fn find(
     let mut add = |name: &str, source: String, folders: Vec<String>| {
         let mut local_flags = vec!["-Wno-reserved-module-identifier".to_string()];
         local_flags.extend(folders.into_iter().flat_map(|f| ["-isystem".to_string(), f]));
-        let unit = Unit { library: "std".into(), source, context_flags: vec![], local_flags };
+        let unit = Unit {
+            library: "std".into(),
+            source,
+            language: Language::Cxx,
+            context_flags: resolved.std_flags.clone(),
+            local_flags,
+            ..Unit::default()
+        };
         modules.push((name.to_string(), unit));
     };
     if std.command.is_some() {
@@ -94,8 +101,8 @@ fn ask(resolved: &Resolved, toolchain: &Toolchain, root: &Path, cache: &Cache) -
     let question = args.len() - 1;
     let mut ask = |text: String| -> Result<String> {
         args[question] = text;
-        let cmd =
-            Cmd { program: toolchain.clang.clone(), args: args.clone(), cwd: root.into(), env: Default::default() };
+        let (program, args) = (toolchain.clang.clone(), args.clone());
+        let cmd = Cmd { program, args, cwd: root.into(), env: Default::default(), long: Long::File };
         Ok(String::from_utf8_lossy(&run(&cmd, root)?.stdout).trim().to_string())
     };
     // Which of these knows depends on the system and the library. Homebrew's clang does not look in its own folder.

@@ -4,11 +4,11 @@ use crate::cache::{Cache, Kind};
 use crate::files::{self, Files, Hash};
 use crate::graph::{self, Action, Node, Wanted};
 use crate::manifest::Workspace;
-use crate::process::{Cmd, Done, run};
-use crate::resolve::{Resolved, Unit, expand};
-use crate::scan::{Scan, Scanner, is_module_unit, parse_depfile};
+use crate::process::{Cmd, Done, Long, find_program, run};
+use crate::resolve::{Language, Resolved, Unit, expand};
+use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
 use crate::toolchain::{self, Toolchain};
-use crate::{Error, Result, fail, std_provider};
+use crate::{Error, Result, fail, std_provider, tidy};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+
+mod cargo;
+mod link;
 
 pub struct Options {
     pub jobs: usize,
@@ -39,6 +42,9 @@ pub struct Report {
     pub ran: Vec<Ran>,
     pub failures: Vec<String>,
     pub ms: u64,
+    /// Where the executables are, by build and name. No other build changes them there.
+    #[serde(skip)]
+    pub programs: BTreeMap<(String, String), String>,
 }
 
 /// An action that was run rather than taken from the cache.
@@ -79,6 +85,8 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         shown: Mutex::default(),
         flag_files: Mutex::default(),
         search_folders: Mutex::default(),
+        programs: Mutex::default(),
+        placed: Mutex::default(),
     };
     let mut done = runner.build(&requests);
     if runner.lost.load(Ordering::Relaxed) {
@@ -90,12 +98,19 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
     let _ = std::fs::remove_dir_all(ws.root.join(&runner.scratch));
     let (units, failures) = done?;
     saved?;
+    if failures.is_empty() {
+        let has_target = |name: &str| !ws.whole || ws.libraries.contains_key(name);
+        let placed = runner.placed.into_inner().unwrap();
+        tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), has_target);
+        tidy::sweep(&ws.root);
+    }
     Ok(Report {
         units,
         failures,
         scans: runner.scans.into_inner(),
         ran: runner.ran.into_inner().unwrap(),
         ms: begun.elapsed().as_millis() as u64,
+        programs: runner.programs.into_inner().unwrap(),
     })
 }
 
@@ -123,22 +138,39 @@ struct Runner<'a> {
     flag_files: Mutex<HashMap<String, Option<String>>>,
     /// The folders clang searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
+    programs: Mutex<BTreeMap<(String, String), String>>,
+    /// What this run put in each build's folder of outputs, or found there.
+    placed: Mutex<BTreeMap<String, tidy::Placed>>,
 }
 
 /// One build, ready to run.
 struct Planned {
     build: String,
     toolchain: Toolchain,
-    /// Given to every compile: the toolchain's flags, and what makes `import std` work.
-    common: Vec<String>,
-    module_unit_flags: Vec<String>,
+    common: Common,
     nodes: Vec<Node>,
+    /// Where the linker is and what stands for its contents, if anything is linked.
+    linker: Option<(String, Hash)>,
+    resolved: Resolved,
+    /// The targets asked for by name; all, if there are none.
+    wanted: Vec<String>,
+}
+
+/// The flags that a build gives every compile.
+#[derive(Default)]
+struct Common {
+    /// The toolchain's.
+    all: Vec<String>,
+    /// What makes `import std` work, for C++ only.
+    cxx: Vec<String>,
+    module_unit: Vec<String>,
 }
 
 /// What an action leaves for those that depend on it.
 #[derive(Default, Clone)]
 struct Made {
     object: Option<Hash>,
+    archive: Option<Hash>,
     /// Every module its importers reach through it, itself included, with its BMI.
     modules: BTreeMap<String, Hash>,
 }
@@ -151,8 +183,8 @@ struct Compiled {
     said: String,
 }
 
-/// What a command made, given the contents of the files its depfile listed.
-#[derive(Serialize, Deserialize)]
+/// What a command or a link made, given the contents of the files it listed as read.
+#[derive(Clone, Serialize, Deserialize)]
 struct Generated {
     deps: Vec<(String, Hash)>,
     outputs: Vec<(String, Hash)>,
@@ -160,7 +192,7 @@ struct Generated {
 }
 
 /// How an attempt at some work went.
-enum Turn<T> {
+pub(crate) enum Turn<T> {
     Done(T),
     /// Someone else is doing it.
     Claimed,
@@ -172,10 +204,9 @@ enum Turn<T> {
 const AGAIN: Duration = Duration::from_millis(20);
 
 /// What an action that has not run before is taken to need.
-const SMALL: u64 = 200 << 20;
+pub(crate) const SMALL: u64 = 200 << 20;
 const LARGE: u64 = 1 << 30;
 
-const SOURCES: [&str; 7] = ["cpp", "cc", "cxx", "c++", "cppm", "ccm", "cxxm"];
 const HEADERS: [&str; 11] = ["h", "hh", "hpp", "hxx", "h++", "inc", "inl", "ipp", "tpp", "txx", "tcc"];
 
 fn extension(path: &str) -> &str {
@@ -203,6 +234,8 @@ impl Runner<'_> {
             let inputs: Vec<Made> = deps[i].iter().map(|d| made[*d].lock().unwrap().clone()).collect();
             let turn = match node.action {
                 Action::Archive => self.archive(plan, node, &inputs)?,
+                Action::Link => self.link(plan, node, &inputs)?,
+                Action::Cargo => self.cargo(plan, node)?,
                 _ => self.compile(plan, node, &inputs)?,
             };
             Ok(match turn {
@@ -242,7 +275,8 @@ impl Runner<'_> {
         };
         let (answer, peak) = run()?;
         if last != Some(peak) {
-            self.cache.put(Kind::Stats, stat, &peak)?;
+            // They only make the next guess better.
+            let _ = self.cache.put(Kind::Stats, stat, &peak);
         }
         Ok(Turn::Done(answer))
     }
@@ -267,19 +301,36 @@ impl Runner<'_> {
                 *flag = commands.fill(flag)?;
                 refuse_indirect(flag).map_err(|e| Error(format!("library `{}`: {e}", unit.library)))?;
             }
-            if !SOURCES.contains(&extension(&unit.source)) {
+            if Language::of(&unit.source).is_none() {
+                fail!("{} (library `{}`): this is not a C++, C or assembly source", unit.source, unit.library);
+            }
+        }
+        for library in libraries.iter().filter(|l| pool.contains(&l.name)) {
+            // Clang says nothing of a folder that is not there. One in a command's outputs is that command's affair.
+            let missing = |dir: &&String| !dir.contains('{') && !self.ws.root.join(dir).is_dir();
+            if let Some(dir) = library.include_dirs.iter().find(missing) {
                 fail!(
-                    "{} (library `{}`): this is not a C++ source; C and assembly are not supported",
-                    unit.source,
-                    unit.library
+                    "{}: {} `{}`: there is no folder `{dir}` to include from",
+                    library.file,
+                    library.kind,
+                    library.name
                 );
             }
         }
-        for flag in toolchain.base_flags.iter().chain(&resolved.platform_flags) {
+        for library in &mut libraries {
+            if let Some(size) = library.unity {
+                library.units = self.batch(&library.name, std::mem::take(&mut library.units), size)?;
+            }
+            for flag in library.link_flags.iter_mut() {
+                *flag = commands.fill(flag)?;
+                refuse_indirect(flag).map_err(|e| Error(format!("{} `{}`: {e}", library.kind, library.name)))?;
+            }
+        }
+        let everywhere = toolchain.base_flags.iter().chain(&resolved.platform_flags).chain(&resolved.link_flags);
+        for flag in everywhere {
             refuse_indirect(flag).map_err(|e| Error(format!("build `{}`: {e}", resolved.build)))?;
         }
-        let mut common = toolchain.base_flags.clone();
-        let mut module_unit_flags = Vec::new();
+        let mut common = Common { all: toolchain.base_flags.clone(), ..Common::default() };
         let mut std_outputs = Vec::new();
         if let Some(std) = &resolved.std {
             if let Some(command) = &std.command {
@@ -287,12 +338,12 @@ impl Runner<'_> {
                 std_outputs = resolved.commands[command].outputs.iter().map(|o| format!("{folder}/{o}")).collect();
             }
             for folder in &std.include_dirs {
-                common.extend(["-isystem".to_string(), commands.fill(folder)?]);
+                common.cxx.extend(["-isystem".to_string(), commands.fill(folder)?]);
             }
             if let Some(header) = &std.include_first {
-                common.extend(["-include".to_string(), commands.fill(header)?]);
+                common.cxx.extend(["-include".to_string(), commands.fill(header)?]);
             }
-            module_unit_flags.extend(std.module_unit_defines.iter().map(|d| format!("-D{d}")));
+            common.module_unit.extend(std.module_unit_defines.iter().map(|d| format!("-D{d}")));
         }
         resolved.libraries = libraries;
 
@@ -312,12 +363,9 @@ impl Runner<'_> {
         let mut scan_all = |wanted: &[Wanted]| -> Result<Vec<Scan>> {
             let found: Vec<Mutex<Option<Scan>>> = wanted.iter().map(|_| Mutex::new(None)).collect();
             let one = |i: usize| -> Result<Turn<()>> {
-                let Unit { source, local_flags, .. } = wanted[i].unit;
-                let mut args = common.clone();
-                args.extend(wanted[i].context_flags.iter().chain(local_flags).cloned());
-                if self.is_module_unit(source)? {
-                    args.extend(module_unit_flags.iter().cloned());
-                }
+                let Unit { source, language, local_flags, .. } = wanted[i].unit;
+                let flags = wanted[i].context_flags.iter().chain(local_flags);
+                let args = self.arguments(&common, *language, source, flags)?;
                 let key = self.with_flag_files(scanner.key(&args, source)?, &args)?;
                 let run = || {
                     let done = scanner.scan(key, &args, source)?;
@@ -329,6 +377,8 @@ impl Runner<'_> {
                 let known = || if distrusted { None } else { scanner.known(key, &args) };
                 Ok(match self.once(key, &["scan", source], SMALL, known, run)? {
                     Turn::Done(scan) => {
+                        // It may be scanned for several sets of flags, and say the same each time.
+                        self.show(Hash::of_bytes(scan.said.as_bytes()), &format!("scan {source}"), &scan.said);
                         *found[i].lock().unwrap() = Some(scan);
                         Turn::Done(())
                     }
@@ -342,8 +392,90 @@ impl Runner<'_> {
                 None => Ok(found.into_iter().map(|scan| scan.into_inner().unwrap().expect("it was scanned")).collect()),
             }
         };
-        let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)?;
-        Ok(Planned { build: resolved.build, toolchain, common, module_unit_flags, nodes })
+        let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)
+            .map_err(|e| self.name_importer(e))?;
+        let build = resolved.build.clone();
+        let links = nodes.iter().any(|n| n.action == Action::Link);
+        let linker = links
+            .then(|| toolchain::linker(&resolved.toolchain, &self.ws.root, &self.files, self.cache))
+            .transpose()?;
+        Ok(Planned { build, toolchain, common, nodes, linker, resolved, wanted: request.targets.clone() })
+    }
+
+    /// Puts the C++ units of a library in batches of `size`, in their order and after those that have to stay by
+    /// themselves. Each batch is a file that includes its sources.
+    fn batch(&self, library: &str, units: Vec<Unit>, size: usize) -> Result<Vec<Unit>> {
+        let (mut alone, mut together) = (Vec::new(), Vec::new());
+        for unit in units {
+            // A module's declaration has to come first in its file.
+            let joins = unit.language == Language::Cxx && !unit.special && !self.is_module_unit(&unit.source)?;
+            if joins { together.push(unit) } else { alone.push(unit) }
+        }
+        for (number, batch) in together.chunks(size).enumerate() {
+            let text: String = batch.iter().map(|unit| format!("#include \"{}\"\n", unit.source)).collect();
+            let hash = Hash::of_bytes(text.as_bytes()).to_string();
+            let source = format!(".robin/gen/{}/{library}_unity_{number}.cpp", &hash[..16]);
+            let path = self.ws.root.join(&source);
+            if !std::fs::read(&path).is_ok_and(|there| there == text.as_bytes()) {
+                self.files.forget(&source);
+                let aside = self.ws.root.join(&self.scratch).join(self.cache.scratch_name());
+                crate::cache::write_whole(&path, text.as_bytes(), &aside)?;
+            }
+            tidy::used(&path);
+            // The sources are named from the root. It comes last, so that it hides no header.
+            let mut unit = Unit { source, ..batch[0].clone() };
+            unit.local_flags.push("-I.".into());
+            alone.push(unit);
+        }
+        Ok(alone)
+    }
+
+    /// If `e` says that a batch imports something, says it of the source in it that does.
+    fn name_importer(&self, e: Error) -> Error {
+        let Some((batch, rest)) = e.0.split_once(" imports `").filter(|(source, _)| source.starts_with(".robin/gen/"))
+        else {
+            return e;
+        };
+        let read = |path: &str| std::fs::read_to_string(self.ws.root.join(path)).unwrap_or_default();
+        let list = read(batch);
+        let all: Vec<&str> = list.lines().filter_map(|l| l.strip_prefix("#include \"")?.strip_suffix('"')).collect();
+        if all.is_empty() {
+            return e;
+        }
+        let module = rest.split('`').next().unwrap_or_default();
+        let mut named: Vec<&str> = all.iter().filter(|s| imports(&read(s), module)).copied().collect();
+        if named.is_empty() {
+            // It is in a header.
+            named = all;
+        }
+        Error(format!("{} imports `{rest}", named.join(" or ")))
+    }
+
+    /// All that a compile or scan of `source` is given but the source itself, the BMIs and the outputs.
+    fn arguments<'f>(
+        &self,
+        common: &Common,
+        language: Language,
+        source: &str,
+        flags: impl Iterator<Item = &'f String>,
+    ) -> Result<Vec<String>> {
+        let mut args = common.all.clone();
+        if language == Language::Cxx {
+            args.extend(common.cxx.iter().cloned());
+        }
+        args.extend(flags.cloned());
+        if language == Language::Cxx && self.is_module_unit(source)? {
+            args.extend(common.module_unit.iter().cloned());
+        }
+        // `clang++` would take C for C++. The assembler has no use for many flags, and that is no reason to warn.
+        let kind: &[&str] = match language {
+            Language::Cxx => &[],
+            Language::C => &["-x", "c"],
+            Language::Asm => &["-Wno-unused-command-line-argument", "-x", "assembler"],
+            Language::PreprocessedAsm => &["-Wno-unused-command-line-argument", "-x", "assembler-with-cpp"],
+        };
+        args.extend(kind.iter().map(|k| k.to_string()));
+        Ok(args)
     }
 
     /// Whether the cache has these contents.
@@ -378,11 +510,7 @@ impl Runner<'_> {
         for input in inputs {
             modules.extend(input.modules.iter().map(|(name, bmi)| (name.clone(), *bmi)));
         }
-        let mut args = plan.common.clone();
-        args.extend(node.flags.iter().cloned());
-        if self.is_module_unit(&node.subject)? {
-            args.extend(plan.module_unit_flags.iter().cloned());
-        }
+        let args = self.arguments(&plan.common, node.language, &node.subject, node.flags.iter())?;
         let bmi_only = node.action == Action::Bmi;
         let kind = if bmi_only { "bmi" } else { "compile" };
 
@@ -423,7 +551,7 @@ impl Runner<'_> {
         if let (Some(name), Some(bmi)) = (&scan.provides, compiled.bmi) {
             modules.insert(name.clone(), bmi);
         }
-        Ok(Turn::Done(Made { object: compiled.object, modules }))
+        Ok(Turn::Done(Made { object: compiled.object, modules, ..Made::default() }))
     }
 
     fn run_compile(
@@ -452,12 +580,17 @@ impl Runner<'_> {
                 args.extend(["-fmodules-reduced-bmi".to_string(), format!("-fmodule-output={bmi}")]);
             }
         }
-        args.extend(["-MD", "-MT", "x", "-MF", &depfile].map(String::from));
-        let cmd =
-            Cmd { program: plan.toolchain.clang.clone(), args, cwd: self.ws.root.clone(), env: Default::default() };
+        let lists_files = node.language != Language::Asm;
+        if lists_files {
+            args.extend(["-MD", "-MT", "x", "-MF", &depfile].map(String::from));
+        }
+        let program = plan.toolchain.clang.clone();
+        let cmd = Cmd { program, args, cwd: self.ws.root.clone(), env: Default::default(), long: Long::File };
         let flag_files = self.flag_files(&cmd.args);
         let (done, said) = self.run(&cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
-        self.check_reads(&node.subject, &depfile, scan)?;
+        if lists_files {
+            self.check_reads(&node.subject, &depfile, scan)?;
+        }
         self.check_unchanged(scan.deps.iter().map(|(path, _)| path).chain(&flag_files))?;
         let keep = |path: &str| self.cache.put_file(&self.ws.root.join(path));
         let compiled = Compiled {
@@ -572,10 +705,18 @@ impl Runner<'_> {
 
     fn place(&self, blob: Hash, path: &str) -> Result<()> {
         if self.files.hash(path).is_ok_and(|there| there == blob) {
+            tidy::used(&self.ws.root.join(path));
             return Ok(());
         }
         self.files.forget(path);
         self.copy_out(blob, &self.ws.root.join(path))
+    }
+
+    /// The path of an output of `target`, which goes on record.
+    fn output(&self, build: &str, file: &str, target: &str) -> String {
+        let mut placed = self.placed.lock().unwrap();
+        placed.entry(build.into()).or_default().insert(file.into(), target.into());
+        format!(".robin/out/{build}/{file}")
     }
 
     fn copy_out(&self, blob: Hash, to: &Path) -> Result<()> {
@@ -614,7 +755,9 @@ impl Runner<'_> {
             let mut args = vec!["qcsD".to_string(), "out.a".into()];
             args.extend(members.iter().map(|(name, _)| name.clone()));
             let program = plan.toolchain.ar.clone();
-            let cmd = Cmd { program, args, cwd: self.ws.root.join(&folder), env: Default::default() };
+            // On Windows, it would otherwise read the file by the rules there.
+            let long = Long::FileAfter("--rsp-quoting=posix");
+            let cmd = Cmd { program, args, cwd: self.ws.root.join(&folder), env: Default::default(), long };
             let what = format!("archive {}", node.subject);
             let (done, said) = self.run(&cmd, &what)?;
             self.show(key, &what, &said);
@@ -629,8 +772,29 @@ impl Runner<'_> {
             Turn::Claimed => return Ok(Turn::Claimed),
             Turn::Full => return Ok(Turn::Full),
         };
-        self.place(archive, &format!(".robin/out/{}/lib{}.a", plan.build, node.subject))?;
-        Ok(Turn::Done(Made::default()))
+        // One that is only linked into something wanted stays in the cache.
+        if plan.wanted.is_empty() || plan.wanted.contains(&node.subject) {
+            let name = &node.subject;
+            self.place(archive, &self.output(&plan.build, &format!("lib{name}.a"), name))?;
+        }
+        Ok(Turn::Done(Made { archive: Some(archive), ..Made::default() }))
+    }
+
+    /// What was made under `key` when the files found along the way were as they are now.
+    fn recorded(&self, key: Hash, what: &str) -> Option<Generated> {
+        let records: Vec<Generated> = self.cache.get(Kind::Actions, key)?;
+        let holds = |g: &Generated| {
+            g.deps.iter().all(|(path, hash)| self.files.hash(path).is_ok_and(|now| now == *hash))
+                && g.outputs.iter().all(|(_, blob)| self.has(*blob))
+        };
+        records.into_iter().find(holds).inspect(|g| self.show(key, what, &g.said))
+    }
+
+    fn record(&self, key: Hash, made: Generated) -> Result<()> {
+        let mut records: Vec<Generated> = self.cache.get(Kind::Actions, key).unwrap_or_default();
+        records.insert(0, made);
+        records.truncate(16);
+        self.cache.put(Kind::Actions, key, &records)
     }
 
     fn note(&self, kind: &'static str, node: &Node) {
@@ -641,15 +805,14 @@ impl Runner<'_> {
 /// An archive member's name: the source's path, so that files with the same name can be told apart.
 fn member(source: &str) -> String {
     // Without the changing part of a generated file's path.
+    let source = source.strip_prefix(".robin/fetch/").unwrap_or(source);
     let source = source.strip_prefix(".robin/gen/").and_then(|s| Some(s.split_once('/')?.1)).unwrap_or(source);
     source.replace(['/', ':'], "__")
 }
 
 fn uses_commands(library: &crate::resolve::Library) -> bool {
-    library
-        .units
-        .iter()
-        .any(|u| u.source.contains('{') || u.context_flags.iter().chain(&u.local_flags).any(|f| f.contains('{')))
+    let flags = library.units.iter().flat_map(|u| u.context_flags.iter().chain(&u.local_flags).chain([&u.source]));
+    flags.chain(&library.link_flags).any(|text| text.contains('{'))
 }
 
 /// Flags that stand for others would hide those from Robin, which has to know them to tell modules apart.
@@ -752,16 +915,8 @@ impl Commands<'_> {
         }
         let key = key.finish();
 
-        let records = || runner.cache.get::<Vec<Generated>>(Kind::Actions, key).unwrap_or_default();
-        let holds = |g: &Generated| {
-            g.deps.iter().all(|(path, hash)| runner.files.hash(path).is_ok_and(|now| now == *hash))
-                && g.outputs.iter().all(|(_, blob)| runner.has(*blob))
-        };
         let what = format!("command {name}");
-        let known = || {
-            let found = records().into_iter().find(|g| holds(g));
-            found.inspect(|g| runner.show(key, &what, &g.said)).map(|g| g.outputs)
-        };
+        let known = || runner.recorded(key, &what).map(|g| g.outputs);
         let run = || {
             let mut tries = 0;
             let (record, peak) = loop {
@@ -775,10 +930,7 @@ impl Commands<'_> {
             runner.check_unchanged(inputs.iter().map(|(path, _)| path))?;
             runner.show(key, &what, &record.said);
             let outputs = record.outputs.clone();
-            let mut records = records();
-            records.insert(0, record);
-            records.truncate(16);
-            runner.cache.put(Kind::Actions, key, &records)?;
+            runner.record(key, record)?;
             let context = graph::context(self.toolchain.id, &[]);
             runner.ran.lock().unwrap().push(Ran { kind: "command", subject: name.into(), context });
             Ok((outputs, peak))
@@ -825,11 +977,10 @@ impl Commands<'_> {
             fail!("`run` is empty");
         }
         let program = PathBuf::from(full.remove(0));
+        let long = if program == self.toolchain.clang { Long::File } else { Long::Direct };
         let start = SystemTime::now();
-        let (done, said) = runner.run(
-            &Cmd { program, args: full, cwd: root.clone(), env: Default::default() },
-            &format!("command {name}"),
-        )?;
+        let cmd = Cmd { program, args: full, cwd: root.clone(), env: Default::default(), long };
+        let (done, said) = runner.run(&cmd, &format!("command {name}"))?;
 
         let mut deps = Vec::new();
         if let Some(depfile) = &command.depfile {
@@ -868,14 +1019,8 @@ fn within(root: &Path, path: &str) -> String {
 }
 
 fn find_tool(tool: &str, names: &[String]) -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for name in names {
-        for folder in std::env::split_paths(&path) {
-            let file = folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-            if file.is_file() {
-                return std::path::absolute(file).map_err(|e| Error(e.to_string()));
-            }
-        }
+    if let Some(found) = names.iter().find_map(|name| find_program(name)) {
+        return Ok(found);
     }
     fail!("no program for `{{{tool}}}` on PATH (looked for {})", names.join(", "))
 }
@@ -891,7 +1036,7 @@ struct Queue {
 
 /// Runs `f` for each node once all of its `deps` are done, trying again those that are not to be had yet. Returns the
 /// failures in the order of their nodes; without `keep_going`, nothing starts after the first.
-fn schedule(
+pub(crate) fn schedule(
     deps: &[Vec<usize>],
     jobs: usize,
     keep_going: bool,

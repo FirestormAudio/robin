@@ -1,0 +1,4 @@
+# NEON for processors without it.
+[library.simde]
+public.include_dirs = [".", "simde"]
+public.defines = ["SIMDE_NO_NATIVE"]

@@ -1,27 +1,79 @@
 //! Turns the manifests and a build name into compile units with their flags.
-use crate::manifest::{Command, Intent, Lto, Public, Settings, Std, When, Workspace, glob};
-use crate::{Error, Result, fail};
+use crate::manifest::{Command, Intent, Kind, Lto, Public, Settings, Std, Test, When, Workspace, glob};
+use crate::{Error, Result, fail, fetch, files};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// What a source is written in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Language {
+    #[default]
+    Cxx,
+    C,
+    /// Assembly, as the assembler reads it.
+    Asm,
+    /// Assembly that goes through the preprocessor first.
+    PreprocessedAsm,
+}
+
+impl Language {
+    pub const ALL: [Language; 4] = [Language::Cxx, Language::C, Language::Asm, Language::PreprocessedAsm];
+
+    /// Told from the file's extension, in which case counts.
+    pub fn of(path: &str) -> Option<Language> {
+        Some(match files::name(path).rsplit_once('.')?.1 {
+            "cpp" | "cc" | "cxx" | "c++" | "cppm" | "ccm" | "cxxm" => Language::Cxx,
+            "c" => Language::C,
+            "s" => Language::Asm,
+            "S" => Language::PreprocessedAsm,
+            _ => return None,
+        })
+    }
+}
+
 /// One source, and the flags its own build gives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub library: String,
     pub source: String,
+    pub language: Language,
     /// Flags a module this unit imports must also be built with.
     pub context_flags: Vec<String>,
     /// Defines and include folders: they stay with the source, whoever it is compiled for.
     pub local_flags: Vec<String>,
+    /// Whether it has settings of its own, which keep it out of batches.
+    pub special: bool,
 }
 
-#[derive(Debug, Clone)]
+/// A target made of units: a library or an executable.
+#[derive(Debug, Default, Clone)]
 pub struct Library {
     pub name: String,
+    pub kind: Kind,
     pub units: Vec<Unit>,
     /// The libraries it lists itself, whose modules it may import.
     pub visible: BTreeSet<String>,
     /// The robin.toml it came from, for messages.
     pub file: String,
+    /// The libraries it lists itself that an executable must link along with it.
+    pub links: Vec<String>,
+    /// The include folders it names itself, for its own sources or for others.
+    pub include_dirs: Vec<String>,
+    pub link_flags: Vec<String>,
+    pub system_libs: Vec<String>,
+    /// How many sources go in a batch, if any do.
+    pub unity: Option<usize>,
+    /// How Cargo builds it, if it does.
+    pub cargo: Option<Cargo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cargo {
+    /// Where to run Cargo, relative to the root.
+    pub dir: String,
+    pub package: String,
+    pub profile: String,
+    pub features: Vec<String>,
+    pub target: Option<String>,
 }
 
 /// `{name}` for a command, a tool or `{clang}` is still in the strings here: its value is known only once it has run.
@@ -33,8 +85,31 @@ pub struct Resolved {
     pub libraries: Vec<Library>,
     pub commands: BTreeMap<String, Command>,
     pub std: Option<Std>,
-    /// The platform's and profile's flags, which `import std` starts from.
+    /// The platform's and profile's flags for C++, which `import std` starts from.
     pub platform_flags: Vec<String>,
+    /// What the objects of the `std` modules are compiled with.
+    pub std_flags: Vec<String>,
+    /// The platform's and profile's flags for linking.
+    pub link_flags: Vec<String>,
+    pub tests: BTreeMap<String, Test>,
+}
+
+impl Resolved {
+    pub fn library(&self, name: &str) -> &Library {
+        self.libraries.iter().find(|l| l.name == name).expect("dependencies are checked on loading")
+    }
+
+    /// The libraries that `name` is linked with, each before those it needs itself.
+    pub fn linked(&self, name: &str) -> Vec<&Library> {
+        let mut found = BTreeSet::new();
+        let mut pending: Vec<&String> = self.library(name).links.iter().collect();
+        while let Some(name) = pending.pop() {
+            if found.insert(name) {
+                pending.extend(&self.library(name).links);
+            }
+        }
+        self.libraries.iter().rev().filter(|l| found.contains(&l.name)).collect()
+    }
 }
 
 pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>) -> Result<Resolved> {
@@ -60,16 +135,21 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     };
 
     let profile = &ws.profiles[&chosen.profile];
-    let mut platform_flags = platform.flags.clone();
-    platform_flags.extend(platform.defines.iter().map(|d| format!("-D{d}")));
-    platform_flags.extend(profile.flags.iter().cloned());
-    platform_flags.extend(profile.defines.iter().map(|d| format!("-D{d}")));
-    platform_flags.extend(profile.lto.map(|lto| match lto {
-        Lto::Thin => "-flto=thin".to_string(),
-        Lto::Full => "-flto=full".to_string(),
-    }));
-    let platform_flags =
-        active.expand_all(&platform_flags).map_err(|e| in_file("robin.toml", &format!("build `{build}`"), e))?;
+    let mut platform_flags = BTreeMap::new();
+    for language in Language::ALL {
+        let mut flags = platform.flags.clone();
+        flags.extend_from_slice(only(language, &platform.cxx_flags, &platform.c_flags));
+        flags.extend(platform.defines.iter().map(|d| format!("-D{d}")));
+        flags.extend(profile.flags.iter().cloned());
+        flags.extend_from_slice(only(language, &profile.cxx_flags, &profile.c_flags));
+        flags.extend(profile.defines.iter().map(|d| format!("-D{d}")));
+        flags.extend(profile.lto.map(|lto| match lto {
+            Lto::Thin => "-flto=thin".to_string(),
+            Lto::Full => "-flto=full".to_string(),
+        }));
+        let flags = active.expand_all(&flags).map_err(|e| in_file("robin.toml", &format!("build `{build}`"), e))?;
+        platform_flags.insert(language, flags);
+    }
 
     let mut libraries = Vec::new();
     for name in ordered(ws, &active)? {
@@ -87,6 +167,11 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         };
         commands.insert(name.clone(), expanded().map_err(|e| in_file("robin.toml", &format!("command `{name}`"), e))?);
     }
+    let in_build = |e| in_file("robin.toml", &format!("build `{build}`"), e);
+    let mut std_flags = platform_flags[&Language::Cxx].clone();
+    std_flags.extend(active.expand_all(&profile.speed).map_err(in_build)?);
+    let mut link_flags = active.expand_all(&platform.link_flags).map_err(in_build)?;
+    link_flags.extend(active.expand_all(&profile.link_flags).map_err(in_build)?);
     let std = match &ws.toolchains[&platform.toolchain].std {
         None => None,
         Some(std) => Some(Std {
@@ -97,15 +182,42 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
             include_dirs: active.expand_all(&std.include_dirs)?,
         }),
     };
+    let mut tests = BTreeMap::new();
+    for (name, test) in &ws.tests {
+        // What is only known during a build is of no use to a test.
+        let fill = |text: &String| expand(&active.expand(text)?, |_| None);
+        let expanded = || -> Result<Test> {
+            Ok(Test {
+                args: test.args.iter().map(fill).collect::<Result<_>>()?,
+                env: test.env.iter().map(|(k, v)| Ok((k.clone(), fill(v)?))).collect::<Result<_>>()?,
+                ..test.clone()
+            })
+        };
+        tests.insert(name.clone(), expanded().map_err(|e| in_file(&test.file, &format!("test `{name}`"), e))?);
+    }
     Ok(Resolved {
+        tests,
         build: build.into(),
         toolchain: platform.toolchain.clone(),
         libraries,
         commands,
         std,
-        platform_flags,
+        std_flags,
+        link_flags,
+        platform_flags: platform_flags.remove(&Language::Cxx).expect("every language has some"),
     })
 }
+
+/// Those of the two lists that `language` gets.
+fn only<'a>(language: Language, cxx: &'a [String], c: &'a [String]) -> &'a [String] {
+    match language {
+        Language::Cxx => cxx,
+        Language::C => c,
+        Language::Asm | Language::PreprocessedAsm => &[],
+    }
+}
+
+type PlatformFlags = BTreeMap<Language, Vec<String>>;
 
 fn in_file(file: &str, what: &str, e: Error) -> Error {
     Error(format!("{file}: {what}: {e}"))
@@ -152,16 +264,22 @@ impl<'a> Active<'a> {
         Ok(())
     }
 
-    fn library(&self, name: &str, platform_flags: &[String]) -> Result<Library> {
+    fn library(&self, name: &str, platform_flags: &PlatformFlags) -> Result<Library> {
         let library = &self.ws.libraries[name];
-        self.units(name, platform_flags).map_err(|e| in_file(&library.file, &format!("library `{name}`"), e))
+        self.units(name, platform_flags).map_err(|e| in_file(&library.file, &format!("{} `{name}`", library.kind), e))
     }
 
-    fn units(&self, name: &str, platform_flags: &[String]) -> Result<Library> {
+    fn units(&self, name: &str, platform_flags: &PlatformFlags) -> Result<Library> {
         let library = &self.ws.libraries[name];
         let blocks = self.all_blocks(&library.settings)?;
         let intent = blocks.iter().filter_map(|b| b.optimize).next_back().unwrap_or(Intent::Speed);
-        let flags: Vec<String> = blocks.iter().flat_map(|b| b.flags.iter().cloned()).collect();
+        let flags = |language| -> Vec<String> {
+            blocks
+                .iter()
+                .flat_map(|b| b.flags.iter().chain(only(language, &b.cxx_flags, &b.c_flags)))
+                .cloned()
+                .collect()
+        };
 
         let mut local = Local::default();
         for block in &blocks {
@@ -180,29 +298,69 @@ impl<'a> Active<'a> {
         let mut units = Vec::new();
         for source in sources {
             let mut intent = intent;
+            let mut special = false;
             let (mut file_flags, mut file_defines) = (Vec::new(), Vec::new());
             for (pattern, file) in blocks.iter().flat_map(|b| &b.files) {
                 if glob(pattern)?.is_match(&source) {
+                    special = true;
                     intent = file.optimize.unwrap_or(intent);
                     file_flags.extend(file.flags.iter().cloned());
                     file_defines.extend(file.defines.iter().cloned());
                 }
             }
-            let mut context = platform_flags.to_vec();
+            // One of no known kind is refused later, once it is clear that it is wanted.
+            let language = Language::of(&source).unwrap_or_default();
+            let mut context = platform_flags[&language].clone();
             context.extend(self.expand_all(self.intent(intent))?);
-            context.extend(self.expand_all(&flags)?);
+            context.extend(self.expand_all(&flags(language))?);
             context.extend(self.expand_all(&file_flags)?);
             let mut own = local.clone();
             own.add(&file_defines, &[], &[]);
             units.push(Unit {
                 library: name.into(),
                 source: self.expand(&source)?,
+                language,
                 context_flags: context,
                 local_flags: self.expand_all(&own.flags())?,
+                special,
             });
         }
         let visible = self.dependencies(name)?.into_iter().map(|(dep, _)| dep.to_string()).collect();
-        Ok(Library { name: name.into(), units, visible, file: library.file.clone() })
+        let list = |pick: fn(&Settings) -> &Vec<String>| -> Result<Vec<String>> {
+            self.expand_all(&blocks.iter().flat_map(|b| pick(b)).cloned().collect::<Vec<_>>())
+        };
+        let last = |pick: fn(&Settings) -> &Option<String>| -> Result<Option<String>> {
+            blocks.iter().filter_map(|b| pick(b).as_ref()).next_back().map(|text| self.expand(text)).transpose()
+        };
+        let cargo = match library.kind {
+            Kind::Cargo => Some(Cargo {
+                dir: library.dir.clone(),
+                package: last(|b| &b.package)?.unwrap_or(name.into()),
+                profile: last(|b| &b.profile)?.unwrap_or("release".into()),
+                features: list(|b| &b.features)?,
+                target: last(|b| &b.target)?,
+            }),
+            _ => None,
+        };
+        Ok(Library {
+            cargo,
+            name: name.into(),
+            kind: library.kind,
+            units,
+            visible,
+            file: library.file.clone(),
+            links: self.links(name)?.into_iter().map(String::from).collect(),
+            include_dirs: [
+                list(|b| &b.include_dirs)?,
+                list(|b| &b.system_include_dirs)?,
+                list(|b| &b.public.include_dirs)?,
+                list(|b| &b.public.system_include_dirs)?,
+            ]
+            .concat(),
+            link_flags: list(|b| &b.link_flags)?,
+            system_libs: list(|b| &b.system_libs)?,
+            unity: blocks.iter().filter_map(|b| b.unity).next_back().filter(|n| *n > 1),
+        })
     }
 
     fn all_blocks(&self, settings: &'a Settings) -> Result<Vec<&'a Settings>> {
@@ -230,6 +388,19 @@ impl<'a> Active<'a> {
                 match found.iter_mut().find(|(d, _)| *d == dep) {
                     Some(known) => known.1 |= passed_on,
                     None => found.push((dep, passed_on)),
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The libraries `name` lists that must be linked where it is.
+    fn links(&self, name: &str) -> Result<Vec<&'a str>> {
+        let mut found: Vec<&str> = Vec::new();
+        for block in self.all_blocks(&self.ws.libraries[name].settings)? {
+            for dep in block.deps.iter().chain(&block.private_deps).chain(&block.link_deps) {
+                if !found.contains(&dep.as_str()) {
+                    found.push(dep);
                 }
             }
         }
@@ -271,6 +442,9 @@ impl<'a> Active<'a> {
             }
             if name == "root" || self.ws.toolchains[self.toolchain].links.contains_key(name) {
                 return Some(link(self.toolchain, name));
+            }
+            if self.ws.fetches.contains(name) {
+                return Some(fetch::folder(name));
             }
             let later =
                 self.ws.commands.contains_key(name) || self.ws.tools.contains_key(name) || BUILT_IN.contains(&name);
@@ -354,7 +528,8 @@ fn ordered<'a>(ws: &'a Workspace, active: &Active<'a>) -> Result<Vec<&'a str>> {
             fail!("libraries depend on each other: {} -> {name}", path[at..].join(" -> "));
         }
         path.push(name);
-        for (dep, _) in active.dependencies(name)? {
+        let compiled = active.dependencies(name)?.into_iter().map(|(dep, _)| dep);
+        for dep in compiled.chain(active.links(name)?) {
             visit(active, dep, done, path)?;
         }
         path.pop();
@@ -411,6 +586,9 @@ flags = ["-second"]
         std::fs::write(dir.path().join("robin.toml"), format!("{ROOT}{libraries}")).unwrap();
         for f in ["a.cpp", "b.cpp", "c.cpp"] {
             std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        for folder in ["inc", "sys"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
         }
         resolve(&load(dir.path())?, name, &BTreeMap::new())
     }

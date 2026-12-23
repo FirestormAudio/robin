@@ -1,8 +1,10 @@
 //! The command line.
+use crate::cache::Cache;
 use crate::exec::{self, Options, Request};
-use crate::{Error, Result, budget, fail, manifest, resolve};
+use crate::fetch::Fetcher;
+use crate::{Error, Result, budget, fail, manifest, resolve, test};
 use clap::{Parser, Subcommand};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -17,6 +19,8 @@ struct Cli {
 enum Command {
     /// Build targets in one or more builds
     Build(BuildArgs),
+    /// Build one build's tests and run them
+    Test(TestArgs),
 }
 
 #[derive(clap::Args)]
@@ -24,15 +28,40 @@ struct BuildArgs {
     /// What to build: a build's name, or `build:target` for one of its targets
     #[arg(required = true, value_name = "BUILD[:TARGET]")]
     requests: Vec<String>,
+    /// After a failure, finish the work that does not depend on it
+    #[arg(short, long)]
+    keep_going: bool,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(clap::Args)]
+struct TestArgs {
+    /// The build to test
+    build: String,
+    /// Run only the tests whose names contain one of these, or match it if it has a `*`
+    filters: Vec<String>,
+    /// Run only the tests that have one of these labels
+    #[arg(long, value_name = "LABEL")]
+    label: Vec<String>,
+    /// Leave out the tests that have one of these labels
+    #[arg(long, value_name = "LABEL")]
+    exclude_label: Vec<String>,
+    /// Write the results to a JUnit XML file
+    #[arg(long, value_name = "FILE")]
+    junit: Option<PathBuf>,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(clap::Args)]
+struct CommonArgs {
     /// The workspace folder
     #[arg(short = 'C', value_name = "DIR", default_value = ".")]
     directory: PathBuf,
     /// How many actions to run at once
     #[arg(short, value_name = "N")]
     jobs: Option<usize>,
-    /// After a failure, finish the work that does not depend on it
-    #[arg(short, long)]
-    keep_going: bool,
     /// Read every file again rather than trust timestamps
     #[arg(long)]
     rehash: bool,
@@ -42,21 +71,16 @@ struct BuildArgs {
     /// Write what was done to a JSON file
     #[arg(long, value_name = "FILE")]
     report: Option<PathBuf>,
-    /// Print each command that runs
+    /// Print each command that runs, and what every test says
     #[arg(short, long)]
     verbose: bool,
 }
 
 /// 0 is success, 1 a failed build, and 2 a mistake in the request or the manifests.
 pub fn main() -> ExitCode {
-    let Command::Build(args) = Cli::parse().command;
-    let ready = match prepare(&args) {
-        Ok(ready) => ready,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(2);
-        }
-    };
+    // First, while there is only one thread.
+    crate::process::guard();
+    let command = Cli::parse().command;
     // What it leaves behind is a dead run's, which the next one clears.
     let stop = ctrlc::set_handler(|| {
         crate::process::kill_all();
@@ -66,20 +90,82 @@ pub fn main() -> ExitCode {
     if let Err(e) = stop {
         eprintln!("warning: cannot handle Ctrl-C: {e}");
     }
-    match build(&args, ready) {
+    let done = match &command {
+        Command::Build(args) => build(args),
+        Command::Test(args) => test(args),
+    };
+    match done {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
-        Err(e) => {
+        Err((e, code)) => {
             eprintln!("error: {e}");
-            ExitCode::from(1)
+            let (Command::Build(BuildArgs { common, .. }) | Command::Test(TestArgs { common, .. })) = &command;
+            if let Some(root) = manifest::around(&common.directory).filter(|_| code == 2) {
+                eprintln!("{} looks like the workspace; run robin there, or with -C", root.display());
+            }
+            ExitCode::from(code)
         }
     }
 }
 
-type Ready = (manifest::Workspace, Vec<Request>, budget::Limits);
+/// Whether all went well. An error comes with the exit code it calls for.
+type Outcome<T> = std::result::Result<T, (Error, u8)>;
 
-fn prepare(args: &BuildArgs) -> Result<Ready> {
-    let ws = manifest::load(&args.directory)?;
+fn mistake(e: Error) -> (Error, u8) {
+    (e, 2)
+}
+
+fn failure(e: Error) -> (Error, u8) {
+    (e, 1)
+}
+
+fn build(args: &BuildArgs) -> Outcome<bool> {
+    let targets = args.requests.iter().map(|r| Some(r.split_once(':')?.1.to_string())).collect();
+    let ws = load(&args.common, targets)?;
+    let requests = requests(args, &ws).map_err(mistake)?;
+    let options = options(&args.common, args.keep_going).map_err(mistake)?;
+    let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
+    Ok(report.failures.is_empty())
+}
+
+fn test(args: &TestArgs) -> Outcome<bool> {
+    if cfg!(windows) {
+        return Err(mistake(Error("Robin cannot run tests on Windows, where it only cross-compiles".into())));
+    }
+    let ws = load(&args.common, None)?;
+    let mut resolved =
+        resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
+    let mut tests = std::mem::take(&mut resolved.tests);
+    test::choose(&mut tests, &args.filters, &args.label, &args.exclude_label).map_err(mistake)?;
+    let programs: BTreeSet<String> = tests.values().map(|t| t.run.clone()).collect();
+    let request = Request { resolved, targets: programs.into_iter().collect() };
+    let options = options(&args.common, false).map_err(mistake)?;
+    let report = run(&args.common, &ws, vec![request], &options).map_err(failure)?;
+    if !report.failures.is_empty() {
+        return Ok(false);
+    }
+    test::run(&ws.root, &args.build, &tests, &report.programs, &options, args.junit.as_deref()).map_err(failure)
+}
+
+fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
+    let root = manifest::open(&args.directory).map_err(mistake)?;
+    let cache = Cache::open(&cache_folder().map_err(mistake)?).map_err(failure)?;
+    // Here too, since a run may end before it builds anything.
+    cache.sweep(&root.join(".robin/tmp"));
+    let fetcher = Fetcher::new(&root, &cache, args.rehash);
+    let (mut fetched, mut failed) = (false, false);
+    let ws = manifest::load_with(&root, targets.as_ref(), &mut |name, what| {
+        fetched = true;
+        fetcher.fetch(name, what).inspect_err(|_| failed = true)
+    });
+    let ws = ws.map_err(|e| (e, if failed { 1 } else { 2 }))?;
+    if fetched {
+        fetcher.save().map_err(failure)?;
+    }
+    Ok(ws)
+}
+
+fn overrides(args: &CommonArgs) -> Result<BTreeMap<String, String>> {
     let mut options = BTreeMap::new();
     for option in &args.options {
         let Some((name, value)) = option.split_once('=') else {
@@ -87,6 +173,11 @@ fn prepare(args: &BuildArgs) -> Result<Ready> {
         };
         options.insert(name.to_string(), value.to_string());
     }
+    Ok(options)
+}
+
+fn requests(args: &BuildArgs, ws: &manifest::Workspace) -> Result<Vec<Request>> {
+    let options = overrides(&args.common)?;
     // Several targets of one build are one request; a build without a target means all of it.
     let mut builds: Vec<(&str, Vec<String>, bool)> = Vec::new();
     for request in &args.requests {
@@ -109,23 +200,34 @@ fn prepare(args: &BuildArgs) -> Result<Ready> {
         }
     }
     let mut requests = Vec::new();
+    // All of a build is all of the workspace's own.
+    let own = || ws.libraries.iter().filter(|(_, l)| !l.fetched).map(|(name, _)| name.clone()).collect();
+    let has_others = ws.libraries.values().any(|l| l.fetched);
     for (build, targets, all) in builds {
-        let targets = if all { vec![] } else { targets };
-        requests.push(Request { resolved: resolve::resolve(&ws, build, &options)?, targets });
+        let targets = match (all, has_others) {
+            (true, true) => own(),
+            (true, false) => vec![],
+            (false, _) => targets,
+        };
+        requests.push(Request { resolved: resolve::resolve(ws, build, &options)?, targets });
     }
-    Ok((ws, requests, budget::limits()?))
+    Ok(requests)
 }
 
-fn build(args: &BuildArgs, (ws, requests, limits): Ready) -> Result<bool> {
-    let options = Options {
+fn options(args: &CommonArgs, keep_going: bool) -> Result<Options> {
+    let limits = budget::limits()?;
+    Ok(Options {
         jobs: args.jobs.unwrap_or(limits.cores).clamp(1, limits.cores),
         limits,
-        keep_going: args.keep_going,
+        keep_going,
         rehash: args.rehash,
         verbose: args.verbose,
         cache: cache_folder()?,
-    };
-    let report = exec::build(&ws, requests, &options)?;
+    })
+}
+
+fn run(args: &CommonArgs, ws: &manifest::Workspace, requests: Vec<Request>, options: &Options) -> Result<exec::Report> {
+    let report = exec::build(ws, requests, options)?;
     for failure in &report.failures {
         eprintln!("{failure}\n");
     }
@@ -139,7 +241,7 @@ fn build(args: &BuildArgs, (ws, requests, limits): Ready) -> Result<bool> {
     } else {
         eprintln!("failed after {seconds:.2} s: {} errors", report.failures.len());
     }
-    Ok(report.failures.is_empty())
+    Ok(report)
 }
 
 fn cache_folder() -> Result<PathBuf> {
