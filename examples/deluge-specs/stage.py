@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 SPECS = ["base/alloc", "base/numeric/unsafe_math", "effects", "music", "serialization"]
 WANTED = [
     "src",
-    "third_party/clap",
+    "third_party/clap/clap",  # not its VERSION, which a Mac takes for the header <version>
     *(f"tests/unit/{folder}" for folder in SPECS),
     "tests/unit/base/numeric/divide_spec.cpp",  # which the one in unsafe_math includes
     "tests/unit/dsp/*.h",
