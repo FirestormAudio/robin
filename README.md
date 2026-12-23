@@ -10,7 +10,7 @@ Robin is a build system for C++23 and C++26 modules, written in Rust and designe
   branch you have built before compiles nothing again.
 - **Identical output.** The same sources give the same bytes, whichever folder they are built in.
 - **Considerate of your machine.** Builds that run at the same time share one limit on cores and memory.
-- **Fast when idle.** Checking 3,000 up-to-date sources takes about 60 ms on a 32-core Linux machine.
+- **Fast when idle.** Checking 3,000 up-to-date sources takes less than a tenth of a second on a 32-core Linux machine.
 
 ## Requirements
 
@@ -94,7 +94,8 @@ robin build debug
 ```
 
 The library is written to `.robin/out/debug/libgreet.a`. Robin keeps all its files for a workspace in `.robin`,
-which Git ignores.
+which Git ignores. It removes those that no build has used for two weeks, and the outputs of targets that no longer
+exist.
 
 ## Tests
 
@@ -161,6 +162,7 @@ sha256 = "..."
 
 Its targets can then be used like your own, and `{fmt}` stands for its folder. Robin fetches a dependency only when a
 target you build may use it, and once for all checkouts. This needs `git` or `curl`.
+
 For a repository with submodules, set `submodules = true`. If you change files in `.robin/fetch`, Robin puts them back
 and says so.
 
@@ -193,6 +195,10 @@ folder whenever no build is running.
 - Linking needs `ld.lld` beside Clang, except on macOS, where Robin uses the system's linker.
 - Two Cargo targets in one program can clash, since each holds a copy of Rust's standard library. One package that
   uses both avoids that.
+- Robin sees which files inline assembly reads with `.incbin` or `.include` only if they are named in a string. It warns
+  about names that a macro makes.
+- On a Mac, a process that a test starts in a session of its own is stopped if the test times out, but not noticed if
+  the test ends by itself.
 - Flags that read more flags from a file (`@file` and `--config`) are refused.
 - Changing a generated header recompiles every source that has the header's folder on its include path.
 

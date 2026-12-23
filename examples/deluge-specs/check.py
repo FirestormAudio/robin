@@ -1,7 +1,7 @@
 """Builds and runs Deluge's specs with Robin and compares them with CMake's.
 
 Usage: check.py <deluge checkout> <scratch folder> [--robin <program>] [--toolchain <folder>] [--commit <name>]
-                [--cmake <build folder> | --no-cmake] [--plain-clang]
+                [--cmake <build folder> | --no-cmake] [--flags-only] [--plain-clang]
 """
 
 import argparse
@@ -152,6 +152,7 @@ def main():
     parser.add_argument("--commit", default="HEAD", help="the Deluge commit to build")
     parser.add_argument("--cmake", type=Path, help="CMake's build of the same commit (default: build/test-host)")
     parser.add_argument("--no-cmake", action="store_true", help="only build and run the specs")
+    parser.add_argument("--flags-only", action="store_true", help="CMake's build is only configured: compare no output")
     parser.add_argument("--plain-clang", action="store_true", help="for a Clang with the bug that the README describes")
     options = parser.parse_args()
     scratch = options.scratch.resolve() / "robin-deluge-specs"
@@ -182,11 +183,12 @@ def main():
         compare_flags(robin_commands(root, done.stdout), cmake_commands(tree, build))
         theirs = cmake_tests(build)
         need(set(ours) == set(theirs), f"only one has {sorted(set(ours) ^ set(theirs))}")
-        for name, command in theirs.items():
+        for name, command in () if options.flags_only else theirs.items():
             program = root / ".robin/out" / BUILD / Path(command[0]).name
             mine, other = said_by([str(program), *command[1:]], root), said_by(command, build)
             need(mine == other, f"{name} says something else:\n--- Robin's\n{mine}\n--- CMake's\n{other}")
-        print(f"{len(theirs)} specs say what CMake's do")
+        if not options.flags_only:
+            print(f"{len(theirs)} specs say what CMake's do")
     print("all checks passed")
 
 

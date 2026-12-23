@@ -21,7 +21,8 @@ rustup installs by itself.
 - `overlay/cppspec.star` is a rule that makes one program from a folder of specs, and one test for each spec.
 - `check.py <deluge checkout> <scratch folder>` builds and runs everything, and compares the specs' names, what they say
   and all compile flags with CMake's. It needs CMake's build of the same commit, in `build/test-host` or where
-  `--cmake` says, made with the same compiler.
+  `--cmake` says, made with the same compiler. With `--flags-only`, that build only has to be configured, and what
+  the specs say is not compared.
 
 ## Clang 23.1
 

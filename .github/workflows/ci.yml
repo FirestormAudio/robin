@@ -39,7 +39,7 @@ jobs:
       - name: Install clang (Linux)
         if: matrix.name == 'linux'
         run: |
-          pacman -Syu --noconfirm --needed base-devel clang git lld llvm openssl python rustup
+          pacman -Syu --noconfirm --needed base-devel clang cmake git lld llvm ninja openssl python rustup
           git config --global --add safe.directory '*'
           echo ROBIN_TEST_LLVM=/usr >> "$GITHUB_ENV"
       - name: Install clang (macOS)
@@ -80,6 +80,19 @@ jobs:
       - name: A build with nothing to do
         if: ${{ !cancelled() && env.DBT }} # also after a failed test
         run: cargo test --release --test noop -- --ignored --nocapture
+      # The examples compare their flags with those of CMake's build, which only has to be configured for that.
+      - name: Configure Deluge's own build
+        if: ${{ !cancelled() && env.DBT && matrix.name == 'linux' }}
+        run: |
+          deluge="$PWD/target/deluge"
+          mkdir -p "$deluge/toolchain/v30"
+          ln -s "$DBT" "$deluge/toolchain/v30/linux-x86_64"
+          export DBT_TOOLCHAIN_PATH="$deluge" DELUGE_FW_ROOT="$deluge"
+          cd "$deluge"
+          cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_TOOLCHAIN_FILE="$deluge/scripts/cmake/CMakeToolchainDelugeClang.cmake"
+          cmake -S tests/trees/host -B build/test-host -G "Ninja Multi-Config" \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
       - name: Deluge's base libraries
         if: ${{ !cancelled() && env.DBT }} # also after a failed test
         env:
@@ -90,8 +103,9 @@ jobs:
           robin=target/release/robin
           if [ "$RUNNER_OS" = Windows ]; then robin=$robin.exe; fi
           "$python" examples/deluge-base/check.py target/deluge target --robin "$PWD/$robin" --toolchain "$DBT" \
-            --no-cmake --builds $BUILDS
+            ${{ matrix.name != 'linux' && '--no-cmake' || '' }} --builds $BUILDS
       - name: Deluge's specs
         if: ${{ !cancelled() && env.DBT && matrix.name != 'windows' }} # also after a failed test
         run: |
-          python3 examples/deluge-specs/check.py target/deluge target --toolchain "$DBT" --no-cmake --plain-clang
+          python3 examples/deluge-specs/check.py target/deluge target --toolchain "$DBT" \
+            ${{ matrix.name == 'linux' && '--flags-only' || '--no-cmake' }} --plain-clang
