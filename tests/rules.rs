@@ -292,3 +292,19 @@ fn a_wrong_when_of_a_rule_names_no_line() {
     // Its settings are in no file that has lines.
     assert!(said.contains("use_it/robin.toml (r `it`): library `it`: when.nowhere"), "{said}");
 }
+
+#[test]
+fn files_that_generated_assembly_reads_count() {
+    let rule = r#"
+def _r(ctx):
+    text = 'asm(".data\\nit_data: .incbin \\"use_it/x.bin\\"\\n");\nint it;\n'
+    ctx.library(ctx.name, sources = [ctx.write("it.cpp", text)])
+
+r = rule(implementation = _r, attrs = {})
+"#;
+    let s = space(rule, "[r.it]\n");
+    s.put("use_it/x.bin", "1");
+    s.build(&["debug:it"]);
+    s.put("use_it/x.bin", "2");
+    assert_eq!(s.build(&["debug:it"]).list().len(), 2);
+}

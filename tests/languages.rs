@@ -150,3 +150,54 @@ fn what_is_embedded_is_not_read_as_assembly() {
     s.put("low/manual.txt", "To embed a file:\n.incbin \\name\n");
     s.build(&["debug:low"]);
 }
+
+#[test]
+fn embedded_files_count_however_they_are_named() {
+    // A continued line, as an editor on Windows saves it.
+    let windows = "asm(\".data\\n\\\r\na_data: .incbin \\\"low/a.bin\\\"\\n\");\r\nint a;\r\n";
+    let s = space(&[("a.cpp", windows), ("b.cpp", "asm(\".data\\nb_data: .incbin \\\"b.bin\\\"\\n\");\nint b;\n")]);
+    // Clang tells the assembler of its folders in an order of its own.
+    s.edit("low/robin.toml", "defines", "flags = [\"-isystemlow/sys\", \"-iquotelow/sys\", \"-Ilow/inc\"]\ndefines");
+    for file in ["low/a.bin", "low/sys/b.bin", "low/inc/b.bin"] {
+        s.put(file, "1");
+    }
+    s.build(&["debug:low"]);
+    s.put("low/a.bin", "2");
+    assert_eq!(s.build(&["debug:low"]).list(), ["archive low", "compile low/a.cpp"]);
+    s.put("low/inc/b.bin", "2");
+    assert_eq!(s.build(&["debug:low"]).list(), ["archive low", "compile low/b.cpp"]);
+}
+
+#[test]
+fn a_macro_in_a_file_that_inline_assembly_includes_is_warned_of() {
+    let s = space(&[("a.cpp", "asm(\".include \\\"low/m.inc\\\"\\n.data\\nembed low/x.bin\\n\");\nint a;\n")]);
+    s.put("low/m.inc", ".macro embed name\n.incbin \"\\name\"\n.endm\n");
+    s.put("low/x.bin", "1");
+    let out = s.try_build(&["debug:low"]);
+    assert!(out.status.success() && stderr(&out).contains("low/m.inc: `.incbin"), "{}", stderr(&out));
+}
+
+/// Such as one from an archive, or from a computer whose clock is ahead.
+#[test]
+fn an_embedded_file_from_the_future_does_not_hold_the_build_up() {
+    for (name, text) in [
+        ("a.cpp", "asm(\".data\\na_data: .incbin \\\"low/x.bin\\\"\\n\");\nint a;\n"),
+        ("b.s", ".data\n.incbin \"low/x.bin\"\n"),
+    ] {
+        let s = space(&[(name, text)]);
+        s.put("low/x.bin", "1");
+        let file = std::fs::File::options().write(true).open(s.root.join("low/x.bin")).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(86400)).unwrap();
+        let mut robin = s.command(&["debug:low"]).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let begun = std::time::Instant::now();
+        while robin.try_wait().unwrap().is_none() {
+            if begun.elapsed().as_secs() > 15 {
+                robin.kill().unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let out = robin.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", stderr(&out));
+        assert!(stderr(&out).contains("keep changing"), "{name}: {}", stderr(&out));
+    }
+}

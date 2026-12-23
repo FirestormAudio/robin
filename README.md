@@ -197,6 +197,7 @@ folder whenever no build is running.
   uses both avoids that.
 - Robin sees which files inline assembly reads with `.incbin` or `.include` only if they are named in a string. It warns
   about names that a macro makes.
+- On Linux, a process that a test starts in a session of its own and without its environment is not noticed.
 - On a Mac, a process that a test starts in a session of its own is stopped if the test times out, but not noticed if
   the test ends by itself.
 - Flags that read more flags from a file (`@file` and `--config`) are refused.

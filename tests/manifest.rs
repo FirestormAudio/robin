@@ -144,21 +144,3 @@ fn unknown_references_are_errors() {
         assert!(e.contains(wanted) && e.contains("robin.toml"), "{e}");
     }
 }
-
-#[test]
-fn a_missing_include_folder_is_an_error() {
-    for (setting, wrong) in [
-        ("include_dirs = [\"inc\", \"icn\"]", true),
-        ("public.system_include_dirs = [\"icn\"]", true),
-        ("when.device.include_dirs = [\"icn\"]", true),
-        ("include_dirs = [\"inc\", \"{made}/icn\"]", false),
-    ] {
-        let lib = format!("[library.a]\nsources = [\"x.cpp\"]\n{setting}\n");
-        let dir = workspace(&[("a/robin.toml", &lib), ("a/x.cpp", ""), ("a/inc/x.h", "")]);
-        if wrong {
-            assert!(error(&dir).contains("a/robin.toml: library `a`: there is no folder `a/icn`"), "{}", error(&dir));
-        } else {
-            load(dir.path()).unwrap();
-        }
-    }
-}

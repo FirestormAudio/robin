@@ -177,6 +177,29 @@ fn putting_edits_back_is_said() {
     run("git", &["commit", "-q", "-a", "-m", "two"], &dir);
     s.edit("robin.toml", &old, &run("git", &["rev-parse", "HEAD"], &dir));
     assert!(!build(&["debug"]).contains("changed"));
+    // Nobody need have changed anything for a file to be there, such as one that a tool keeps beside its own.
+    s.put(".robin/fetch/dep/src/made.pyc", "x");
+    let said = build(&["debug"]);
+    assert!(said.contains("removed .robin/fetch/dep/src/made.pyc") && !said.contains("changed"), "{said}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_version_that_only_changes_what_can_run_is_followed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (s, dir) = from_git();
+    s.build(&["debug"]);
+    let path = s.root.join(".robin/fetch/dep/src/dep.cpp");
+    let can_run = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o111 != 0;
+    assert!(!can_run());
+    for (mode, expected) in [("+x", true), ("-x", false)] {
+        let old = run("git", &["rev-parse", "HEAD"], &dir);
+        run("git", &["update-index", &format!("--chmod={mode}"), "src/dep.cpp"], &dir);
+        run("git", &["commit", "-q", "-m", mode], &dir);
+        s.edit("robin.toml", &old, &run("git", &["rev-parse", "HEAD"], &dir));
+        s.build(&["debug"]);
+        assert_eq!(can_run(), expected);
+    }
 }
 
 #[test]
@@ -237,6 +260,16 @@ fn submodules_are_fetched_if_asked_for() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(s.read(".robin/fetch/dep/inner/src/dep.cpp"), LIBRARY[1].1);
     assert!(!s.root.join(".robin/fetch/dep/inner/.git").exists());
+    // Some are not meant to be there.
+    let old = run("git", &["rev-parse", "HEAD"], &outer);
+    write(&outer, &[("src.cpp", "int outer;\n")]);
+    run("git", &["config", "-f", ".gitmodules", "submodule.inner.update", "none"], &outer);
+    run("git", &["add", ".gitmodules", "src.cpp"], &outer);
+    run("git", &["commit", "-q", "-m", "two"], &outer);
+    s.edit("robin.toml", &old, &run("git", &["rev-parse", "HEAD"], &outer));
+    let said = stderr(&build());
+    assert!(said.contains("inner") && !said.contains("cannot fetch"), "{said}");
+    assert!(s.root.join(".robin/fetch/dep/src.cpp").exists());
     // Without the setting, its folder is empty.
     s.edit("robin.toml", "submodules = true", "submodules = false");
     assert!(!build().status.success());

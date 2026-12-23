@@ -1067,10 +1067,6 @@ fn finish_paths(tree: &Tree, place: &Place, settings: &mut Settings) -> Result<(
     ] {
         for path in list {
             *path = inside(place.dir, path).map_err(|e| place.error(e))?;
-            // Clang says nothing of a folder that is not there. What `{…}` stands for is only known later.
-            if !path.contains('{') && !tree.root.join(&*path).is_dir() {
-                return Err(place.error(format!("there is no folder `{path}` to include from")));
-            }
         }
     }
     let files = std::mem::take(&mut settings.files);

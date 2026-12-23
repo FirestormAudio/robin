@@ -370,3 +370,31 @@ fn std_is_found_where_clang_does_not_look() {
     let out = s.command(&["debug:alone"]).env("ROBIN_TEST_LLVM", &tools).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+#[test]
+fn a_missing_include_folder_is_an_error() {
+    let build = |setting: &str, target: &str| {
+        let s = Space::small();
+        s.put("a/robin.toml", &format!("[library.a]\nsources = [\"a.cpp\"]\n{setting}\n"));
+        s.put("a/a.cpp", "int a;\n");
+        s.put("a/inc/a.h", "");
+        s.try_build(&[target])
+    };
+    for setting in [
+        "include_dirs = [\"inc\", \"icn\"]",
+        "public.system_include_dirs = [\"icn\"]",
+        "when.debug.include_dirs = [\"icn\"]",
+    ] {
+        let said = stderr(&build(setting, "debug:a"));
+        assert!(said.contains("a/robin.toml: library `a`: there is no folder `a/icn`"), "{said}");
+    }
+    // It may be there on another system, or for whoever wants that library.
+    for (setting, target) in [
+        ("when.release.system_include_dirs = [\"/nowhere/include\"]", "debug:a"),
+        ("system_include_dirs = [\"/nowhere/include\"]", "debug:app"),
+        ("include_dirs = [\"inc\"]", "debug:a"),
+    ] {
+        let out = build(setting, target);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+}

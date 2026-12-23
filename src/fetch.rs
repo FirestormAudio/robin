@@ -78,10 +78,19 @@ impl<'a> Fetcher<'a> {
         let place = || -> Result<bool> {
             let known = self.cache.get::<Tree>(Kind::Actions, key);
             let Some(tree) = known else { return Ok(false) };
-            let Some(changed) = self.place(name, &tree)? else { return Ok(false) };
-            if was && let Some(first) = changed.first() {
-                let more = if changed.len() > 1 { format!(" and {} more", changed.len() - 1) } else { String::new() };
-                eprintln!("warning: {first}{more} had been changed, and is as fetched again");
+            let Some((changed, extra)) = self.place(name, &tree)? else { return Ok(false) };
+            let some = |files: &[String]| match files {
+                [first, rest @ ..] if was => {
+                    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+                    Some(format!("{first}{more}"))
+                }
+                _ => None,
+            };
+            if let Some(files) = some(&changed) {
+                eprintln!("warning: {files} had been changed, and is as fetched again");
+            }
+            if let Some(files) = some(&extra) {
+                eprintln!("removed {files}, which `{name}` does not have");
             }
             Ok(true)
         };
@@ -207,7 +216,8 @@ impl<'a> Fetcher<'a> {
             let path = if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") };
             let file = tree.join(&path);
             match about.split(' ').next().unwrap_or_default() {
-                "160000" if submodules => self.collect(git, tree, &path, true, packed)?,
+                // One that is not to be checked out has no files.
+                "160000" if submodules && file.join(".git").exists() => self.collect(git, tree, &path, true, packed)?,
                 "160000" => {}
                 // With `core.symlinks` off, a link is a file that says where it leads.
                 "120000" => {
@@ -303,9 +313,9 @@ impl<'a> Fetcher<'a> {
         self.cache.put_file(&aside)
     }
 
-    /// Makes the dependency's folder hold `tree` and nothing else, and returns the files that were not so. None if the
-    /// cache has lost any of it.
-    fn place(&self, name: &str, tree: &Tree) -> Result<Option<Vec<String>>> {
+    /// Makes the dependency's folder hold `tree` and nothing else. Returns the files that were not so, and those it
+    /// removed. None if the cache has lost any of it.
+    fn place(&self, name: &str, tree: &Tree) -> Result<Option<(Vec<String>, Vec<String>)>> {
         let folder = folder(name);
         let scratch = self.root.join(".robin/tmp");
         std::fs::create_dir_all(&scratch).map_err(|e| Error(format!("cannot create .robin/tmp: {e}")))?;
@@ -335,8 +345,8 @@ impl<'a> Fetcher<'a> {
             _ => Ok(()),
         };
         let mut changed = Vec::new();
-        for path in extra.difference(&wanted) {
-            changed.push(path.clone());
+        let removed: Vec<String> = extra.difference(&wanted).cloned().collect();
+        for path in &removed {
             gone(std::fs::remove_file(self.root.join(path)), path)?;
         }
         // The inner ones were found after those around them.
@@ -346,11 +356,15 @@ impl<'a> Fetcher<'a> {
         for (path, item) in tree {
             let path = format!("{folder}/{path}");
             let there = extra.contains(&path);
+            let to = self.root.join(&path);
             if there && self.files.hash(&path).is_ok_and(|hash| hash == item.blob) {
-                continue;
+                if files::is_executable(&to, item.executable) == item.executable {
+                    continue;
+                }
+                // It is made again below, with the right permissions.
+                let _ = std::fs::remove_file(&to);
             }
             self.files.forget(&path);
-            let to = self.root.join(&path);
             changed.push(path);
             if !self.cache.copy_out(item.blob, &to, &scratch)? {
                 return Ok(None);
@@ -359,7 +373,7 @@ impl<'a> Fetcher<'a> {
                 files::make_executable(&to)?;
             }
         }
-        Ok(Some(changed))
+        Ok(Some((changed, removed)))
     }
 
     fn run(&self, program: &str, args: Vec<String>, cwd: &Path) -> Result<Done> {

@@ -113,16 +113,25 @@ impl Cache {
         good
     }
 
-    /// Removes what dead processes left here and in `scratch`, a folder of files and folders with scratch names.
+    /// Removes what dead processes left here and in `scratch`, a folder of files and folders with scratch names. That
+    /// may also hold those of processes with another cache, of which we cannot tell; they get a day.
     pub fn sweep(&self, scratch: &Path) {
+        const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+        let own = self.dir.join("tmp");
+        let leases = self.dir.join("leases");
         let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().collect::<Vec<_>>();
-        for entry in list(&self.dir.join("tmp")).into_iter().chain(list(scratch)) {
+        for entry in list(&own).into_iter().chain(list(scratch)) {
             let name = entry.file_name().to_string_lossy().into_owned();
             let owner = name.rsplit_once('-').map_or("", |(owner, _)| owner);
             if owner.is_empty() || self.is_alive(owner) {
                 continue;
             }
             let path = entry.path();
+            let modified = entry.metadata().and_then(|meta| meta.modified());
+            let is_old = modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > DAY));
+            if !path.starts_with(&own) && !leases.join(owner).exists() && !is_old {
+                continue;
+            }
             let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
         }
         // Last, since they say whose the rest was.

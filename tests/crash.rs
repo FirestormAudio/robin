@@ -96,8 +96,16 @@ fn a_run_that_goes_wrong_early_clears_scratch_too() {
     // As a process that no longer runs would have named it.
     let left = s.root.join(".robin/tmp/1-1-0-5");
     fs::create_dir_all(&left).unwrap();
+    // One that uses another cache may still be at it.
     assert_eq!(s.try_build(&["nonsense"]).status.code(), Some(2));
-    assert!(!left.exists());
+    assert!(left.exists());
+    // Windows opens no folders this way.
+    if cfg!(unix) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        fs::File::open(&left).unwrap().set_modified(old).unwrap();
+        assert_eq!(s.try_build(&["nonsense"]).status.code(), Some(2));
+        assert!(!left.exists());
+    }
 }
 
 #[test]
@@ -112,7 +120,10 @@ fn live_runs_scratch_is_left_alone() {
     }
     s.build(&["debug"]);
     assert!(ours.iter().all(|f| f.exists()));
+    // What it says of itself stays behind if it is killed.
+    let lease = s.cache.join("v1/leases").join(alive.lease());
     drop(alive);
+    fs::write(lease, "").unwrap();
     s.build(&["debug"]);
     assert!(!ours.iter().any(|f| f.exists()));
 }

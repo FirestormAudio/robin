@@ -56,6 +56,8 @@ pub struct Library {
     pub file: String,
     /// The libraries it lists itself that an executable must link along with it.
     pub links: Vec<String>,
+    /// The include folders it names itself, for its own sources or for others.
+    pub include_dirs: Vec<String>,
     pub link_flags: Vec<String>,
     pub system_libs: Vec<String>,
     /// How many sources go in a batch, if any do.
@@ -348,6 +350,13 @@ impl<'a> Active<'a> {
             visible,
             file: library.file.clone(),
             links: self.links(name)?.into_iter().map(String::from).collect(),
+            include_dirs: [
+                list(|b| &b.include_dirs)?,
+                list(|b| &b.system_include_dirs)?,
+                list(|b| &b.public.include_dirs)?,
+                list(|b| &b.public.system_include_dirs)?,
+            ]
+            .concat(),
             link_flags: list(|b| &b.link_flags)?,
             system_libs: list(|b| &b.system_libs)?,
             unity: blocks.iter().filter_map(|b| b.unity).next_back().filter(|n| *n > 1),

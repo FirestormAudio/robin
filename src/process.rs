@@ -180,7 +180,7 @@ mod system {
         format!("{}-{since:x}", std::process::id())
     });
 
-    /// Adds a group to those the guard has to stop, or takes it back if negative.
+    /// Adds a group to those the guard has to stop, or takes it back if negative. Zero says that tests will run.
     fn tell_guard(group: i32) {
         if let Some(pipe) = GUARD.get() {
             let bytes = group.to_ne_bytes();
@@ -223,11 +223,13 @@ mod system {
     /// Notes the groups told to `pipe` until it ends, and then stops those left.
     fn keep_guard(pipe: i32) {
         let mut groups = BTreeSet::new();
+        let mut tests = false;
         let mut bytes = [0; 4];
         loop {
             // SAFETY: the buffer is as long as it says.
             match unsafe { libc::read(pipe, bytes.as_mut_ptr().cast(), bytes.len()) } {
                 4 => match i32::from_ne_bytes(bytes) {
+                    0 => tests = true,
                     group if group > 0 => drop(groups.insert(group)),
                     group => drop(groups.remove(&-group)),
                 },
@@ -239,8 +241,10 @@ mod system {
             // SAFETY: Robin had not yet waited for the leaders of these when it ended.
             unsafe { libc::killpg(*group, libc::SIGKILL) };
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = tests;
         #[cfg(target_os = "linux")]
-        if !groups.is_empty() {
+        if tests {
             stop_marked(&format!("{TEST}={}.", *MARK));
         }
     }
@@ -378,6 +382,8 @@ mod system {
         // It ends with a point too, or the first test would take the tenth for its own.
         let mark = format!("{}.{}.", *MARK, NEXT.fetch_add(1, Ordering::Relaxed));
         command.env(TEST, &mark);
+        // First, since we may be killed as soon as it runs.
+        tell_guard(0);
         let begun = Instant::now();
         let pid = start(&mut command)?.id() as i32;
         let mut pause = Duration::from_micros(500);

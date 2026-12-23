@@ -186,7 +186,9 @@ fn id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
 /// Whether `path` still leads to `file`, which was opened there.
 pub fn is_at(file: &std::fs::File, path: &Path) -> bool {
     let there = std::fs::File::open(path).and_then(|there| id(&there));
-    there.is_ok_and(|there| id(file).is_ok_and(|ours| ours == there))
+    // Some network drives of Windows have no such numbers.
+    let ours = id(file);
+    (ours.is_err() && cfg!(windows)) || there.is_ok_and(|there| ours.is_ok_and(|ours| ours == there))
 }
 
 /// Timestamps can be this coarse, so a file changed more recently than this may change again unseen.
@@ -368,6 +370,21 @@ impl Files {
     #[cfg(test)]
     fn remembered(&self) -> Vec<String> {
         self.before.keys().cloned().collect()
+    }
+}
+
+/// Whether a file can be run. On Windows, that is nothing a file says of itself.
+pub fn is_executable(path: &Path, otherwise: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = otherwise;
+        std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        otherwise
     }
 }
 

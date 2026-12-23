@@ -305,6 +305,18 @@ impl Runner<'_> {
                 fail!("{} (library `{}`): this is not a C++, C or assembly source", unit.source, unit.library);
             }
         }
+        for library in libraries.iter().filter(|l| pool.contains(&l.name)) {
+            // Clang says nothing of a folder that is not there. One in a command's outputs is that command's affair.
+            let missing = |dir: &&String| !dir.contains('{') && !self.ws.root.join(dir).is_dir();
+            if let Some(dir) = library.include_dirs.iter().find(missing) {
+                fail!(
+                    "{}: {} `{}`: there is no folder `{dir}` to include from",
+                    library.file,
+                    library.kind,
+                    library.name
+                );
+            }
+        }
         for library in &mut libraries {
             if let Some(size) = library.unity {
                 library.units = self.batch(&library.name, std::mem::take(&mut library.units), size)?;
