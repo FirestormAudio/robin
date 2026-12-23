@@ -105,6 +105,14 @@ pub struct Profile {
     #[serde(default)]
     pub debug: Vec<String>,
     pub lto: Option<Lto>,
+    /// Clang's names of the sanitizers that check the workspace's own code.
+    #[serde(default)]
+    pub sanitize: Vec<String>,
+    /// A file that says what they leave out, in Clang's format.
+    pub sanitize_ignore: Option<String>,
+    /// Whether they check fetched code and `std` as well.
+    #[serde(default)]
+    pub sanitize_all: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -1107,6 +1115,13 @@ impl Workspace {
     fn check_references(&self) -> Result<()> {
         for (name, platform) in &self.platforms {
             known(&self.toolchains, "toolchain", &platform.toolchain, NAME, &format!("platform `{name}`"))?;
+        }
+        for (name, profile) in &self.profiles {
+            let extra =
+                [("sanitize_ignore", profile.sanitize_ignore.is_some()), ("sanitize_all", profile.sanitize_all)];
+            if let Some((key, _)) = extra.iter().find(|(_, given)| *given && profile.sanitize.is_empty()) {
+                fail!("{NAME}: profile `{name}`: `{key}` needs `sanitize`");
+            }
         }
         for (name, option) in &self.options {
             if !option.values.contains(&option.default) {

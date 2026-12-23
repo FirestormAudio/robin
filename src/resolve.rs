@@ -1,5 +1,7 @@
 //! Turns the manifests and a build name into compile units with their flags.
-use crate::manifest::{Command, Intent, Kind, Lto, Public, Settings, Std, Test, When, Workspace, glob};
+use crate::manifest::{
+    Command, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, When, Workspace, glob,
+};
 use crate::{Error, Result, fail, fetch, files};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -192,25 +194,21 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     };
 
     let profile = &ws.profiles[&chosen.profile];
-    let mut platform_flags = BTreeMap::new();
-    for language in Language::ALL {
-        let mut flags = platform.flags.clone();
-        flags.extend_from_slice(only(language, &platform.cxx_flags, &platform.c_flags));
-        flags.extend(platform.defines.iter().map(|d| format!("-D{d}")));
-        flags.extend(profile.flags.iter().cloned());
-        flags.extend_from_slice(only(language, &profile.cxx_flags, &profile.c_flags));
-        flags.extend(profile.defines.iter().map(|d| format!("-D{d}")));
-        flags.extend(profile.lto.map(|lto| match lto {
-            Lto::Thin => "-flto=thin".to_string(),
-            Lto::Full => "-flto=full".to_string(),
-        }));
-        let flags = active.expand_all(&flags).map_err(|e| in_file("robin.toml", &format!("build `{build}`"), e))?;
-        platform_flags.insert(language, flags);
-    }
+    let flags_for = |sanitized: bool| -> Result<PlatformFlags> {
+        let of = |language| {
+            let flags = active.expand_all(&common_flags(platform, profile, language, sanitized));
+            Ok((language, flags.map_err(|e| in_file("robin.toml", &format!("build `{build}`"), e))?))
+        };
+        Language::ALL.into_iter().map(of).collect()
+    };
+    let own_flags = flags_for(true)?;
+    // For fetched code and `std`.
+    let mut platform_flags = flags_for(profile.sanitize_all)?;
 
     let mut libraries = Vec::new();
     for name in ordered(ws, &active)? {
-        libraries.push(active.library(name, &platform_flags)?);
+        let flags = if ws.libraries[name].fetched { &platform_flags } else { &own_flags };
+        libraries.push(active.library(name, flags)?);
     }
     let mut commands = BTreeMap::new();
     for (name, command) in &ws.commands {
@@ -228,6 +226,8 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     let mut std_flags = platform_flags[&Language::Cxx].clone();
     std_flags.extend(active.expand_all(&profile.speed).map_err(in_build)?);
     let mut link_flags = active.expand_all(&platform.link_flags).map_err(in_build)?;
+    // For the sanitizer's own library.
+    link_flags.extend(sanitizers(profile));
     link_flags.extend(active.expand_all(&profile.link_flags).map_err(in_build)?);
     let std = match &ws.toolchains[&platform.toolchain].std {
         None => None,
@@ -289,6 +289,30 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     };
     resolved.check_variants()?;
     Ok(resolved)
+}
+
+/// The flags that all sources of a language get, or all but fetched ones if `sanitized`.
+fn common_flags(platform: &Platform, profile: &Profile, language: Language, sanitized: bool) -> Vec<String> {
+    let mut flags = platform.flags.clone();
+    flags.extend_from_slice(only(language, &platform.cxx_flags, &platform.c_flags));
+    flags.extend(platform.defines.iter().map(|d| format!("-D{d}")));
+    if sanitized {
+        // Before the profile's own flags, which may take single checks out again.
+        flags.extend(sanitizers(profile));
+        flags.extend(profile.sanitize_ignore.iter().map(|file| format!("-fsanitize-ignorelist={file}")));
+    }
+    flags.extend(profile.flags.iter().cloned());
+    flags.extend_from_slice(only(language, &profile.cxx_flags, &profile.c_flags));
+    flags.extend(profile.defines.iter().map(|d| format!("-D{d}")));
+    flags.extend(profile.lto.map(|lto| match lto {
+        Lto::Thin => "-flto=thin".to_string(),
+        Lto::Full => "-flto=full".to_string(),
+    }));
+    flags
+}
+
+fn sanitizers(profile: &Profile) -> Option<String> {
+    (!profile.sanitize.is_empty()).then(|| format!("-fsanitize={}", profile.sanitize.join(",")))
 }
 
 /// Those of the two lists that `language` gets.

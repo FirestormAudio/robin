@@ -187,6 +187,22 @@ sources = ["neon/*.cpp"]
 A test is there wherever its program is, and can have an `only` of its own. Nothing that a build has may depend on a
 target that it does not have.
 
+## Sanitizers
+
+A profile can build with Clang's sanitizers:
+
+```toml
+[profile.checked]
+sanitize = ["address", "undefined"]
+sanitize_ignore = "sanitize.txt"              # optional: what they leave out, in Clang's format
+flags = ["-g", "-fno-sanitize-recover=all"]   # stop at the first fault, so that its test fails
+```
+
+This checks your own code, and links the sanitizer's library into every program. Fetched code and the standard library's
+modules are left out, since a fault there is seldom yours. For a sanitizer that needs to see everything, as `thread` does,
+set `sanitize_all = true`. The profile's `flags` come later on the command line, so `-fno-sanitize=vptr` takes a single
+check out again.
+
 ## Linking with another linker
 
 If Robin builds the C++ code of a program that Cargo or another tool links, a link list says what that has to link:
