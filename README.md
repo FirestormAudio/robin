@@ -137,6 +137,14 @@ run = "python"
 args = ["scripts/check_style.py"]
 ```
 
+`{name}` in `args` and `env` is the path of an executable or tool of that name. An executable is built first:
+
+```toml
+[test.size]
+run = "python"
+args = ["scripts/check_size.py", "{hello}"]
+```
+
 ```sh
 robin test debug                 # build and run all tests with the build `debug`
 robin test debug greet 'net*'    # those whose names contain `greet` or start with `net`

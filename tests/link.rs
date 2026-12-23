@@ -177,3 +177,21 @@ fn only_a_program_can_link_a_library_whole() {
     let out = s.try_build(&["debug:prog"]);
     assert!(stderr(&out).contains("library `other`: `link_whole` is for executables"), "{}", stderr(&out));
 }
+
+/// Linker scripts are named in flags, which nothing else reads.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linker_script_counts() {
+    let s = chain("deps");
+    s.put("prog/value.x", "value_from_script = 3;\n");
+    s.edit("prog/robin.toml", "private_deps", "link_flags = [\"-Wl,-T,prog/value.x\", \"-no-pie\"]\nprivate_deps");
+    let main = "extern char value_from_script;\nint main() { return (int)(long)&value_from_script; }\n";
+    s.put("prog/main.cpp", main);
+    s.edit("robin.toml", "\"-Wall\"", "\"-Wall\", \"-fno-pie\"");
+    let code = || Command::new(s.root.join(".robin/out/debug/prog")).status().unwrap().code();
+    s.build(&["debug:prog"]);
+    assert_eq!(code(), Some(3));
+    s.edit("prog/value.x", "3", "4");
+    assert_eq!(links(&s, &["debug:prog"]), ["link prog"]);
+    assert_eq!(code(), Some(4));
+}

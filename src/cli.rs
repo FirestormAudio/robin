@@ -170,21 +170,25 @@ fn test(args: &TestArgs) -> Outcome<bool> {
         resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
     let mut tests = std::mem::take(&mut resolved.tests);
     test::choose(&mut tests, &args.filters, &args.label, &args.exclude_label).map_err(mistake)?;
-    // Each test runs an executable, which is built first, or a tool.
+    // Each test runs an executable, which is built first, or a tool. It can name more of them in what it passes.
     let mut programs = BTreeMap::new();
     let mut targets = BTreeSet::new();
     for (name, test) in &tests {
-        match ws.tools.get(&test.run) {
-            None => _ = targets.insert(test.run.clone()),
-            Some(tool) => {
-                let found = exec::find_tool(&test.run, &tool.find);
-                let found = found.map_err(|e| failure(Error(format!("{}: test `{name}`: {e}", test.file))))?;
-                programs.insert(test.run.clone(), found);
+        let passed = test.args.iter().chain(test.env.values()).flat_map(|text| resolve::names(text));
+        for program in std::iter::once(test.run.clone()).chain(passed) {
+            match ws.tools.get(&program) {
+                None => _ = targets.insert(program),
+                Some(tool) => {
+                    let found = exec::find_tool(&program, &tool.find);
+                    let found = found.map_err(|e| failure(Error(format!("{}: test `{name}`: {e}", test.file))))?;
+                    programs.insert(program, found);
+                }
             }
         }
     }
+    let runs_built = tests.values().any(|test| targets.contains(&test.run));
     // Before the build, which may take long.
-    let emulator = match resolved.emulator.split_first().filter(|_| !targets.is_empty()) {
+    let emulator = match resolved.emulator.split_first().filter(|_| runs_built) {
         None => None,
         Some((name, args)) => {
             // As a shell would look for it.
@@ -203,6 +207,16 @@ fn test(args: &TestArgs) -> Outcome<bool> {
     let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
     if !report.failures.is_empty() {
         return Ok(false);
+    }
+    let paths: BTreeMap<String, String> = {
+        let tools = programs.iter().map(|(name, path)| (name.clone(), path.display().to_string()));
+        tools.chain(report.programs.iter().map(|((_, name), path)| (name.clone(), path.clone()))).collect()
+    };
+    for (name, test) in &mut tests {
+        for text in test.args.iter_mut().chain(test.env.values_mut()) {
+            let filled = resolve::expand(text, |name| paths.get(name).cloned());
+            *text = filled.map_err(|e| failure(Error(format!("{}: test `{name}`: {e}", test.file))))?;
+        }
     }
     let programs = programs.into_iter().map(|(name, path)| (name, (path, vec![])));
     let built = report.programs.into_iter().map(|((_, name), path)| match &emulator {

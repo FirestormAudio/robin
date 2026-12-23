@@ -241,8 +241,22 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     let mut tests = BTreeMap::new();
     let has_program = |test: &Test| ws.libraries.get(&test.run).is_none_or(|l| active.has(&l.settings.only));
     for (name, test) in ws.tests.iter().filter(|(_, test)| active.has(&test.only) && has_program(test)) {
-        // What is only known during a build is of no use to a test.
-        let fill = |text: &String| expand(&active.expand(text)?, |_| None);
+        // The programs and tools it names stay in, and `robin test` fills them in. Nothing else that is only known
+        // during a build is of use to it.
+        let is_program = |name: &str| {
+            ws.tools.contains_key(name) || ws.libraries.get(name).is_some_and(|l| l.kind == Kind::Executable)
+        };
+        let kept = |name: &str| is_program(name).then(|| format!("{{{name}}}"));
+        let fill = |text: &String| {
+            let text = expand(text, |name| kept(name).or_else(|| active.expand(&format!("{{{name}}}")).ok()))?;
+            let text = expand(&text, kept)?;
+            for name in names(&text) {
+                if let Some(library) = ws.libraries.get(&name).filter(|l| !active.has(&l.settings.only)) {
+                    return Err(not_here(&name, build, &library.settings.only));
+                }
+            }
+            Ok(text)
+        };
         let expanded = || -> Result<Test> {
             Ok(Test {
                 args: test.args.iter().map(fill).collect::<Result<_>>()?,
@@ -592,6 +606,16 @@ pub fn expand(text: &str, value: impl Fn(&str) -> Option<String>) -> Result<Stri
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// The names of `text`'s placeholders.
+pub fn names(text: &str) -> Vec<String> {
+    let found = std::cell::RefCell::new(Vec::new());
+    let _ = expand(text, |name| {
+        found.borrow_mut().push(name.to_string());
+        Some(String::new())
+    });
+    found.into_inner()
 }
 
 #[derive(Default, Clone)]

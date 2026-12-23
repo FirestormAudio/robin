@@ -452,3 +452,44 @@ fn a_missing_emulator_is_named_before_anything_is_built() {
     // It takes none to build.
     s.build(&["debug:tester"]);
 }
+
+const SHELL: &str = "\n[tool.shell]\nfind = [\"sh\"]\n[tool.lister]\nfind = [\"ls\"]\n";
+
+/// Runs `script` with the tool `shell`.
+fn script(script: &str, more: &str) -> String {
+    format!("[test.script]\nrun = \"shell\"\nargs = [\"-c\", '{script}', \"sh\", \"{{tester}}\"]\n{more}")
+}
+
+#[test]
+fn arguments_can_name_programs_and_tools() {
+    let s = space(&script("\"$1\" pass && \"$LISTER\" \"$1\"", "env = { LISTER = \"{lister}\" }\n"));
+    s.put("robin.toml", &(s.read("robin.toml") + SHELL));
+    // It is built for the test, though no test runs it.
+    passes(&s, &["debug"]);
+    s.edit("checks/main.cpp", "return 0;", "return 7;");
+    fails(&s, &["debug"]);
+}
+
+/// The script gets the program itself, for whatever it wants to do with it.
+#[test]
+fn a_named_program_needs_no_emulator() {
+    let s = emulated(&script("\"$1\" pass", ""), "[\"no-such-emulator\"]");
+    s.put("robin.toml", &(s.read("robin.toml") + SHELL));
+    passes(&s, &["debug"]);
+}
+
+#[test]
+fn arguments_cannot_name_what_is_not_there() {
+    let s = space(&script("true", ""));
+    s.put("robin.toml", &(s.read("robin.toml") + SHELL));
+    let refused = |what: &str| {
+        let out = run(&s, &["debug"]);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains("test `script`") && stderr(&out).contains(what), "{}", stderr(&out));
+    };
+    s.edit("checks/robin.toml", "{tester}", "{text}");
+    refused("nothing is called `{text}`");
+    s.edit("checks/robin.toml", "{text}", "{tester}");
+    s.edit("checks/robin.toml", "sources", "only = [\"release\"]\nsources");
+    refused("`tester` is not in the build `debug`");
+}
