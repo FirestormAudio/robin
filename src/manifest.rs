@@ -333,10 +333,10 @@ struct NestedFile {
 }
 
 const NAME: &str = "robin.toml";
+const NO_VARIANT: &str = "`variant_of` is for libraries";
 const UNSUPPORTED: &str = "plugin";
 /// The fields of `NestedFile`, and those a `RootFile` has besides.
 const NESTED: [&str; 5] = ["command", "library", "executable", "cargo", "test"];
-const NO_VARIANT: &str = "`variant_of` is for libraries";
 const ROOT: [&str; 9] = ["toolchain", "platform", "profile", "preset", "option", "build", "tool", "fetch", "rules"];
 
 /// Loads the workspace at `root`, without any dependencies it would fetch.
