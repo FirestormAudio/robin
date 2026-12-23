@@ -121,10 +121,11 @@ options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "o
 # The specs with DELUGE_TEST_SANITIZERS of tests/support/cmake/specs.cmake.
 [profile.asan]
 sanitize = ["address", "undefined"]
-# Without the checks that the app's build leaves out.
+# Without the checks that the app's build leaves out. Reports need the lines alone, and with all of the debug information,
+# Clang takes 12 GB for one of the sources.
 flags = [
     "-Wno-unknown-warning-option",
-    "-ggdb3",
+    "-gline-tables-only",
     "-fno-sanitize=vptr,alignment,shift",
     "-fno-omit-frame-pointer",
     "-fno-sanitize-recover=all",
