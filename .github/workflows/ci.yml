@@ -31,7 +31,7 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -76,7 +76,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --no-fail-fast
-        timeout-minutes: 20
+        timeout-minutes: 35 # a Mac needs about 20
       - name: A build with nothing to do
         if: ${{ !cancelled() && env.DBT }} # also after a failed test
         run: cargo test --release --test noop -- --ignored --nocapture
