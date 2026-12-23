@@ -213,7 +213,9 @@ fn many_watched_at_once_leave_each_other_alone() {
             long: Long::Direct,
         };
         let output = std::fs::File::options().write(true).open("/dev/null").unwrap();
-        robin::process::watch(&cmd, output, std::time::Duration::from_secs(20)).unwrap().problem
+        robin::process::watch(&cmd, output.try_clone().unwrap(), output, std::time::Duration::from_secs(20))
+            .unwrap()
+            .problem
     };
     let problems: Vec<_> = std::thread::scope(|scope| {
         let all: Vec<_> = (0..40).map(|number| scope.spawn(move || nap(number))).collect();

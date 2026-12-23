@@ -94,14 +94,14 @@ pub struct Ended {
     pub peak_bytes: u64,
 }
 
-/// Runs `cmd` with Robin's own environment and `cmd.env`, sending all it says to `output`. It has failed if it is
+/// Runs `cmd` with Robin's own environment and `cmd.env`, sending what it says to `stdout` and `stderr`. It has failed if it is
 /// still running after `limit`, or leaves other processes behind, and then all of them are stopped.
-pub fn watch(cmd: &Cmd, output: std::fs::File, limit: Duration) -> Result<Ended> {
+pub fn watch(cmd: &Cmd, stdout: std::fs::File, stderr: std::fs::File, limit: Duration) -> Result<Ended> {
     let mut command = Command::new(cmd.cwd.join(&cmd.program));
     command.args(&cmd.args).current_dir(&cmd.cwd).envs(&cmd.env);
     let failed = |e| Error(format!("cannot run {}: {e}", cmd.program.display()));
-    // A file, since a process that got away could keep a pipe open.
-    command.stdin(Stdio::null()).stdout(output.try_clone().map_err(failed)?).stderr(output);
+    // Files, since a process that got away could keep a pipe open.
+    command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
     system::watch(command, limit).map_err(failed)
 }
 

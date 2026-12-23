@@ -137,14 +137,29 @@ fn test(args: &TestArgs) -> Outcome<bool> {
         resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
     let mut tests = std::mem::take(&mut resolved.tests);
     test::choose(&mut tests, &args.filters, &args.label, &args.exclude_label).map_err(mistake)?;
-    let programs: BTreeSet<String> = tests.values().map(|t| t.run.clone()).collect();
-    let request = Request { resolved, targets: programs.into_iter().collect() };
+    // Each test runs an executable, which is built first, or a tool.
+    let mut programs = BTreeMap::new();
+    let mut targets = BTreeSet::new();
+    for (name, test) in &tests {
+        match ws.tools.get(&test.run) {
+            None => _ = targets.insert(test.run.clone()),
+            Some(tool) => {
+                let found = exec::find_tool(&test.run, &tool.find);
+                let found = found.map_err(|e| failure(Error(format!("{}: test `{name}`: {e}", test.file))))?;
+                programs.insert(test.run.clone(), found);
+            }
+        }
+    }
+    // A request without targets would be one for everything.
+    let targets: Vec<String> = targets.into_iter().collect();
+    let requests = if targets.is_empty() { vec![] } else { vec![Request { resolved, targets }] };
     let options = options(&args.common, false).map_err(mistake)?;
-    let report = run(&args.common, &ws, vec![request], &options).map_err(failure)?;
+    let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
     if !report.failures.is_empty() {
         return Ok(false);
     }
-    test::run(&ws.root, &args.build, &tests, &report.programs, &options, args.junit.as_deref()).map_err(failure)
+    programs.extend(report.programs.into_iter().map(|((_, name), path)| (name, PathBuf::from(path))));
+    test::run(&ws.root, &args.build, &tests, &programs, &options, args.junit.as_deref()).map_err(failure)
 }
 
 fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {

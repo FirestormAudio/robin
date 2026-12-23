@@ -102,7 +102,7 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
     let (units, failures) = done?;
     saved?;
     if failures.is_empty() {
-        let has_target = |name: &str| !ws.whole || ws.libraries.contains_key(name);
+        let has_target = |name: &str| !ws.whole || ws.libraries.contains_key(name) || ws.tests.contains_key(name);
         let placed = runner.placed.into_inner().unwrap();
         tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), has_target);
         tidy::sweep(&ws.root);
@@ -1021,7 +1021,7 @@ fn within(root: &Path, path: &str) -> String {
     }
 }
 
-fn find_tool(tool: &str, names: &[String]) -> Result<PathBuf> {
+pub(crate) fn find_tool(tool: &str, names: &[String]) -> Result<PathBuf> {
     if let Some(found) = names.iter().find_map(|name| find_program(name)) {
         return Ok(found);
     }

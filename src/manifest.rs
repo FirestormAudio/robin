@@ -165,7 +165,7 @@ pub struct Fetch {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Test {
-    /// The executable to run.
+    /// The executable or tool to run.
     pub run: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -176,9 +176,28 @@ pub struct Test {
     /// How many seconds it may take.
     #[serde(default = "five_minutes")]
     pub timeout: u64,
+    /// The file for what it prints, in the build's folder of outputs.
+    pub output: Option<String>,
     /// The robin.toml it came from, for messages.
     #[serde(skip)]
     pub file: String,
+}
+
+/// The path of a test's output, written in one way only.
+fn output(path: &str) -> Result<String> {
+    use std::path::Component;
+    let mut parts = Vec::new();
+    for part in Path::new(&path.replace('\\', "/")).components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => fail!("`{path}` leaves the folder of outputs"),
+        }
+    }
+    if parts.is_empty() {
+        fail!("`{path}` names no file");
+    }
+    Ok(parts.join("/"))
 }
 
 fn five_minutes() -> u64 {
@@ -427,7 +446,9 @@ pub fn load_with(
         }
         // A dependency's own tests are not ours to run.
         for (name, test) in test.into_iter().filter(|_| from.is_none()) {
-            if let Some(other) = tests.insert(name.clone(), Test { file: file.clone(), ..test }) {
+            let output = test.output.as_ref().map(|path| output(path)).transpose();
+            let output = output.map_err(|e| Error(format!("{file}: test `{name}`: {e}")))?;
+            if let Some(other) = tests.insert(name.clone(), Test { file: file.clone(), output, ..test }) {
                 fail!("test `{name}` is declared in both {} and {file}", other.file);
             }
         }
@@ -1053,12 +1074,32 @@ impl Workspace {
                 known(&self.commands, "command", command, NAME, &format!("toolchain `{name}`"))?;
             }
         }
+        let mut outputs: BTreeMap<String, String> = BTreeMap::new();
+        for (name, library) in &self.libraries {
+            let file = match library.kind {
+                Kind::Executable => format!("{name}{}", std::env::consts::EXE_SUFFIX),
+                _ => format!("lib{name}.a"),
+            };
+            outputs.insert(file, format!("the output of {} `{name}`", library.kind));
+        }
         for (name, test) in &self.tests {
+            if let Some(output) = &test.output
+                && let Some(other) = outputs.insert(output.clone(), format!("an output of test `{name}` too"))
+            {
+                fail!("{}: test `{name}`: `{output}` is {other}", test.file);
+            }
             if test.timeout == 0 {
                 fail!("{}: test `{name}`: `timeout` is a number of seconds above 0", test.file);
             }
-            if !self.libraries.get(&test.run).is_some_and(|l| l.kind == Kind::Executable) {
-                fail!("{}: test `{name}`: there is no executable `{}`", test.file, test.run);
+            let is_executable = self.libraries.get(&test.run).is_some_and(|l| l.kind == Kind::Executable);
+            match (is_executable, self.tools.contains_key(&test.run)) {
+                (false, false) => {
+                    fail!("{}: test `{name}`: there is no executable or tool `{}`", test.file, test.run)
+                }
+                (true, true) => {
+                    fail!("{}: test `{name}`: `{}` is both an executable and a tool", test.file, test.run)
+                }
+                _ => {}
             }
         }
         let owners = self.presets.iter().map(|(n, s)| (NAME, format!("preset `{n}`"), s));

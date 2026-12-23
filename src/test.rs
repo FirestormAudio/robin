@@ -1,15 +1,16 @@
 //! Runs tests and reports on them. Their results are never kept: every request runs them again.
 use crate::budget::Budget;
-use crate::cache::{Cache, Kind};
+use crate::cache::{Cache, Kind, replace};
 use crate::exec::{Options, SMALL, Turn, schedule};
 use crate::files::Hash;
 use crate::manifest::{Test, glob};
 use crate::process::{Cmd, Long, watch};
-use crate::{Error, Result, fail};
+use crate::{Error, Result, fail, tidy};
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -58,12 +59,12 @@ struct Ran {
     seconds: f64,
 }
 
-/// Runs the tests of `build`, whose programs are built. True if all of them passed.
+/// Runs the tests of `build`, whose programs are at the paths in `programs`. True if all of them passed.
 pub fn run(
     root: &Path,
     build: &str,
     tests: &Tests,
-    programs: &BTreeMap<(String, String), String>,
+    programs: &BTreeMap<String, PathBuf>,
     options: &Options,
     junit: Option<&Path>,
 ) -> Result<bool> {
@@ -72,7 +73,10 @@ pub fn run(
     let budget = Budget::new(&cache, options.limits);
     let scratch = root.join(format!(".robin/tmp/{}", cache.scratch_name()));
     std::fs::create_dir_all(&scratch).map_err(|e| Error(format!("cannot create {}: {e}", scratch.display())))?;
+    let folder = root.join(".robin/out").join(build);
     let all: Vec<(&String, &Test)> = tests.iter().collect();
+    let outputs = tests.iter().filter_map(|(name, test)| Some((test.output.clone()?, name.clone())));
+    tidy::placed(root, &cache, build, outputs.collect());
     let results: Vec<Mutex<Option<Ran>>> = all.iter().map(|_| Mutex::new(None)).collect();
     let errors = schedule(&vec![vec![]; all.len()], options.jobs, true, |i| {
         let (name, test) = all[i];
@@ -81,17 +85,27 @@ pub fn run(
         let Some(_slot) = budget.try_take(last.map_or(SMALL, |peak| peak + peak / 10))? else {
             return Ok(Turn::Full);
         };
-        let output = scratch.join(i.to_string());
+        let log = scratch.join(i.to_string());
         let failed = |e| Error(format!("cannot keep what test {name} says: {e}"));
-        let file = std::fs::File::create(&output).map_err(failed)?;
-        let program = programs[&(build.to_string(), test.run.clone())].clone().into();
+        let stderr = File::create(&log).map_err(failed)?;
+        // What it prints goes to its file only once it has passed; until then, there is none.
+        let output = test.output.as_ref().map(|path| (scratch.join(format!("{i}.out")), folder.join(path)));
+        let stdout = match &output {
+            None => stderr.try_clone(),
+            Some((aside, file)) => match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => File::create(aside),
+            },
+        };
+        let stdout = stdout.map_err(failed)?;
+        let program = programs[&test.run].clone();
         let (args, env) = (test.args.clone(), test.env.clone());
         let cmd = Cmd { program, args, cwd: root.into(), env, long: Long::Direct };
         if options.verbose {
             eprintln!("{} {}", cmd.program.display(), cmd.args.join(" "));
         }
         let start = Instant::now();
-        let (problem, peak) = match watch(&cmd, file, Duration::from_secs(test.timeout)) {
+        let (problem, peak) = match watch(&cmd, stdout, stderr, Duration::from_secs(test.timeout)) {
             Ok(ended) => (ended.problem, Some(ended.peak_bytes)),
             Err(e) => (Some(e.0), None),
         };
@@ -99,8 +113,17 @@ pub fn run(
         if let Some(peak) = peak.filter(|peak| last != Some(*peak)) {
             let _ = cache.put(Kind::Stats, stat, &peak);
         }
-        let said = tail(&output).map_err(failed)?;
-        let _ = std::fs::remove_file(&output);
+        let mut said = tail(&log).map_err(failed)?;
+        let _ = std::fs::remove_file(&log);
+        if let Some((aside, file)) = output {
+            said = [tail(&aside).map_err(failed)?, said].join("\n").trim().to_string();
+            let done = if problem.is_none() {
+                std::fs::create_dir_all(file.parent().unwrap_or(&folder)).and_then(|()| replace(&aside, &file))
+            } else {
+                std::fs::remove_file(&aside)
+            };
+            done.map_err(failed)?;
+        }
         match &problem {
             Some(problem) => eprintln!("test {name} failed ({problem}):\n{said}\n"),
             None if options.verbose => eprintln!("test {name} passed in {seconds:.2} s:\n{said}\n"),
@@ -136,7 +159,7 @@ pub fn run(
 /// The end of a file, which is where a test says what went wrong.
 fn tail(path: &Path) -> std::io::Result<String> {
     const MOST: u64 = 100_000;
-    let mut file = std::fs::File::open(path)?;
+    let mut file = File::open(path)?;
     let skipped = file.metadata()?.len().saturating_sub(MOST);
     file.seek(SeekFrom::Start(skipped))?;
     let mut bytes = Vec::new();

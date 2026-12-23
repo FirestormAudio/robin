@@ -109,6 +109,20 @@ args = ["--check"]
 env = { LANG = "C" }
 labels = ["fast"]
 timeout = 60                     # in seconds; the default is 300
+output = "greet.txt"             # keep what it prints in .robin/out/<build>/greet.txt
+```
+
+`output` is optional, and the file is there only if the test has passed. `run` can also name a tool, for a test that is a
+script:
+
+```toml
+# robin.toml
+[tool.python]
+find = ["python3", "python"]     # the first of these on PATH
+
+[test.style]
+run = "python"
+args = ["scripts/check_style.py"]
 ```
 
 ```sh
