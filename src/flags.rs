@@ -42,8 +42,56 @@ pub fn context_flags(flags: &[String]) -> Vec<String> {
 
 /// Whether `flag` includes a file before the source, which it names itself or in the next argument.
 pub fn includes_file(flag: &str) -> bool {
-    ["-include", "-imacros", "--include", "--imacros"].iter().any(|f| flag.starts_with(f))
-        && !flag.starts_with("-include-pch")
+    let is = |long: &str| flag.strip_prefix(long).is_some_and(|rest| rest.is_empty() || rest.starts_with('='));
+    let joined = ["-include", "-imacros"].iter().any(|f| flag.starts_with(f)) && !flag.starts_with("-include-pch");
+    joined || is("--include") || is("--imacros")
+}
+
+/// Flags of compilers and linkers that name a file to write, without their dashes.
+const WRITES: [&str; 14] = [
+    "o",
+    "Map",
+    "map",
+    "MF",
+    "MJ",
+    "dependency-file",
+    "dependency_info",
+    "out-implib",
+    "reproduce",
+    "serialize-diagnostics",
+    "ftime-trace",
+    "time-trace",
+    "time-trace-file",
+    "thinlto-index-only",
+];
+
+/// The arguments in `args`, with those that a `-Wl,` or an `-Xlinker` passes on by themselves.
+pub fn parts(args: &[String]) -> Vec<&str> {
+    let passed = |arg| -> Vec<&str> {
+        match str::strip_prefix(arg, "-Wl,") {
+            Some(flags) => flags.split(',').collect(),
+            None => vec![arg],
+        }
+    };
+    args.iter().filter(|arg| *arg != "-Xlinker").flat_map(|arg| passed(arg)).collect()
+}
+
+/// Those of `args` that may name a file to read, for the linker too.
+pub fn may_read(args: &[String]) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut writes = false;
+    for part in parts(args) {
+        let is_value = std::mem::take(&mut writes);
+        // `-DX=file` is only text, and `-Wx=y` takes no files.
+        let is_text = ["-D", "-U", "-W", "-fmodule-file=", "-fmodule-output="].iter().any(|f| part.starts_with(f));
+        let (flag, value) = part.split_once('=').map_or((part, None), |(flag, value)| (flag, Some(value)));
+        if part.starts_with('-') && WRITES.contains(&flag.trim_start_matches('-')) {
+            writes = value.is_none();
+        } else if !is_value && !is_text {
+            found.push(part);
+        }
+    }
+    found
 }
 
 /// Flags that stand for others would hide those from Robin, which has to know them to tell modules apart.

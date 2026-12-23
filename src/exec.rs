@@ -10,7 +10,7 @@ use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
 use crate::schedule::{AGAIN, LARGE, SMALL, Turn, schedule};
 use crate::toolchain::{self, Toolchain};
-use crate::{Error, Result, fail, layout, progress, std_provider, tidy, trim};
+use crate::{Error, Result, fail, flags, layout, progress, std_provider, tidy, trim};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -190,8 +190,8 @@ struct Runner<'a> {
     failed_commands: Mutex<HashMap<Hash, Error>>,
     /// The results whose messages this run has shown.
     shown: Mutex<HashSet<Hash>>,
-    /// The files each flag names.
-    flag_files: Mutex<HashMap<String, Vec<String>>>,
+    /// The file that each flag names, if it names one.
+    flag_files: Mutex<HashMap<String, Option<String>>>,
     /// The folders clang searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
@@ -431,40 +431,38 @@ impl Runner<'_> {
     /// The files that `args` name outside of what clang lists in a depfile, such as a profile to optimise by. This
     /// goes by which files exist, since clang has too many flags to know them all; one too many does no harm.
     fn flag_files(&self, args: &[String]) -> Vec<String> {
-        let find = |arg: &String| -> Vec<String> {
-            let for_linker = arg.strip_prefix("-Wl,");
-            // `-DX=file` is only text, and `-Wx=y` takes no files.
-            let is_text = ["-D", "-U", "-W", "-fmodule-file=", "-fmodule-output="].iter().any(|f| arg.starts_with(f));
-            if is_text && for_linker.is_none() {
-                return vec![];
-            }
-            let parts = for_linker.map_or(vec![arg.as_str()], |flags| flags.split(',').collect());
-            let file = |part: &str| {
-                // `-fflag=file` and `-fflag=list=file`, or the file alone after its flag.
-                let ends = part.match_indices('=').map(|(at, _)| &part[at + 1..]);
-                let mut names = ends.chain((!part.starts_with('-')).then_some(part)).filter(|n| !n.is_empty());
-                names.find_map(|name| {
-                    // `-fprofile-use=` also takes the folder.
-                    let inside = format!("{name}/default.profdata");
-                    let is_file = |path: &&str| self.ws.root.join(path).is_file();
-                    [name, &inside].into_iter().find(is_file).map(String::from)
-                })
-            };
-            parts.into_iter().filter_map(file).collect()
+        let find = |part: &str| -> Option<String> {
+            // `-fflag=file` and `-fflag=list=file`, `-Tfile`, `@file`, or the file alone after its flag.
+            let ends = part.match_indices('=').map(|(at, _)| &part[at + 1..]);
+            let whole = part.strip_prefix("-T").or(part.strip_prefix('@')).or((!part.starts_with('-')).then_some(part));
+            ends.chain(whole).filter(|name| !name.is_empty()).find_map(|name| {
+                // `-fprofile-use=` also takes the folder.
+                let inside = format!("{name}/default.profdata");
+                let is_file = |path: &&str| self.ws.root.join(path).is_file();
+                [name, &inside].into_iter().find(is_file).map(String::from)
+            })
         };
         let mut known = self.flag_files.lock().unwrap();
-        args.iter().flat_map(|arg| known.entry(arg.clone()).or_insert_with(|| find(arg)).clone()).collect()
+        let file = |part: &str| match known.get(part) {
+            Some(file) => file.clone(),
+            None => known.entry(part.into()).or_insert(find(part)).clone(),
+        };
+        flags::may_read(args).into_iter().filter_map(file).collect()
     }
 
     /// `key`, with the contents of the files that `args` name.
     fn with_flag_files(&self, key: Hash, args: &[String]) -> Result<Hash> {
-        let files = self.flag_files(args);
+        self.with_files(key, &self.flag_files(args))
+    }
+
+    /// `key`, with the contents of `files`.
+    fn with_files(&self, key: Hash, files: &[String]) -> Result<Hash> {
         if files.is_empty() {
             return Ok(key);
         }
         let mut full = Key::new("files");
         full.add(key);
-        for file in &files {
+        for file in files {
             full.add(self.files.hash(file)?);
         }
         Ok(full.finish())

@@ -566,9 +566,10 @@ impl<'a> Active<'a> {
             Intent::Debug => ("debug", &profile.debug),
         };
         let optimises = [&profile.speed, &profile.size, &profile.debug].iter().any(|flags| flags.is_some());
-        if flags.is_none() && chosen.is_some() && optimises {
+        if flags.is_none() && optimises {
+            let who = if chosen.is_some() { "this asks for" } else { "all that do not choose get" };
             let profile = self.profile;
-            fail!("`optimize = \"{name}\"`: the profile `{profile}` has no `{name}`; give it one, which may be empty");
+            fail!("the profile `{profile}` has no `{name}`, which {who}; give it one, which may be empty");
         }
         Ok(flags.as_deref().unwrap_or_default())
     }

@@ -211,6 +211,8 @@ pub struct Files {
     before: HashMap<String, Known>,
     now: Mutex<HashMap<String, Known>>,
     listing: OnceLock<Vec<String>>,
+    /// The same of the folder with the dependencies.
+    fetched: OnceLock<Vec<String>>,
     folders: Mutex<HashMap<String, Folder>>,
 }
 
@@ -227,6 +229,7 @@ impl Files {
             before: before.unwrap_or_default(),
             now: Mutex::default(),
             listing: OnceLock::new(),
+            fetched: OnceLock::new(),
             folders: Mutex::default(),
         }
     }
@@ -345,8 +348,14 @@ impl Files {
 
     /// Every file of the workspace anywhere under `dirs`.
     pub fn under(&self, dirs: &[String]) -> Vec<String> {
-        let all = self.listing.get_or_init(|| walk(&self.root).unwrap_or_default());
-        all.iter().filter(|f| dirs.iter().any(|d| inside(f, d).is_some())).cloned().collect()
+        let mut all: Vec<&String> = self.listing.get_or_init(|| walk(&self.root).unwrap_or_default()).iter().collect();
+        if dirs.iter().any(|d| inside(d, layout::FETCH).is_some()) {
+            // A walk from the root leaves those out.
+            let found = || walk(&self.root.join(layout::FETCH)).unwrap_or_default();
+            let named = || found().into_iter().map(|f| format!("{}/{f}", layout::FETCH)).collect();
+            all.extend(self.fetched.get_or_init(named));
+        }
+        all.into_iter().filter(|f| dirs.iter().any(|d| inside(f, d).is_some())).cloned().collect()
     }
 
     /// Remembers this run's hashes for the next one, except those of files too new to trust. `aside` is a path for the

@@ -114,7 +114,8 @@ impl Runner<'_> {
         let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
         let (out, list) = (format!("{aside}.out"), format!("{aside}.d"));
         let mut args = args.to_vec();
-        let candidates = candidates(&args);
+        // One that comes to be there, even during the link, could be found first.
+        let absent = candidates(&args).into_iter().filter(|path| !root.join(path).exists()).collect();
         if cfg!(target_os = "macos") {
             // The debug information names the objects, which should not depend on the checkout.
             args.extend([format!("-Wl,-dependency_info,{list}"), "-Wl,-oso_prefix,.".into()]);
@@ -151,8 +152,6 @@ impl Runner<'_> {
         }
         deps.sort();
         deps.dedup();
-        // One that comes to be there could be found first.
-        let absent = candidates.into_iter().filter(|path| !root.join(path).exists()).collect();
         let outputs = vec![(name.to_string(), self.cache.put_file(&root.join(&out))?)];
         for file in [out, list] {
             let _ = std::fs::remove_file(root.join(file));
@@ -201,26 +200,35 @@ fn whole(path: &str) -> Vec<String> {
 
 /// The files in the folders of `args`' `-L` that could be a library of its `-l`.
 fn candidates(args: &[String]) -> Vec<String> {
-    let values = |flag: &str| -> Vec<&str> {
+    let parts = flags::parts(args);
+    let values = |short: &str, long: &[&str]| -> Vec<&str> {
         let mut found = Vec::new();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            match arg.strip_prefix(flag) {
-                Some("") => found.extend(args.next().map(|next| next.as_str())),
-                Some(value) => found.push(value),
-                None => {}
+        let mut parts = parts.iter();
+        while let Some(part) = parts.next() {
+            let named = long.iter().find_map(|long| part.trim_start_matches('-').strip_prefix(long));
+            match named.filter(|rest| part.starts_with('-') && (rest.is_empty() || rest.starts_with('='))) {
+                Some("") => found.extend(parts.next()),
+                Some(value) => found.push(&value[1..]),
+                None => match part.strip_prefix(short) {
+                    Some("") => found.extend(parts.next()),
+                    Some(value) => found.push(value),
+                    None => {}
+                },
             }
         }
         found
     };
-    let names: Vec<String> = values("-l")
+    let names: Vec<String> = values("-l", &["library"])
         .iter()
         .flat_map(|name| match name.strip_prefix(':') {
             Some(file) => vec![file.to_string()],
             None => ["so", "a", "dylib", "tbd"].iter().map(|ending| format!("lib{name}.{ending}")).collect(),
         })
         .collect();
-    values("-L").iter().flat_map(|folder| names.iter().map(move |name| format!("{folder}/{name}"))).collect()
+    values("-L", &["library-path", "library-directory"])
+        .iter()
+        .flat_map(|folder| names.iter().map(move |name| format!("{folder}/{name}")))
+        .collect()
 }
 
 /// The files Apple's linker says it read. Each record is a byte that tells its kind, a path and a zero.

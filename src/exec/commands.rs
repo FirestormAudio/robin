@@ -85,8 +85,21 @@ impl Commands<'_> {
             key.add(hash);
         }
         // A script, for one, may be named only there.
-        let named = runner.flag_files(&args);
-        let key = runner.with_flag_files(key.finish(), &args)?;
+        for name in &runner.ws.fetches {
+            let folder = layout::fetch(name);
+            if args.iter().any(|a| a.split(&folder).skip(1).any(|rest| rest.is_empty() || rest.starts_with('/'))) {
+                // It may read any file of the dependency.
+                key.add(runner.files.hash(&format!("{}/{name}", layout::FETCHED))?);
+            }
+        }
+        let base = key.finish();
+        let mut named = runner.flag_files(&args);
+        named.retain(|file| !inputs.iter().any(|(path, _)| path == file));
+        // Those that it is known to change itself are no reason to run it again.
+        let updates = Hash::of(&[b"updates", base.to_string().as_bytes()]);
+        let own: Vec<String> = runner.cache.get(Kind::Actions, updates).unwrap_or_default();
+        named.retain(|file| !own.contains(file));
+        let key = runner.with_files(base, &named)?;
 
         if let Some(e) = runner.failed_commands.lock().unwrap().get(&key) {
             return Err(e.clone());
@@ -103,7 +116,26 @@ impl Commands<'_> {
                 }
                 std::thread::sleep(Duration::from_millis(30));
             };
-            runner.check_unchanged(inputs.iter().map(|(path, _)| path).chain(&named))?;
+            runner.check_unchanged(inputs.iter().map(|(path, _)| path))?;
+            let changed = |files: &[String]| -> Vec<String> {
+                files.iter().filter(|file| !runner.files.unchanged(file)).cloned().collect()
+            };
+            let mut key = key;
+            let suspects = changed(&named);
+            if !suspects.is_empty() {
+                // Either someone edits them, or the command itself, which then does it again.
+                suspects.iter().for_each(|file| runner.files.forget(file));
+                suspects.iter().try_for_each(|file| runner.files.hash(file).map(drop))?;
+                let again = self.generate(name, &args, &tools)?;
+                if again.is_none() || changed(&suspects).len() < suspects.len() {
+                    fail!("{} changed during the build; build again", suspects.join(", "));
+                }
+                let kept: Vec<String> = named.iter().filter(|file| !suspects.contains(file)).cloned().collect();
+                runner.check_unchanged(kept.iter())?;
+                let all: Vec<&String> = own.iter().chain(&suspects).collect();
+                runner.cache.put(Kind::Actions, updates, &all)?;
+                key = runner.with_files(base, &kept)?;
+            }
             runner.show(key, &what, &record.said);
             runner.record(key, record.clone())?;
             let context = graph::context(self.toolchain.id, &[]);
@@ -144,8 +176,9 @@ impl Commands<'_> {
         read: BTreeSet<String>,
         outputs: &[(String, Hash)],
     ) -> Result<()> {
-        let root = &self.runner.ws.root;
-        let alone = root.join(&self.runner.scratch).join(self.runner.cache.scratch_name());
+        let (root, cache) = (&self.runner.ws.root, self.runner.cache);
+        // Away from the workspace, so that nothing finds that by looking around.
+        let alone = cache.dir.join("tmp").join(cache.scratch_name());
         // What Robin itself puts there is named by its contents, or pinned.
         for folder in [layout::TOOLCHAINS, layout::GEN, layout::FETCH].map(|f| (root.join(f), alone.join(f))) {
             if let Ok(target) = std::fs::canonicalize(&folder.0) {
@@ -153,17 +186,21 @@ impl Commands<'_> {
             }
         }
         for path in read.iter().filter(|p| !layout::is_own(p) && Path::new(p).is_relative()) {
+            if path.starts_with("..") {
+                fail!("it reads {path}, which is outside the workspace; name it by its full path to check the inputs");
+            }
             let to = alone.join(path);
             std::fs::create_dir_all(to.parent().expect("it is in a folder"))
                 .and_then(|()| std::fs::copy(root.join(path), &to))
                 .map_err(|e| Error(format!("cannot copy {path} to check the inputs: {e}")))?;
         }
-        let out = "out";
+        // As deep as in a build.
+        let out = format!("{}/{}/{}", layout::TMP, cache.scratch_name(), cache.scratch_name());
         let list = "list what it reads in `inputs`, or in a `depfile`";
-        self.start(&alone, out, name, args, tools)
+        self.start(&alone, &out, name, args, tools)
             .map_err(|e| Error(format!("it fails without the files it does not declare; {list}\n{e}")))?;
         for (output, blob) in outputs {
-            let made = std::fs::read(alone.join(out).join(output)).ok();
+            let made = std::fs::read(alone.join(&out).join(output)).ok();
             if made.is_none_or(|made| Hash::of_bytes(&made) != *blob) {
                 fail!("{output} is not the same without the files it does not declare, or in every run; {list}");
             }

@@ -85,3 +85,61 @@ fn keep_going_goes_past_a_failed_command() {
     assert_eq!(said.matches("no luck").count(), 1, "{said}");
     assert_eq!(s.outputs().keys().collect::<Vec<_>>(), ["debug/libtext.a", "release/libtext.a"]);
 }
+
+#[test]
+fn a_file_of_arguments_counts() {
+    let s = space("");
+    s.edit("robin.toml", "\"{out}\"]\noutputs", "\"{out}\", \"@args.txt\"]\noutputs");
+    s.put("args.txt", "1");
+    assert!(runs(&s) && !runs(&s));
+    s.put("args.txt", "2");
+    assert!(runs(&s));
+}
+
+/// Such as a cache of its own. Its contents are no reason to run again.
+#[test]
+fn a_file_that_the_command_updates_is_no_input() {
+    let s = space("");
+    s.edit("robin.toml", "\"{out}\"]\noutputs", "\"{out}\", \"--cache=state.db\"]\noutputs");
+    s.edit("gen.py", "o = sys.argv[1]\n", "o = sys.argv[1]\nopen('state.db', 'a').write('x')\n");
+    s.put("state.db", "x");
+    assert!(runs(&s));
+    assert!(!runs(&s));
+    s.edit("gen.py", "#define N ", "#define N 1 + ");
+    assert!(runs(&s));
+    assert!(!runs(&s));
+}
+
+#[test]
+fn check_inputs_never_writes_outside_its_folder() {
+    let s = space("inputs = [\"gen.py\"]\ndepfile = \"gen.d\"\n");
+    let far = "x/../../../../../shared.txt";
+    s.edit("gen.py", "x: extra.txt", &format!("x: extra.txt {far}"));
+    let shared = s.dir.path().join("shared.txt");
+    for depth in ["", "a/", "a/b/", "a/b/c/"] {
+        s.put(&format!("{depth}shared.txt"), "inside");
+    }
+    std::fs::write(&shared, "outside").unwrap();
+    s.edit("gen.py", far, "../shared.txt");
+    let out = s.try_build(&["debug", "--check-inputs"]);
+    assert!(stderr(&out).contains("../shared.txt") && stderr(&out).contains("outside"), "{}", stderr(&out));
+    assert_eq!(s.read("shared.txt"), "inside");
+    assert_eq!(std::fs::read_to_string(shared).unwrap(), "outside");
+}
+
+#[test]
+fn check_inputs_runs_as_deep_as_a_build() {
+    let s = space("inputs = [\"gen.py\", \"extra.txt\"]\n");
+    let line = "import os\nopen(o + '/gen.h', 'a').write('// ' + os.path.relpath('extra.txt', o).replace(os.sep, '/') + '\\n')\n";
+    s.put("gen.py", &(s.read("gen.py") + line));
+    s.build(&["debug", "--check-inputs"]);
+}
+
+#[test]
+fn check_inputs_hides_the_workspace_around() {
+    let s = space("inputs = [\"gen.py\", \"extra.txt\"]\n");
+    let lines = "import os\nd = os.getcwd()\nwhile not os.path.exists(d + '/robin.toml'):\n\tassert d != os.path.dirname(d)\n\td = os.path.dirname(d)\n";
+    s.put("gen.py", &(s.read("gen.py") + lines));
+    s.build(&["debug"]);
+    assert_eq!(s.try_build(&["debug", "--check-inputs"]).status.code(), Some(1));
+}

@@ -200,3 +200,14 @@ fn its_dependencies_are_fetched() {
     let out = s.try_build(&["debug:bundle"]);
     assert!(!out.status.success() && stderr(&out).contains("no/such/repository"), "{}", stderr(&out));
 }
+
+#[test]
+fn finds_a_script_joined_to_its_flag() {
+    let s = space();
+    s.put("list/a.ld", "one");
+    for flag in ["-Tlist/a.ld", "-Wl,-Tlist/a.ld", "-Wl,-T,list/a.ld"] {
+        s.put("list/robin.toml", &format!("[link_list.bundle]\ndeps = [\"two\"]\nlink_flags = [\"{flag}\"]\n"));
+        s.build(&["debug:bundle"]);
+        assert_eq!(texts(&list(&s, "debug")["files"], "path"), ["list/a.ld"], "{flag}");
+    }
+}

@@ -351,7 +351,8 @@ impl Scanner<'_> {
             asks.names.iter().for_each(|name| check(name));
         }
         if asks.any {
-            let own: Vec<String> = dirs.iter().filter(|d| is_project(d)).cloned().collect();
+            let own: Vec<String> =
+                dirs.iter().filter(|d| is_project(d) || files::inside(d, layout::FETCH).is_some()).cloned().collect();
             found.extend(self.files.under(&own));
         }
         dirs.extend(system);

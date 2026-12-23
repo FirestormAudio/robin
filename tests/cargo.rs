@@ -196,8 +196,8 @@ fn a_link_list_can_have_a_cargo_target() {
 #[test]
 fn a_folder_of_cargos_nobody_used_for_long_is_removed() {
     let s = counter();
-    s.build(&["debug:prog"]);
-    s.build(&["debug:prog", "--option", "more=on"]);
+    s.build(&["debug:counter"]);
+    s.build(&["debug:counter", "--option", "more=on"]);
     let folders = || {
         let all = std::fs::read_dir(s.root.join(".robin/cargo")).unwrap();
         all.map(|entry| entry.unwrap().path()).collect::<Vec<_>>()
@@ -211,8 +211,8 @@ fn a_folder_of_cargos_nobody_used_for_long_is_removed() {
     };
     all.iter().for_each(|folder| age(folder.join("used")));
     age(s.root.join(".robin/swept"));
-    s.build(&["debug:prog"]);
+    s.build(&["debug:counter"]);
     assert_eq!(folders().len(), 1);
     // It is the one in use that is left: Cargo has nothing to do.
-    assert_eq!(s.build(&["debug:prog"]).list(), Vec::<String>::new());
+    assert_eq!(s.build(&["debug:counter"]).list(), Vec::<String>::new());
 }

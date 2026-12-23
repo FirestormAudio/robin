@@ -49,6 +49,7 @@ impl Runner<'_> {
                     Action::Cargo => self.copy_local(&layout::link_input(blob, "a"), blob, &path)?,
                     _ => self.place(blob, &path)?,
                 }
+                layout::used(&self.ws.root.join(&path));
                 archives.push(Archive {
                     target: library.clone(),
                     kind: plan.resolved.library(library).kind.to_string(),
