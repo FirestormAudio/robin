@@ -165,6 +165,10 @@ def main():
         command += ["--exclude-label", "linux"]
     environment = {**os.environ, "ROBIN_CACHE": str(scratch / "cache")}
     done = subprocess.run(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if done.returncode != 0 and results.exists():
+        for case in ElementTree.parse(results).getroot().iter("testcase"):
+            if case.find("failure") is not None:
+                print(f"{case.get('name')} failed:", *case.itertext(), sep="\n")
     need(done.returncode == 0, f"robin test:\n{done.stdout[-8000:]}")
     cases = ElementTree.parse(results).getroot().iter("testcase")
     ours = {case.get("name"): case.find("failure") is None for case in cases}

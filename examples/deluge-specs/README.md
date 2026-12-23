@@ -29,6 +29,13 @@ Clang 23.1.7 does not finish evaluating some calls of a `consteval` function fro
 linker, which finds no such function. The names of `_f` in `src/base/site/text.cppm` run into this. `--plain-clang`
 makes that function `constexpr` in the copied sources, which gives the same programs.
 
+## On a Mac
+
+- `src/serialization/value.cpp` reads a `double` with `std::from_chars`, which needs macOS 26.
+- `third_party/clap/VERSION` is left out: Macs ignore case in file names and take it for the header `<version>`.
+- `specs-mac` has `-ffp-contract=off`. Without it, `reverb_spec` fails: ARM processors multiply and add with one
+  rounding, and the recorded results were rounded twice.
+
 ## Differences from CMake's build
 
 CMake links the base and fixed DSP libraries into every spec program. Here a folder names those it uses. CMake also
