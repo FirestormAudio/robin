@@ -116,6 +116,12 @@ Clang 23.1.7 does not finish evaluating some calls of a `consteval` function fro
 linker, which finds no such function. The names of `_f` in `src/base/site/text.cppm` run into this. `--plain-clang`
 makes that function `constexpr` in the copied sources, which gives the same programs.
 
+With Ubuntu's cross compiler, two more things keep the app for the device's processor from compiling, with CMake too for
+the first. `--plain-clang` changes both in the copied sources:
+
+- `src/ui/scenes/bind/ports/card_actions.h` uses `uint8_t`, but imports only `std`, which has `std::uint8_t`.
+- `param_display_spec.cpp` includes `<list>` after Deluge's headers, which Clang takes for a wrong redefinition.
+
 On Linux, `low_pass_ladder_spec`, `send_and_volume_kernel_spec` and `shelf_pair_spec` fail with it at `-Og`. They pass
 without optimisation, and at `-Og` with Clang 24. With `--plain-clang`, `check.py` reports these three but does not count
 them as errors.
