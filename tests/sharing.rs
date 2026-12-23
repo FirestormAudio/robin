@@ -330,7 +330,7 @@ fn ignorable_flags_are_safe() {
         "-fdiagnostics-show-template-tree",
         "-fmessage-length=80",
     ] {
-        assert!(robin::graph::context_flags(&[flag.into()]).is_empty(), "{flag} is not ignorable");
+        assert!(robin::flags::context_flags(&[flag.into()]).is_empty(), "{flag} is not ignorable");
         // -Weverything objects to the test itself.
         let flag: &[&str] = if flag == "-Weverything" { &[flag, "-Wno-error"] } else { &[flag] };
         bmi(flag, "with.pcm");

@@ -1,12 +1,13 @@
 //! Runs tests and reports on them. Their results are never kept: every request runs them again.
 use crate::budget::Budget;
-use crate::cache::{Cache, Kind, replace};
-use crate::exec::{Options, SMALL, Turn, schedule};
-use crate::files::Hash;
+use crate::cache::{Cache, Kind};
+use crate::exec::Options;
+use crate::files::{Hash, replace};
 use crate::manifest::{Test, glob};
 use crate::process::{Cmd, Long, watch};
 use crate::progress::{self, say};
-use crate::{Error, Result, fail, tidy};
+use crate::schedule::{SMALL, Turn, schedule};
+use crate::{Error, Result, fail, layout, tidy};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs::File;
@@ -76,9 +77,9 @@ pub fn run(root: &Path, plan: &Plan, options: &Options, junit: Option<&Path>) ->
     let begun = Instant::now();
     let cache = Cache::open(&options.cache)?;
     let budget = Budget::new(&cache, options.limits);
-    let scratch = root.join(format!(".robin/tmp/{}", cache.scratch_name()));
+    let scratch = root.join(format!("{}/{}", layout::TMP, cache.scratch_name()));
     std::fs::create_dir_all(&scratch).map_err(|e| Error(format!("cannot create {}: {e}", scratch.display())))?;
-    let folder = root.join(".robin/out").join(build);
+    let folder = root.join(layout::OUT).join(build);
     let all: Vec<(&String, &Test)> = tests.iter().collect();
     let outputs = tests.iter().filter_map(|(name, test)| Some((test.output.clone()?, tidy::of_test(name))));
     tidy::placed(root, &cache, build, outputs.collect());

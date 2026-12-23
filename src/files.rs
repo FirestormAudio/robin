@@ -1,5 +1,5 @@
 //! What is on disk: listings and content hashes.
-use crate::{Result, fail};
+use crate::{Error, Result, fail, layout};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -220,7 +220,7 @@ pub type Folder = Arc<HashMap<String, bool>>;
 impl Files {
     /// With `rehash`, nothing remembered from earlier runs is used.
     pub fn open(root: &Path, rehash: bool) -> Files {
-        let load = || serde_json::from_slice(&std::fs::read(root.join(STATE)).ok()?).ok();
+        let load = || serde_json::from_slice(&std::fs::read(root.join(layout::HASHES)).ok()?).ok();
         let before = if rehash { None } else { load() };
         Files {
             root: root.into(),
@@ -272,7 +272,7 @@ impl Files {
         let start = start.duration_since(UNIX_EPOCH).unwrap_or_default();
         let last = known.stat.modified.max(known.stat.changed);
         // Robin's own files are named by their contents, and new ones are often read at once.
-        if last + COARSE.as_nanos() >= start.as_nanos() && !path.starts_with(".robin/") {
+        if last + COARSE.as_nanos() >= start.as_nanos() && !layout::is_own(path) {
             return Ok(None);
         }
         Ok(Some(self.now.lock().unwrap().entry(path.into()).or_insert(known).hash))
@@ -367,7 +367,7 @@ impl Files {
             return Ok(());
         }
         let text = serde_json::to_vec(&all).map_err(|e| crate::Error(e.to_string()))?;
-        crate::cache::write_whole(&self.root.join(STATE), &text, aside)
+        write_whole(&self.root.join(layout::HASHES), &text, aside)
     }
 
     #[cfg(test)]
@@ -407,6 +407,41 @@ pub fn make_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Writes `path` in one step, by way of the file `aside` on the same disk.
+pub fn write_whole(path: &Path, bytes: &[u8], aside: &Path) -> Result<()> {
+    let done = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
+        .and_then(|()| std::fs::write(aside, bytes))
+        .and_then(|()| replace(aside, path));
+    done.map_err(|e| {
+        let _ = std::fs::remove_file(aside);
+        Error(format!("cannot write {}: {e}", path.display()))
+    })
+}
+
+/// Renames over `to`. Windows refuses while another process has `to` open, so there it tries for a while.
+pub fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    // Access denied, sharing violation, lock violation.
+    let in_use = |e: &std::io::Error| cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33));
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if in_use(&e) && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Windows' canonical paths start with `\\?\`, which clang does not accept.
+pub fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(p) if !p.starts_with("UNC") => PathBuf::from(p),
+        _ => path,
+    }
+}
+
 /// The last part of a path.
 pub fn name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -416,8 +451,6 @@ pub fn name(path: &str) -> &str {
 pub fn inside<'a>(file: &'a str, dir: &str) -> Option<&'a str> {
     if dir == "." { Some(file) } else { file.strip_prefix(dir)?.strip_prefix('/') }
 }
-
-const STATE: &str = ".robin/hashes.json";
 
 #[cfg(test)]
 mod tests {

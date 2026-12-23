@@ -1,24 +1,18 @@
 //! Removes Robin's own files that nobody needs any more.
 use crate::budget::Claims;
-use crate::cache::{Cache, write_whole};
-use crate::fetch;
-use crate::files::Hash;
+use crate::cache::Cache;
+use crate::files::{Hash, write_whole};
+use crate::layout::{self, since};
 use crate::manifest::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, FileTimes};
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Files that builds put there again whenever they need them.
-const FOLDERS: [&str; 4] = [".robin/bmi", ".robin/gen", ".robin/link", ".robin/run"];
-/// Says when we last looked for unused ones.
-const SWEPT: &str = ".robin/swept";
+const FOLDERS: [&str; 4] = [layout::BMI, layout::GEN, layout::LINK, layout::RUN];
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long an unused file stays, so that going back and forth between branches costs nothing.
 const UNUSED: Duration = Duration::from_secs(14 * 24 * 60 * 60);
-/// For each build, what Robin has put in its folder of outputs, each with its target.
-const PLACED: &str = ".robin/placed";
-
 /// The files of a build's outputs, each with the target that made it, or `of_test`.
 pub type Placed = BTreeMap<String, String>;
 
@@ -27,22 +21,6 @@ const TEST: &str = "\0test ";
 /// How the record names the test `name`, which may have the name of a target too.
 pub fn of_test(name: &str) -> String {
     format!("{TEST}{name}")
-}
-
-/// How long ago `time` was; no time at all, if it is yet to come.
-fn since(time: std::io::Result<SystemTime>) -> Duration {
-    time.ok().and_then(|time| SystemTime::now().duration_since(time).ok()).unwrap_or_default()
-}
-
-/// Marks a file in one of `FOLDERS` as used. Once a day is enough.
-pub fn used(path: &Path) {
-    if since(std::fs::metadata(path).and_then(|about| about.accessed())) > DAY {
-        // Failing that, it is only made again some day.
-        let _ = File::options()
-            .write(true)
-            .open(path)
-            .and_then(|file| file.set_times(FileTimes::new().set_accessed(SystemTime::now())));
-    }
 }
 
 /// The file in a folder of Cargo's that says when it was last used.
@@ -55,27 +33,27 @@ pub fn cargo_claim(folder: &Path) -> Hash {
 
 /// Whether it is time to look for unused files, which is once a day.
 pub fn is_due(root: &Path) -> bool {
-    !std::fs::metadata(root.join(SWEPT)).is_ok_and(|about| since(about.modified()) < DAY)
+    !std::fs::metadata(root.join(layout::SWEPT)).is_ok_and(|about| since(about.modified()) < DAY)
 }
 
 /// Removes the files that no build has used for long, if it is time for that.
 pub fn sweep(root: &Path, cache: &Cache) {
-    if !is_due(root) || std::fs::write(root.join(SWEPT), "").is_err() {
+    if !is_due(root) || std::fs::write(root.join(layout::SWEPT), "").is_err() {
         return;
     }
     FOLDERS.iter().for_each(|folder| _ = sweep_folder(&root.join(folder)));
     // A dependency is made again from the cache.
-    for name in names(&root.join(fetch::RECORDS)) {
-        let record = root.join(fetch::RECORDS).join(&name);
+    for name in names(&root.join(layout::FETCHED)) {
+        let record = root.join(layout::FETCHED).join(&name);
         if std::fs::metadata(&record).is_ok_and(|about| since(about.accessed()) > UNUSED)
-            && is_removed(&root.join(fetch::folder(&name)))
+            && is_removed(&root.join(layout::fetch(&name)))
         {
             let _ = std::fs::remove_file(record);
         }
     }
     let claims = Claims::new(cache);
-    for name in names(&root.join(".robin/cargo")) {
-        let folder = root.join(".robin/cargo").join(name);
+    for name in names(&root.join(layout::CARGO)) {
+        let folder = root.join(layout::CARGO).join(name);
         let Ok(Some(_claim)) = claims.try_claim(cargo_claim(&folder)) else { continue };
         let last = std::fs::metadata(folder.join(CARGO_USED)).and_then(|about| about.accessed());
         if since(last.or_else(|_| std::fs::metadata(&folder)?.modified())) > UNUSED {
@@ -86,7 +64,7 @@ pub fn sweep(root: &Path, cache: &Cache) {
 
 /// Removes the folders for the outputs of compile commands whose targets or builds the workspace no longer has.
 pub fn compile_commands(ws: &Workspace) {
-    let all = ws.root.join(".robin/compdb");
+    let all = ws.root.join(layout::COMPDB);
     for build in names(&all) {
         if !has(ws.builds.keys(), &build) {
             is_removed(&all.join(build));
@@ -155,11 +133,11 @@ pub fn outputs(
     has_build: impl Fn(&str) -> bool,
     is_wanted: impl Fn(&str, &str, &str) -> bool,
 ) {
-    let records = root.join(PLACED);
+    let records = root.join(layout::PLACED);
     let mut builds: BTreeSet<String> = new.keys().cloned().collect();
     builds.extend(names(&records));
     for build in builds {
-        let (record, folder) = (records.join(&build), root.join(".robin/out").join(&build));
+        let (record, folder) = (records.join(&build), root.join(layout::OUT).join(&build));
         let read = |bytes: Vec<u8>| serde_json::from_slice::<Placed>(&bytes).ok();
         let before = std::fs::read(&record).ok().and_then(read).unwrap_or_default();
         let mut now = before.clone();
@@ -183,7 +161,7 @@ pub fn outputs(
             // If anything else is in it, it stays.
             let _ = std::fs::remove_dir(&folder);
         } else if now != before {
-            let aside = root.join(".robin/tmp").join(cache.scratch_name());
+            let aside = root.join(layout::TMP).join(cache.scratch_name());
             let _ = write_whole(&record, &serde_json::to_vec(&now).unwrap_or_default(), &aside);
         }
     }

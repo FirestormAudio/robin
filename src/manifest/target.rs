@@ -276,7 +276,7 @@ impl Settings {
 
     /// Fails if any of them means nothing in a preset.
     pub fn check_preset(&self) -> Result<()> {
-        for setting in self.blocks().flat_map(|block| block.given()).filter(|s| s.reach == Reach::Target) {
+        if let Some(setting) = self.blocks().flat_map(|block| block.given()).find(|s| s.reach == Reach::Target) {
             let tests = if setting.name == "only" { " and tests" } else { "" };
             fail!("`{}` is for {}{tests}", setting.name, setting.owners());
         }

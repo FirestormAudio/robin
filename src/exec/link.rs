@@ -1,4 +1,5 @@
 //! Links executables and plugins.
+use super::commands::within;
 use super::*;
 use crate::manifest;
 use crate::resolve::Library;
@@ -22,7 +23,7 @@ impl Runner<'_> {
                 (Some(archive), _) => (archive, "a"),
                 (None, object) => (object.expect("a link's inputs are objects and archives"), "o"),
             };
-            let path = format!(".robin/link/{blob}.{ending}");
+            let path = layout::link_input(blob, ending);
             match input.archive {
                 Some(_) if is_whole(plan, program, &plan.nodes[*from].library) => listed.extend(whole(&path)),
                 _ => listed.push(path.clone()),
@@ -137,7 +138,9 @@ impl Runner<'_> {
         for path in read {
             let path = files::normal(&within(root, &path));
             // The key has Robin's own inputs already.
-            if path.starts_with(".robin/link/") || path.starts_with(".robin/tmp/") || !root.join(&path).is_file() {
+            if [layout::LINK, layout::TMP].iter().any(|own| files::inside(&path, own).is_some())
+                || !root.join(&path).is_file()
+            {
                 continue;
             }
             let Some(hash) = self.files.hash_read(&path, start)? else {
@@ -161,7 +164,7 @@ impl Runner<'_> {
     /// and in the folder of outputs, as the same file if the disk can do that.
     fn place_program(&self, plan: &Planned, program: &Library, blob: Hash) -> Result<()> {
         let (root, name) = (&self.ws.root, &program.name);
-        let own = format!(".robin/run/{}/{}", &blob.to_string()[..16], program.output);
+        let own = format!("{}/{}", layout::by_contents(layout::RUN, blob), program.output);
         self.place(blob, &own)?;
         files::make_executable(&root.join(&own))?;
         self.programs.lock().unwrap().insert((plan.build.clone(), name.clone()), own.clone());
@@ -173,7 +176,7 @@ impl Runner<'_> {
             let aside = root.join(&self.scratch).join(self.cache.scratch_name());
             let linked = std::fs::create_dir_all(to.parent().expect("it is in a folder"))
                 .and_then(|()| std::fs::hard_link(root.join(&own), &aside))
-                .and_then(|()| crate::cache::replace(&aside, &to));
+                .and_then(|()| files::replace(&aside, &to));
             if linked.is_err() {
                 self.copy_out(blob, &to)?;
             }

@@ -4,7 +4,7 @@ use crate::files::{self, Files, Hash};
 use crate::process::{Cmd, Done, Long, run};
 use crate::resolve::Language;
 use crate::toolchain::Toolchain;
-use crate::{Error, Result, fail};
+use crate::{Error, Result, fail, layout};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -103,7 +103,8 @@ impl Scanner<'_> {
                     data.extend(self.find(&format!("{folder}/{name}"), &[]));
                 }
                 // A system header's macros do not ask for the workspace's files, and nobody assembles its own from there.
-                if is_project(path) || [".robin/fetch/", ".robin/gen/"].iter().any(|own| path.starts_with(own)) {
+                if is_project(path) || [layout::FETCH, layout::GEN].iter().any(|own| files::inside(path, own).is_some())
+                {
                     asks.any |= one.any;
                     asks.embeds.extend(one.embeds.iter().cloned());
                     if let Some(directive) = &one.hidden {
@@ -510,7 +511,7 @@ fn quoted(text: &str) -> Option<&str> {
 
 /// Whether a path is the workspace's own, not a toolchain's or a generated one, which never change in place.
 fn is_project(path: &str) -> bool {
-    !path.starts_with(".robin/") && !Path::new(path).is_absolute()
+    !layout::is_own(path) && !Path::new(path).is_absolute()
 }
 
 /// The folders `args` search for headers and embedded files.
@@ -653,7 +654,7 @@ mod tests {
         fn new(files: &[(&str, &str)]) -> Fixture {
             let f = Fixture { dir: tempfile::tempdir().unwrap() };
             f.put("w/robin.toml", &format!("[toolchain.t]\nroot = {:?}\n", llvm()));
-            fs::create_dir_all(f.root().join(".robin/tmp")).unwrap();
+            fs::create_dir_all(f.root().join(layout::TMP)).unwrap();
             files.iter().for_each(|(p, t)| f.put(&format!("w/{p}"), t));
             f
         }
@@ -674,7 +675,7 @@ mod tests {
             let mut args = toolchain.base_flags.clone();
             args.push("-std=c++23".into());
             args.extend(flags.iter().map(|f| f.to_string()));
-            let scratch = ws.root.join(".robin/tmp");
+            let scratch = ws.root.join(layout::TMP);
             let system = &toolchain::search_folders(&toolchain, &args, &ws.root)?;
             let scanner = Scanner {
                 toolchain: &toolchain,

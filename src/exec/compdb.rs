@@ -1,4 +1,6 @@
 //! Writes a compilation database: the command that compiles each source, for editors and other tools.
+use super::archive::member;
+use super::compile::{MODULE, module_file};
 use super::*;
 use serde_json::Value;
 
@@ -33,8 +35,8 @@ pub fn write(
     report.failures = failures;
     let count = entries.len();
     // Others may do this for other files at the same time, and each has to keep what the last one wrote.
-    let failed = |e| Error(format!("cannot lock .robin/compdb.lock: {e}"));
-    let lock = std::fs::File::options().write(true).create(true).truncate(false).open(root.join(".robin/compdb.lock"));
+    let failed = |e| Error(format!("cannot lock {}: {e}", layout::COMPDB_LOCK));
+    let lock = std::fs::File::options().write(true).create(true).truncate(false).open(root.join(layout::COMPDB_LOCK));
     let lock = lock.map_err(failed)?;
     lock.lock().map_err(failed)?;
     let mut all = others()?;
@@ -45,7 +47,7 @@ pub fn write(
     // Beside it, since it may be on another disk than the workspace.
     let mut aside = output.as_os_str().to_owned();
     aside.push(format!(".{}", cache.scratch_name()));
-    let written = crate::cache::write_whole(output, &text, Path::new(&aside));
+    let written = files::write_whole(output, &text, Path::new(&aside));
     // By hand, since a process forked at this moment would hold a copy of the lock a little longer.
     let _ = lock.unlock();
     written?;
@@ -142,14 +144,14 @@ impl Runner<'_> {
             let modules: BTreeMap<String, Hash> = inputs(i).into_iter().flat_map(|made| made.modules).collect();
             for (name, bmi) in modules {
                 if placed.insert(bmi) {
-                    self.place(bmi, &bmi_path(bmi))?;
+                    self.place(bmi, &layout::bmi(bmi))?;
                 }
                 arguments.push(module_file(&name, bmi));
             }
             if node.scan.as_ref().is_some_and(|scan| scan.provides.is_some()) {
                 arguments.extend(MODULE.map(String::from));
             }
-            let folder = format!(".robin/compdb/{}/{}", plan.build, node.library);
+            let folder = format!("{}/{}/{}", layout::COMPDB, plan.build, node.library);
             let output = format!("{folder}/{}.o", member(&node.subject));
             // Whoever runs the command as it is needs the folder.
             std::fs::create_dir_all(self.ws.root.join(&folder))

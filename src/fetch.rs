@@ -2,6 +2,7 @@
 use crate::budget::Claims;
 use crate::cache::{Cache, Kind};
 use crate::files::{self, Files, Hash};
+use crate::layout;
 use crate::manifest::Fetch;
 use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::{Error, Result, fail};
@@ -16,14 +17,6 @@ pub struct Fetcher<'a> {
     root: &'a Path,
     cache: &'a Cache,
     files: Files,
-}
-
-/// The folder with a file for each dependency that says what was last put in its folder.
-pub const RECORDS: &str = ".robin/fetched";
-
-/// Where the workspace has the files of dependency `name`.
-pub fn folder(name: &str) -> String {
-    format!(".robin/fetch/{name}")
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -74,10 +67,10 @@ impl<'a> Fetcher<'a> {
         };
         let key = Hash::of(&[b"fetch 2", kind.as_bytes(), id.as_bytes()]);
         // Says what we last put in the folder. If that is what is wanted, any difference is someone's edit.
-        let record = self.root.join(RECORDS).join(name);
-        crate::tidy::used(&record);
+        let record = self.root.join(layout::FETCHED).join(name);
+        layout::used(&record);
         let was = std::fs::read_to_string(&record).is_ok_and(|was| was == key.to_string());
-        let was = was && self.root.join(folder(name)).is_dir();
+        let was = was && self.root.join(layout::fetch(name)).is_dir();
         let claims = Claims::new(self.cache);
         let place = || -> Result<bool> {
             let known = self.cache.get::<Tree>(Kind::Actions, key);
@@ -113,7 +106,7 @@ impl<'a> Fetcher<'a> {
                 break;
             }
             eprintln!("fetching {name}");
-            let scratch = format!(".robin/tmp/{}", self.cache.scratch_name());
+            let scratch = format!("{}/{}", layout::TMP, self.cache.scratch_name());
             let folder = self.root.join(&scratch);
             std::fs::create_dir_all(&folder).map_err(|e| Error(format!("cannot create {scratch}: {e}")))?;
             let tree = self.get(what, &folder).map_err(|e| Error(format!("cannot fetch `{name}`: {e}")));
@@ -121,15 +114,15 @@ impl<'a> Fetcher<'a> {
             self.cache.put(Kind::Actions, key, &tree?)?;
         }
         if !was {
-            let aside = self.root.join(".robin/tmp").join(self.cache.scratch_name());
-            crate::cache::write_whole(&record, key.to_string().as_bytes(), &aside)?;
+            let aside = self.root.join(layout::TMP).join(self.cache.scratch_name());
+            files::write_whole(&record, key.to_string().as_bytes(), &aside)?;
         }
         Ok(())
     }
 
     /// Keeps the hashes of the files it looked at for the next run.
     pub fn save(&self) -> Result<()> {
-        self.files.save(&self.root.join(format!(".robin/tmp/{}", self.cache.scratch_name())), false)
+        self.files.save(&self.root.join(format!("{}/{}", layout::TMP, self.cache.scratch_name())), false)
     }
 
     fn get(&self, what: &Fetch, scratch: &Path) -> Result<Tree> {
@@ -320,8 +313,8 @@ impl<'a> Fetcher<'a> {
     /// Makes the dependency's folder hold `tree` and nothing else. Returns the files that were not so, and those it
     /// removed. None if the cache has lost any of it.
     fn place(&self, name: &str, tree: &Tree) -> Result<Option<(Vec<String>, Vec<String>)>> {
-        let folder = folder(name);
-        let scratch = self.root.join(".robin/tmp");
+        let folder = layout::fetch(name);
+        let scratch = self.root.join(layout::TMP);
         std::fs::create_dir_all(&scratch).map_err(|e| Error(format!("cannot create .robin/tmp: {e}")))?;
         let mut extra: BTreeSet<String> = BTreeSet::new();
         // The folders it needs, by which others are found.

@@ -1,5 +1,5 @@
 //! The store every checkout of this user shares: file contents by hash, and small records by key.
-use crate::files::Hash;
+use crate::files::{Hash, replace, write_whole};
 use crate::{Error, Result, fail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -256,33 +256,6 @@ impl Drop for Cache {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(self.dir.join("leases").join(&self.id));
         let _ = self.lease.unlock();
-    }
-}
-
-/// Writes `path` in one step, by way of the file `aside` on the same disk.
-pub fn write_whole(path: &Path, bytes: &[u8], aside: &Path) -> Result<()> {
-    let done = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
-        .and_then(|()| std::fs::write(aside, bytes))
-        .and_then(|()| replace(aside, path));
-    done.map_err(|e| {
-        let _ = std::fs::remove_file(aside);
-        Error(format!("cannot write {}: {e}", path.display()))
-    })
-}
-
-/// Renames over `to`. Windows refuses while another process has `to` open, so there it tries for a while.
-pub fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    // Access denied, sharing violation, lock violation.
-    let in_use = |e: &std::io::Error| cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33));
-    let mut tries = 0;
-    loop {
-        match std::fs::rename(from, to) {
-            Err(e) if in_use(&e) && tries < 100 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            done => return done,
-        }
     }
 }
 

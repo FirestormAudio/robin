@@ -1,8 +1,7 @@
 //! Finds the sources of `import std`.
 use crate::cache::{Cache, Kind};
-use crate::files::{self, Hash};
+use crate::files::{self, Hash, plain};
 use crate::graph::StdModules;
-use crate::manifest::plain;
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{Language, Resolved, Unit, link};
 use crate::toolchain::Toolchain;

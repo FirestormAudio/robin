@@ -1,5 +1,6 @@
 //! Decides which compiles a build needs: every module, once for each set of flags its importers use.
 use crate::files::Hash;
+use crate::flags::context_flags;
 use crate::manifest::Kind;
 use crate::resolve::{Language, Library, Resolved, Unit};
 use crate::scan::Scan;
@@ -55,45 +56,6 @@ pub struct Wanted<'a> {
 
 pub type ScanAll<'s> = dyn FnMut(&[Wanted]) -> Result<Vec<Scan>> + 's;
 
-/// Flags whose value is the next argument, which must stay with them.
-pub const TAKES_VALUE: [&str; 12] = [
-    "-Xclang",
-    "-Xpreprocessor",
-    "-Xassembler",
-    "-Xlinker",
-    "-mllvm",
-    "-include",
-    "-imacros",
-    "--include",
-    "--imacros",
-    "-include-pch",
-    "-isystem",
-    "-idirafter",
-];
-
-/// Whether a BMI may be built without `flag` though its importer has it, or the other way round. Every flag here is
-/// tried against clang by the test `ignorable_flags_are_safe`; any other flag counts.
-fn ignorable(flag: &str) -> bool {
-    let passed_on = ["-Wp,", "-Wa,", "-Wl,"].iter().any(|p| flag.starts_with(p));
-    (flag.starts_with("-W") && !passed_on)
-        || flag == "-fcolor-diagnostics"
-        || flag.starts_with("-fdiagnostics-")
-        || flag.starts_with("-fmessage-length=")
-}
-
-/// The flags of `flags` that a BMI must share with its importer. Leaves out those known not to matter.
-pub fn context_flags(flags: &[String]) -> Vec<String> {
-    let mut kept = Vec::new();
-    let mut value = false;
-    for flag in flags {
-        if value || !ignorable(flag) {
-            kept.push(flag.clone());
-        }
-        value = !value && TAKES_VALUE.contains(&flag.as_str());
-    }
-    kept
-}
-
 pub fn context(toolchain: Hash, flags: &[String]) -> Hash {
     let toolchain = toolchain.to_string();
     let mut parts = vec![toolchain.as_bytes()];
@@ -101,15 +63,22 @@ pub fn context(toolchain: Hash, flags: &[String]) -> Hash {
     Hash::of(&parts)
 }
 
-/// The nodes that build `wanted`'s libraries (all, if it is empty), each after those it depends on. With `problems`,
-/// which has those of the scans, imports that cannot be found are added to it and left out.
+/// What planning needs of whoever asks for it.
+pub struct Asks<'a> {
+    /// How messages name the source that imports a module.
+    pub importer: &'a dyn Fn(&str, &str) -> String,
+    /// If there is one, imports that cannot be found are added to it and left out. It has those of the scans too.
+    pub problems: Option<&'a Mutex<Vec<String>>>,
+}
+
+/// The nodes that build `wanted`'s libraries (all, if it is empty), each after those it depends on.
 pub fn plan(
     toolchain: Hash,
     resolved: &Resolved,
     wanted: &[String],
     std: &StdModules,
     scan: &mut ScanAll,
-    problems: Option<&Mutex<Vec<String>>>,
+    &Asks { importer, problems }: &Asks,
 ) -> Result<Vec<Node>> {
     let mut is_wanted: BTreeSet<&str> = resolved.libraries.iter().map(|l| l.name.as_str()).collect();
     if !wanted.is_empty() {
@@ -128,7 +97,7 @@ pub fn plan(
     let some_unknown = own.iter().any(|scan| scan.failed == Some(true));
 
     let mut planner =
-        Planner { toolchain, resolved, providers: HashMap::new(), jobs: Vec::new(), index: HashMap::new() };
+        Planner { toolchain, resolved, importer, providers: HashMap::new(), jobs: Vec::new(), index: HashMap::new() };
     for (name, unit) in &std.modules {
         // Programs link its objects, whose BMIs then serve importers with the same flags.
         let own = (!programs.is_empty()).then(|| context(toolchain, &context_flags(&unit.context_flags)));
@@ -279,6 +248,7 @@ impl Job<'_> {
 struct Planner<'a> {
     toolchain: Hash,
     resolved: &'a Resolved,
+    importer: &'a dyn Fn(&str, &str) -> String,
     providers: HashMap<String, Provider<'a>>,
     jobs: Vec<Job<'a>>,
     index: HashMap<Key<'a>, usize>,
@@ -325,7 +295,7 @@ impl<'a> Planner<'a> {
         }
         fail!(
             "{} imports `{module}` from library `{1}`, which library `{2}` does not list; add it in {3}: deps = [\"{1}\"]",
-            job.unit.source,
+            (self.importer)(&job.unit.source, module),
             provider.library,
             importer.name,
             importer.file
@@ -344,7 +314,8 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        crate::Error(format!("{} imports `{module}`, which nothing in this build provides", job.unit.source))
+        let importer = (self.importer)(&job.unit.source, module);
+        crate::Error(format!("{importer} imports `{module}`, which nothing in this build provides"))
     }
 
     /// Orders the jobs, and adds an archive for each wanted library that has any objects and a link for each wanted
@@ -548,7 +519,7 @@ mod tests {
             &wanted,
             &std_modules(),
             &mut |all| Ok(all.iter().map(|w| scans[&w.unit.source].clone()).collect()),
-            None,
+            &Asks { importer: &|source, _| source.into(), problems: None },
         )
     }
 
@@ -644,7 +615,7 @@ mod tests {
                 };
                 Ok(all.iter().map(answer).collect())
             },
-            None,
+            &Asks { importer: &|source, _| source.into(), problems: None },
         );
         assert!(show(&nodes.unwrap()).contains(&"bmi x.cppm -O2 -marm -Dx".to_string()));
     }

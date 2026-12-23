@@ -1,6 +1,6 @@
 //! `robin.toml`: its types, and loading every one in a workspace.
 use crate::rules::{Call, Rule, Rules, Type};
-use crate::{Error, Result, fail, fetch, files};
+use crate::{Error, Result, fail, files, layout};
 use globset::GlobBuilder;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -287,7 +287,7 @@ pub fn load_with(
         if let Some(file) = &spec.manifest {
             let text = read(&root, file)?;
             let targets = parse_other(file, &text, false)?;
-            let dir = fetch::folder(name);
+            let dir = layout::fetch(name);
             described.insert(
                 name.clone(),
                 Manifest { dir, file: file.clone(), text: Some(text), targets, tree: 0, from: Some(name.clone()) },
@@ -299,7 +299,7 @@ pub fn load_with(
         let used = top.used(&manifests, &described, wanted);
         let Some(name) = used.into_iter().find(|name| !fetched.contains(name)) else { break };
         fetch(&name, &top.fetch[&name])?;
-        let dir = fetch::folder(&name);
+        let dir = layout::fetch(&name);
         let files = files::walk(&root.join(&dir))?.into_iter().map(|f| format!("{dir}/{f}")).collect();
         let mut tree = Tree::new(&root, files);
         let number = trees.len();
@@ -311,7 +311,7 @@ pub fn load_with(
                 let file = under(dir, NAME);
                 let text = read(&root, &file)?;
                 // Of the settings in its root only the targets are of use here.
-                let targets = parse_other(&file, &text, *dir == fetch::folder(&name))?;
+                let targets = parse_other(&file, &text, *dir == layout::fetch(&name))?;
                 let from = Some(name.clone());
                 manifests.push(Manifest { dir: dir.clone(), file, text: Some(text), targets, tree: number, from });
             }
@@ -447,7 +447,7 @@ fn parse_other(file: &str, text: &str, is_top: bool) -> Result<Targets> {
 /// The real path of the workspace at `root`.
 pub fn open(root: &Path) -> Result<PathBuf> {
     let root = match std::fs::canonicalize(root) {
-        Ok(root) => plain(root),
+        Ok(root) => files::plain(root),
         Err(e) => fail!("cannot open {}: {e}", root.display()),
     };
     if !root.join(NAME).is_file() {
@@ -462,7 +462,7 @@ pub fn around(dir: &Path) -> Option<PathBuf> {
         let text = std::fs::read_to_string(dir.join(NAME)).unwrap_or_default();
         text.parse::<toml::Table>().is_ok_and(|table| table.contains_key("toolchain"))
     };
-    let dir = plain(std::fs::canonicalize(dir).ok()?);
+    let dir = files::plain(std::fs::canonicalize(dir).ok()?);
     if has_toolchain(&dir) {
         return None;
     }
@@ -565,9 +565,9 @@ impl Top {
             let path = root.join(path);
             if !std::fs::read(&path).is_ok_and(|there| there == text.as_bytes()) {
                 let aside = path.with_added_extension(std::process::id().to_string());
-                crate::cache::write_whole(&path, text.as_bytes(), &aside).map_err(at)?;
+                files::write_whole(&path, text.as_bytes(), &aside).map_err(at)?;
             }
-            crate::tidy::used(&path);
+            layout::used(&path);
         }
         let text = toml::to_string(&made.targets).map_err(|e| at(Error(e.to_string())))?;
         let targets = parse_other("its targets", &text, false).map_err(at)?;
@@ -692,14 +692,6 @@ impl Fetch {
             (None, None, Some(_), Some(hash)) => fail!("`{hash}` is not a SHA-256 hash, which has 64 hex digits"),
             _ => fail!("it needs either `git` and `commit`, or `url` and `sha256`"),
         }
-    }
-}
-
-/// Windows' canonical paths start with `\\?\`, which clang does not accept.
-pub fn plain(path: PathBuf) -> PathBuf {
-    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
-        Some(p) if !p.starts_with("UNC") => PathBuf::from(p),
-        _ => path,
     }
 }
 
