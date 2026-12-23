@@ -84,7 +84,7 @@ impl Runner<'_> {
         self.copy_local(&made, hash, &input)?;
         tidy::used(&root.join(&input));
         if plan.wanted.is_empty() || plan.wanted.contains(name) {
-            self.copy_local(&made, hash, &self.output(&plan.build, &format!("lib{name}.a"), name))?;
+            self.copy_local(&made, hash, &self.output(&plan.build, &archive_file(name), name))?;
         }
         Ok(Turn::Done(Made { archive: Some(hash), ..Made::default() }))
     }

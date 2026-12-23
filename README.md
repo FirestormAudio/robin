@@ -215,6 +215,11 @@ robin build debug --option log=trace   # set an option that robin.toml declares,
 
 `robin build --help` lists all the options.
 
+### For scripts
+
+`robin query debug` prints the targets, sources, flags, included files, imports and tests of a build as JSON, without
+compiling anything. [docs/query.md](docs/query.md) describes the format.
+
 ## Configuration
 
 | Variable | Meaning | Default |

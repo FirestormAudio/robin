@@ -445,6 +445,7 @@ mod tests {
         let resolved = Resolved {
             build: "b".into(),
             toolchain: "t".into(),
+            options: BTreeMap::new(),
             libraries,
             commands: BTreeMap::new(),
             std: None,

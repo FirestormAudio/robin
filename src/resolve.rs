@@ -50,7 +50,9 @@ pub struct Library {
     pub name: String,
     pub kind: Kind,
     pub units: Vec<Unit>,
-    /// The libraries it lists itself, whose modules it may import.
+    /// The libraries it lists itself.
+    pub deps: Vec<String>,
+    /// Those whose modules it may import, and the originals of the variants among them.
     pub visible: BTreeSet<String>,
     /// The library that this is compiled again from, with other flags.
     pub variant_of: Option<String>,
@@ -85,6 +87,8 @@ pub struct Cargo {
 pub struct Resolved {
     pub build: String,
     pub toolchain: String,
+    /// Every option's value.
+    pub options: BTreeMap<String, String>,
     /// Dependencies come before the libraries that use them.
     pub libraries: Vec<Library>,
     pub commands: BTreeMap<String, Command>,
@@ -238,6 +242,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         tests,
         build: build.into(),
         toolchain: platform.toolchain.clone(),
+        options: active.options.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(),
         libraries,
         commands,
         std,
@@ -378,6 +383,7 @@ impl<'a> Active<'a> {
         {
             fail!("it lists both `{original}` and its variant `{variant}`");
         }
+        let deps = listed.into_iter().map(String::from).collect();
         // The interfaces of a variant are its original's.
         let originals: Vec<&String> = visible.iter().map(|l| l.as_str()).chain([name]).filter_map(original).collect();
         visible.extend(originals.into_iter().cloned());
@@ -402,6 +408,7 @@ impl<'a> Active<'a> {
             name: name.into(),
             kind: library.kind,
             units,
+            deps,
             visible,
             file: library.file.clone(),
             links: links.into_iter().map(String::from).collect(),

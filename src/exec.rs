@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 mod cargo;
 mod link;
+pub mod query;
 
 pub struct Options {
     pub jobs: usize,
@@ -58,8 +59,28 @@ pub struct Ran {
 }
 
 pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Result<Report> {
-    let begun = Instant::now();
     let cache = Cache::open(&options.cache)?;
+    let ((units, failures), mut report, placed) = session(ws, options, &cache, |runner| runner.build(&requests))?;
+    if failures.is_empty() {
+        let has_target = |name: &str| !ws.whole || ws.libraries.contains_key(name) || ws.tests.contains_key(name);
+        tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), has_target);
+        tidy::sweep(&ws.root);
+    }
+    (report.units, report.failures) = (units, failures);
+    Ok(report)
+}
+
+/// What a run put in each build's folder of outputs, or found there.
+type AllPlaced = BTreeMap<String, tidy::Placed>;
+
+/// Does `work`, and tidies up after it. The report still lacks the units and the failures.
+fn session<T>(
+    ws: &Workspace,
+    options: &Options,
+    cache: &Cache,
+    work: impl Fn(&Runner) -> Result<T>,
+) -> Result<(T, Report, AllPlaced)> {
+    let begun = Instant::now();
     let scratch = format!(".robin/tmp/{}", cache.scratch_name());
     let make = |path: &str| {
         std::fs::create_dir_all(ws.root.join(path)).map_err(|e| Error(format!("cannot create {path}: {e}")))
@@ -74,9 +95,9 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         ws,
         options,
         files: Files::open(&ws.root, options.rehash),
-        budget: Budget::new(&cache, options.limits),
-        claims: Claims::new(&cache),
-        cache: &cache,
+        budget: Budget::new(cache, options.limits),
+        claims: Claims::new(cache),
+        cache,
         lost: AtomicBool::new(false),
         verify: AtomicBool::new(false),
         scratch,
@@ -90,31 +111,26 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         programs: Mutex::default(),
         placed: Mutex::default(),
     };
-    let mut done = runner.build(&requests);
+    let mut done = work(&runner);
     if runner.lost.load(Ordering::Relaxed) {
         // The cache is damaged, or a scan in it is wrong. Once more, trusting nothing in it unread.
         runner.verify.store(true, Ordering::Relaxed);
-        done = runner.build(&requests);
+        done = work(&runner);
     }
     let saved = runner.files.save(&ws.root.join(&runner.scratch).join("hashes"));
     let _ = std::fs::remove_dir_all(ws.root.join(&runner.scratch));
-    trim::after_build(&cache, options.cache_limit);
-    let (units, failures) = done?;
+    trim::after_build(cache, options.cache_limit);
+    let done = done?;
     saved?;
-    if failures.is_empty() {
-        let has_target = |name: &str| !ws.whole || ws.libraries.contains_key(name) || ws.tests.contains_key(name);
-        let placed = runner.placed.into_inner().unwrap();
-        tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), has_target);
-        tidy::sweep(&ws.root);
-    }
-    Ok(Report {
-        units,
-        failures,
+    let report = Report {
+        units: 0,
+        failures: vec![],
         scans: runner.scans.into_inner(),
         ran: runner.ran.into_inner().unwrap(),
         ms: begun.elapsed().as_millis() as u64,
         programs: runner.programs.into_inner().unwrap(),
-    })
+    };
+    Ok((done, report, runner.placed.into_inner().unwrap()))
 }
 
 struct Runner<'a> {
@@ -142,8 +158,7 @@ struct Runner<'a> {
     /// The folders clang searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
-    /// What this run put in each build's folder of outputs, or found there.
-    placed: Mutex<BTreeMap<String, tidy::Placed>>,
+    placed: Mutex<AllPlaced>,
 }
 
 /// One build, ready to run.
@@ -220,7 +235,12 @@ impl Runner<'_> {
     fn build(&self, requests: &[Request]) -> Result<(usize, Vec<String>)> {
         let mut plans = Vec::new();
         for request in requests {
-            plans.push(self.plan(request)?);
+            let mut plan = self.plan(request)?;
+            if plan.nodes.iter().any(|n| n.action == Action::Link) {
+                let (toolchain, root) = (&plan.resolved.toolchain, &self.ws.root);
+                plan.linker = Some(toolchain::linker(toolchain, root, &self.files, self.cache)?);
+            }
+            plans.push(plan);
         }
         let units = plans.iter().flat_map(|p| &p.nodes).filter(|n| matches!(n.action, Action::Compile { .. })).count();
         // One graph for all builds, each build's nodes after the last one's.
@@ -398,11 +418,7 @@ impl Runner<'_> {
         let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)
             .map_err(|e| self.name_importer(e))?;
         let build = resolved.build.clone();
-        let links = nodes.iter().any(|n| n.action == Action::Link);
-        let linker = links
-            .then(|| toolchain::linker(&resolved.toolchain, &self.ws.root, &self.files, self.cache))
-            .transpose()?;
-        Ok(Planned { build, toolchain, common, nodes, linker, resolved, wanted: request.targets.clone() })
+        Ok(Planned { build, toolchain, common, nodes, linker: None, resolved, wanted: request.targets.clone() })
     }
 
     /// Puts the C++ units of a library in batches of `size`, in their order and after those that have to stay by
@@ -719,7 +735,7 @@ impl Runner<'_> {
     fn output(&self, build: &str, file: &str, target: &str) -> String {
         let mut placed = self.placed.lock().unwrap();
         placed.entry(build.into()).or_default().insert(file.into(), target.into());
-        format!(".robin/out/{build}/{file}")
+        output_path(build, file)
     }
 
     fn copy_out(&self, blob: Hash, to: &Path) -> Result<()> {
@@ -778,7 +794,7 @@ impl Runner<'_> {
         // One that is only linked into something wanted stays in the cache.
         if plan.wanted.is_empty() || plan.wanted.contains(&node.subject) {
             let name = &node.subject;
-            self.place(archive, &self.output(&plan.build, &format!("lib{name}.a"), name))?;
+            self.place(archive, &self.output(&plan.build, &archive_file(name), name))?;
         }
         Ok(Turn::Done(Made { archive: Some(archive), ..Made::default() }))
     }
@@ -803,6 +819,16 @@ impl Runner<'_> {
     fn note(&self, kind: &'static str, node: &Node) {
         self.ran.lock().unwrap().push(Ran { kind, subject: node.subject.clone(), context: node.context });
     }
+}
+
+/// Where a file in a build's folder of outputs is.
+fn output_path(build: &str, file: &str) -> String {
+    format!(".robin/out/{build}/{file}")
+}
+
+/// The file of a library's archive.
+fn archive_file(library: &str) -> String {
+    format!("lib{library}.a")
 }
 
 /// An archive member's name: the source's path, so that files with the same name can be told apart.

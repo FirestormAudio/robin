@@ -5,6 +5,7 @@ use crate::fetch::Fetcher;
 use crate::{Error, Result, budget, fail, manifest, resolve, test, trim};
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,6 +22,8 @@ enum Command {
     Build(BuildArgs),
     /// Build one build's tests and run them
     Test(TestArgs),
+    /// Print what a build consists of, as JSON
+    Query(QueryArgs),
 }
 
 #[derive(clap::Args)]
@@ -50,6 +53,16 @@ struct TestArgs {
     /// Write the results to a JUnit XML file
     #[arg(long, value_name = "FILE")]
     junit: Option<PathBuf>,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(clap::Args)]
+struct QueryArgs {
+    /// The build to describe
+    build: String,
+    /// Describe only these targets, and those they depend on
+    targets: Vec<String>,
     #[command(flatten)]
     common: CommonArgs,
 }
@@ -93,13 +106,16 @@ pub fn main() -> ExitCode {
     let done = match &command {
         Command::Build(args) => build(args),
         Command::Test(args) => test(args),
+        Command::Query(args) => query(args),
     };
     match done {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err((e, code)) => {
             eprintln!("error: {e}");
-            let (Command::Build(BuildArgs { common, .. }) | Command::Test(TestArgs { common, .. })) = &command;
+            let (Command::Build(BuildArgs { common, .. })
+            | Command::Test(TestArgs { common, .. })
+            | Command::Query(QueryArgs { common, .. })) = &command;
             if let Some(root) = manifest::around(&common.directory).filter(|_| code == 2) {
                 eprintln!("{} looks like the workspace; run robin there, or with -C", root.display());
             }
@@ -162,6 +178,40 @@ fn test(args: &TestArgs) -> Outcome<bool> {
     test::run(&ws.root, &args.build, &tests, &programs, &options, args.junit.as_deref()).map_err(failure)
 }
 
+fn query(args: &QueryArgs) -> Outcome<bool> {
+    let wanted = args.targets.iter().map(|t| Some(t.clone())).collect::<Option<BTreeSet<_>>>();
+    let ws = load(&args.common, wanted.filter(|targets| !targets.is_empty()))?;
+    check_targets(&ws, args.targets.iter()).map_err(mistake)?;
+    let resolved = resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
+    let targets = if args.targets.is_empty() { everything(&ws) } else { args.targets.clone() };
+    let options = options(&args.common, false).map_err(mistake)?;
+    let (document, report) = exec::query::query(&ws, &Request { resolved, targets }, &options).map_err(failure)?;
+    write_report(&args.common, &report).map_err(failure)?;
+    let text = serde_json::to_string(&document).map_err(|e| failure(Error(e.to_string())))?;
+    match writeln!(std::io::stdout(), "{text}") {
+        // Whoever reads it has seen enough.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(true),
+        Err(e) => Err(failure(Error(format!("cannot print the result: {e}")))),
+        Ok(()) => Ok(true),
+    }
+}
+
+fn check_targets<'t>(ws: &manifest::Workspace, mut targets: impl Iterator<Item = &'t String>) -> Result<()> {
+    match targets.find(|t| !ws.libraries.contains_key(*t)) {
+        Some(target) => fail!("there is no target `{target}`"),
+        None => Ok(()),
+    }
+}
+
+/// The targets of a request for everything, which is all of the workspace's own. An empty list stands for every
+/// target there is.
+fn everything(ws: &manifest::Workspace) -> Vec<String> {
+    if !ws.libraries.values().any(|l| l.fetched) {
+        return vec![];
+    }
+    ws.libraries.iter().filter(|(_, l)| !l.fetched).map(|(name, _)| name.clone()).collect()
+}
+
 fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
     let root = manifest::open(&args.directory).map_err(mistake)?;
     let limit = cache_limit().map_err(mistake)?;
@@ -213,11 +263,7 @@ fn requests(args: &BuildArgs, ws: &manifest::Workspace) -> Result<Vec<Request>> 
             Some((build, target)) => (build, Some(target)),
             None => (request.as_str(), None),
         };
-        if let Some(target) = target
-            && !ws.libraries.contains_key(target)
-        {
-            fail!("there is no target `{target}`");
-        }
+        check_targets(ws, target.map(String::from).iter())?;
         let at = builds.iter().position(|(b, ..)| *b == build).unwrap_or_else(|| {
             builds.push((build, vec![], false));
             builds.len() - 1
@@ -228,15 +274,8 @@ fn requests(args: &BuildArgs, ws: &manifest::Workspace) -> Result<Vec<Request>> 
         }
     }
     let mut requests = Vec::new();
-    // All of a build is all of the workspace's own.
-    let own = || ws.libraries.iter().filter(|(_, l)| !l.fetched).map(|(name, _)| name.clone()).collect();
-    let has_others = ws.libraries.values().any(|l| l.fetched);
     for (build, targets, all) in builds {
-        let targets = match (all, has_others) {
-            (true, true) => own(),
-            (true, false) => vec![],
-            (false, _) => targets,
-        };
+        let targets = if all { everything(ws) } else { targets };
         requests.push(Request { resolved: resolve::resolve(ws, build, &options)?, targets });
     }
     Ok(requests)
@@ -260,10 +299,7 @@ fn run(args: &CommonArgs, ws: &manifest::Workspace, requests: Vec<Request>, opti
     for failure in &report.failures {
         eprintln!("{failure}\n");
     }
-    if let Some(path) = &args.report {
-        let text = serde_json::to_vec_pretty(&report).map_err(|e| Error(e.to_string()))?;
-        std::fs::write(path, text).map_err(|e| Error(format!("cannot write {}: {e}", path.display())))?;
-    }
+    write_report(args, &report)?;
     let seconds = report.ms as f64 / 1000.0;
     if report.failures.is_empty() {
         eprintln!("built {} units in {seconds:.2} s: {} actions run", report.units, report.ran.len());
@@ -271,6 +307,14 @@ fn run(args: &CommonArgs, ws: &manifest::Workspace, requests: Vec<Request>, opti
         eprintln!("failed after {seconds:.2} s: {} errors", report.failures.len());
     }
     Ok(report)
+}
+
+fn write_report(args: &CommonArgs, report: &exec::Report) -> Result<()> {
+    if let Some(path) = &args.report {
+        let text = serde_json::to_vec_pretty(report).map_err(|e| Error(e.to_string()))?;
+        std::fs::write(path, text).map_err(|e| Error(format!("cannot write {}: {e}", path.display())))?;
+    }
+    Ok(())
 }
 
 fn cache_folder() -> Result<PathBuf> {
