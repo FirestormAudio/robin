@@ -12,11 +12,13 @@ flags = ["-fsigned-char", "-O2"]
 deps = ["numeric", "argon", "neon"]
 
 [test.dsp_diff_O0]
+only = ["native", "mac", "arm"]
 run = "dsp_diff_O0"
 labels = ["nightly"]
 output = "dsp-diff/dsp_diff-O0.txt"
 
 [test.dsp_diff_O2]
+only = ["native", "mac", "arm"]
 run = "dsp_diff_O2"
 labels = ["nightly"]
 output = "dsp-diff/dsp_diff-O2.txt"

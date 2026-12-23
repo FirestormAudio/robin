@@ -1,4 +1,5 @@
 [specs.float_wave_table_specs]
+only = ["native", "mac"]
 sources = ["**/*_spec.cpp"]
 support = [
     "../../../../../src/deluge/storage/wave_table/float_table_cache.cpp",

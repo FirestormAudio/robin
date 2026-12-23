@@ -1,4 +1,5 @@
 [specs.deluge_memory_specs]
+only = ["native", "mac"]
 sources = ["**/*_spec.cpp"]
 support = [
     "../../../../src/deluge/memory/alloc_metadata.cpp",

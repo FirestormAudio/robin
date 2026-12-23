@@ -1,7 +1,7 @@
 # Like CMake, only for Linux.
 [specs.dsp_fused_specs]
+only = ["native"]
 use = ["fused"]
 sources = ["**/*_spec.cpp"]
 include_dirs = ["../../../../tests/unit/dsp", "../../../../src/deluge", "../../../../src", "../../../../include"]
 deps = ["dsp_float_fma", "argon", "neon"]
-labels = ["linux"]

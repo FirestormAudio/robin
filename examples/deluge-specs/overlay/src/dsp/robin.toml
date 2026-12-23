@@ -20,17 +20,22 @@ deps = ["dsp_core", "dsp_vector", "argon", "contract"]
 private_deps = ["neon"]
 
 [library.dsp_fixed]
-use = ["deluge_library"]
+use = ["deluge_library", "dsp_code"]
 sources = ["fixed/**/*.cpp", "fixed/**/*.cppm"]
 deps = ["dsp_core", "dsp_vector", "dsp_drivers", "argon", "numeric", "contract"]
 private_deps = ["neon"]
 
 [library.dsp_float]
-use = ["deluge_library"]
+use = ["deluge_library", "dsp_code"]
 sources = ["float/**/*.cpp"]
 deps = ["dsp_core", "dsp_vector", "dsp_drivers", "argon", "numeric", "contract"]
 private_deps = ["neon"]
 link_deps = ["dsp_closure"]
+
+# The DX7's operators in assembly, for the device's processor.
+[library.dsp_fixed.when.arm_kernels.on]
+sources = ["fixed/dx7/neon_fm_kernel.s"]
+defines = ["DELUGE_DX7_NEON_KERNEL=neon_fm_kernel"]
 
 # For processors that can multiply and add with one rounding.
 [library.dsp_float_fma]

@@ -32,6 +32,16 @@ git = "https://github.com/louisdx/cxx-prettyprint"
 commit = "9ab26d228f2960f50b38ad37fe0159b7381f7533"
 manifest = "deps/prettyprint.toml"
 
+# Whether the app itself is in the build. Without it, a few libraries bring the parts of it that they need.
+[option.with_app]
+values = ["no", "yes"]
+default = "no"
+
+# The version that songs and settings are saved with. The specs' build has none, so that no new version changes them.
+[option.version]
+values = ["0.0.0", "2.0.0"]
+default = "0.0.0"
+
 # How processors without NEON get it: from SIMDe.
 [option.neon]
 values = ["simde", "native"]
@@ -47,7 +57,7 @@ options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "o
 # The reverb's recorded results were rounded twice.
 [platform.mac]
 toolchain = "host"
-flags = ["-Wno-unknown-warning-option", "-ggdb3", "-ffp-contract=off"]
+flags = ["-ffp-contract=off"]
 cxx_flags = ["-std=gnu++26"]
 c_flags = ["-std=gnu23"]
 
@@ -57,9 +67,194 @@ platform = "mac"
 profile = "spec"
 options = { sink = "host", log_floor = "trace", renderer = "on", neon = "native" }
 
+# Whether the DSP code is as on the device: in ARM instructions rather than Thumb, some of them written by hand. The app
+# for a computer goes without that, also on an ARM processor.
+[option.arm_kernels]
+values = ["off", "on"]
+default = "off"
+
+# The specs for the device's processor, on Linux and in an emulator. As in CMake's build, nothing is optimised.
+[platform.arm]
+toolchain = "host"
+flags = [
+    "--target=arm-linux-gnueabihf",
+    "-mcpu=cortex-a9",
+    "-mfpu=neon",
+    "-mfloat-abi=hard",
+    "--gcc-toolchain=/usr",
+]
+cxx_flags = ["-std=gnu++26"]
+c_flags = ["-std=gnu23"]
+# GCC's cross compiler has linker scripts that name its libraries by their paths in there.
+link_flags = ["-Wl,--sysroot=/usr/arm-linux-gnueabihf"]
+emulator = ["qemu-arm", "-L", "/usr/arm-linux-gnueabihf", "-cpu", "cortex-a9"]
+
+[build.specs-arm]
+platform = "arm"
+profile = "plain"
+options = { arm_kernels = "on", sink = "host", log_floor = "trace", stacktrace = "on", neon = "native" }
+
+# The app, for a simulator that Cargo links.
+[build.host-app]
+platform = "native"
+profile = "app"
+options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "on", with_app = "yes", version = "2.0.0" }
+
+[build.host-app-arm]
+platform = "arm"
+profile = "app"
+options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "on", neon = "native", with_app = "yes", version = "2.0.0" }
+
+# The specs with undefined behaviour checked, as tests/trees/ubsan builds some of them. CppSpec and the rest that is
+# fetched stay unchecked.
+[profile.ubsan]
+sanitize = ["signed-integer-overflow", "shift", "float-cast-overflow", "array-bounds"]
+flags = ["-Wno-unknown-warning-option", "-ggdb3", "-fno-sanitize-recover=all"]
+speed = ["-Og"]
+size = ["-Og"]
+defines = ["_GLIBCXX_ASSERTIONS"]
+
+[build.specs-ubsan]
+platform = "native"
+profile = "ubsan"
+options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "on" }
+
+# The specs with DELUGE_TEST_SANITIZERS of tests/support/cmake/specs.cmake.
+[profile.asan]
+sanitize = ["address", "undefined"]
+# Without the checks that the app's build leaves out.
+flags = [
+    "-Wno-unknown-warning-option",
+    "-ggdb3",
+    "-fno-sanitize=vptr,alignment,shift",
+    "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=all",
+]
+speed = ["-Og"]
+size = ["-Og"]
+defines = ["_GLIBCXX_ASSERTIONS"]
+
+[build.specs-asan]
+platform = "native"
+profile = "asan"
+options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "on" }
+
+# The stress programs of tests/component/stress. ThreadSanitizer has to see every access.
+[profile.tsan]
+sanitize = ["thread"]
+sanitize_all = true
+flags = ["-Wno-unknown-warning-option", "-O1", "-g"]
+
+# As `native`, for a build that has none of the specs.
+[platform.native-stress]
+toolchain = "host"
+cxx_flags = ["-std=gnu++26"]
+c_flags = ["-std=gnu23"]
+
+[build.stress]
+platform = "native-stress"
+profile = "tsan"
+options = { sink = "host" }
+
+# The app, checked and measured. CMake checks what it fetches too.
+[profile.app-asan]
+sanitize = ["address", "undefined"]
+sanitize_ignore = "src/platform/host/sanitize_ignorelist.txt"
+sanitize_all = true
+flags = [
+    "-fsigned-char",
+    "-g",
+    "-fconstexpr-steps=100000000",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-fno-sanitize=vptr,alignment,shift",
+    "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=all",
+]
+defines = ["_GLIBCXX_USE_TBB_PAR_BACKEND=0", "DELUGE_DETERMINISTIC_ALLOC", "DELUGE_HOST", "DELUGE_PARAM_DUMP"]
+
+[build.host-app-asan]
+platform = "native"
+profile = "app-asan"
+options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "on", with_app = "yes", version = "2.0.0" }
+
+[profile.app-cov]
+flags = [
+    "-fsigned-char",
+    "-g",
+    "-fconstexpr-steps=100000000",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-fprofile-instr-generate",
+    "-fprofile-continuous",
+    "-fcoverage-mapping",
+]
+defines = ["_GLIBCXX_USE_TBB_PAR_BACKEND=0", "DELUGE_DETERMINISTIC_ALLOC", "DELUGE_HOST", "DELUGE_PARAM_DUMP"]
+
+[build.host-app-cov]
+platform = "native"
+profile = "app-cov"
+options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "on", with_app = "yes", version = "2.0.0" }
+
+[profile.app-tsan]
+sanitize = ["thread"]
+sanitize_all = true
+flags = [
+    "-fsigned-char",
+    "-g",
+    "-fconstexpr-steps=100000000",
+    "-ffunction-sections",
+    "-fdata-sections",
+]
+defines = ["_GLIBCXX_USE_TBB_PAR_BACKEND=0", "DELUGE_DETERMINISTIC_ALLOC", "DELUGE_HOST", "DELUGE_PARAM_DUMP"]
+
+[build.host-app-tsan]
+platform = "native"
+profile = "app-tsan"
+options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "on", with_app = "yes", version = "2.0.0" }
+
+# The instruments and effects as plugins for programs on a computer.
+[profile.position-independent]
+flags = ["-fPIC", "-O2", "-g"]
+
+[build.clap]
+platform = "native"
+profile = "position-independent"
+options = { sink = "host", stacktrace = "on" }
+
+# With log records in the device's form.
+[build.log-round-trip-arm]
+platform = "arm"
+profile = "plain"
+options = { arm_kernels = "on", log_floor = "trace", neon = "native" }
+
+[tool.llvm-objdump]
+find = ["llvm-objdump"]
+
+[tool.llvm-nm]
+find = ["llvm-nm"]
+
 # For code that multiplies and adds with one rounding. ARM processors do that without being told.
 [preset.fused]
 when.neon.simde.flags = ["-mfma"]
+
+# What cmake/deluge_library.cmake's ARM adds.
+[preset.dsp_code]
+when.arm_kernels.on.flags = ["-marm"]
+
+# As one object, with the flags of tests/unit/base/numeric/fixed_point/CMakeLists.txt.
+[preset.probe]
+flags = [
+    "-O2",
+    "-mfpu=neon-fp16",
+    "-funsafe-math-optimizations",
+    "-fno-inline-functions",
+    "-ffunction-sections",
+    "-fsigned-char",
+    "-fno-stack-protector",
+    "-fno-pic",
+]
+link_flags = ["-r", "-nostdlib"]
 
 # deluge_library_target in cmake/deluge_library.cmake, for the host.
 [preset.deluge_library]

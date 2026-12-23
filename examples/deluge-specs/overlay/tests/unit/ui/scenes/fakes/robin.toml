@@ -1,5 +1,6 @@
 # Linking all of `scenes` proves that no scene needs the app.
 [specs.deluge_scenes_fake]
+only = ["native", "mac"]
 use = ["app_warnings"]
 sources = ["**/*_spec.cpp"]
 support = [

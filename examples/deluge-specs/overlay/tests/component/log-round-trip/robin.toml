@@ -1,4 +1,5 @@
 [executable.log_round_trip_host]
+only = ["native", "mac"]
 sources = ["fixture.cpp", "host_main.cpp"]
 deps = ["log"]
 link_deps = ["abort_report"]
@@ -7,3 +8,17 @@ link_deps = ["abort_report"]
 run = "log_round_trip_host"
 labels = ["nightly"]
 output = "log-round-trip/host.jsonl"
+
+# The same records in the device's form.
+[executable.log_round_trip_device]
+only = ["log-round-trip-arm"]
+sources = ["fixture.cpp", "device_main.cpp"]
+include_dirs = ["../../../include"]
+flags = ["-g"]
+deps = ["log"]
+link_flags = ["-Wl,-T,src/platform/device/linker/sites.x"]
+
+[test.log_round_trip_device]
+run = "log_round_trip_device"
+labels = ["nightly"]
+output = "log-round-trip/device.bin"

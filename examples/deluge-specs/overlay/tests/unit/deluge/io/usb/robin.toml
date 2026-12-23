@@ -1,4 +1,5 @@
 [specs.io_usb_specs]
+only = ["native", "mac"]
 sources = ["**/*_spec.cpp"]
 support = ["../../../../../src/deluge/io/usb/usb_audio.cpp"]
 include_dirs = [

@@ -1,4 +1,5 @@
 [specs.app_specs]
+only = ["native", "mac"]
 use = ["app_warnings"]
 sources = ["**/*_spec.cpp"]
 support = [

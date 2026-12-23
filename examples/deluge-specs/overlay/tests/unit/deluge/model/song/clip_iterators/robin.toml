@@ -1,4 +1,5 @@
 [specs.deluge_model_song_clip_iterators_specs]
+only = ["native", "mac"]
 sources = ["**/*_spec.cpp"]
 support = [
     "../../../../../../src/deluge/model/song/clip_iterators.cpp",
