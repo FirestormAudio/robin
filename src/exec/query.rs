@@ -106,7 +106,9 @@ impl Runner<'_> {
                 Action::Archive | Action::Cargo => {
                     target.outputs.push(output_path(&plan.build, &archive_file(&node.subject)));
                 }
-                Action::Link => target.outputs.push(output_path(&plan.build, &node.subject)),
+                Action::Link => {
+                    target.outputs.push(output_path(&plan.build, &resolved.library(&node.subject).output));
+                }
                 Action::List => target.outputs.push(output_path(&plan.build, &list_file(&node.subject))),
             }
         }

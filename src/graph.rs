@@ -24,7 +24,7 @@ pub enum Action {
     Archive,
     /// A library that Cargo builds.
     Cargo,
-    /// An executable: its own objects, then its libraries, then the objects of `std`.
+    /// An executable or a plugin: its own objects, then its libraries, then the objects of `std`.
     Link,
     /// A list of the same for another linker.
     List,
@@ -377,7 +377,7 @@ impl<'a> Planner<'a> {
                 Kind::Cargo => continue,
                 Kind::Library if deps.is_empty() => continue,
                 Kind::Library => Action::Archive,
-                Kind::Executable | Kind::LinkList => {
+                Kind::Executable | Kind::Plugin | Kind::LinkList => {
                     let linked = self.resolved.linked(&library.name);
                     deps.extend(linked.iter().filter_map(|l| archives.get(l.name.as_str())));
                     if linked.iter().any(|l| std_users.contains(l.name.as_str()))
@@ -385,7 +385,7 @@ impl<'a> Planner<'a> {
                     {
                         deps.extend(std.modules.iter().filter_map(|(_, unit)| object(unit)).map(|job| place[*job]));
                     }
-                    if library.kind == Kind::Executable { Action::Link } else { Action::List }
+                    if library.kind == Kind::LinkList { Action::List } else { Action::Link }
                 }
             };
             archives.insert(&library.name, nodes.len());

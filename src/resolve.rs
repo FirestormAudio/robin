@@ -72,6 +72,8 @@ pub struct Library {
     pub unity: Option<usize>,
     /// How Cargo builds it, if it does.
     pub cargo: Option<Cargo>,
+    /// What its file is called, if it is a program or a plugin.
+    pub output: String,
 }
 
 #[derive(Debug, Clone)]
@@ -245,7 +247,8 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         // The programs and tools it names stay in, and `robin test` fills them in. Nothing else that is only known
         // during a build is of use to it.
         let is_program = |name: &str| {
-            ws.tools.contains_key(name) || ws.libraries.get(name).is_some_and(|l| l.kind == Kind::Executable)
+            ws.tools.contains_key(name)
+                || ws.libraries.get(name).is_some_and(|l| matches!(l.kind, Kind::Executable | Kind::Plugin))
         };
         let kept = |name: &str| is_program(name).then(|| format!("{{{name}}}"));
         let fill = |text: &String| {
@@ -475,6 +478,7 @@ impl<'a> Active<'a> {
         };
         Ok(Library {
             cargo,
+            output: if library.kind == Kind::Plugin { library.plugin_file(name) } else { name.into() },
             name: name.into(),
             kind: library.kind,
             units,

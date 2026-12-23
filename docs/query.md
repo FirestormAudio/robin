@@ -29,11 +29,11 @@ runs in the workspace's folder.
 
 | Key | Value |
 |---|---|
-| `kind` | `library`, `executable`, `cargo target` or `link list` |
+| `kind` | `library`, `executable`, `plugin`, `cargo target` or `link list` |
 | `folder` | The folder of its `robin.toml` |
 | `deps` | The targets it lists |
 | `variant_of` | For a variant, its original |
-| `links` | For an executable or a link list, all the libraries in it, each before those it needs |
+| `links` | For an executable, a plugin or a link list, all the libraries in it, each before those it needs |
 | `outputs` | The files that `robin build` makes of it. A library without sources has none |
 | `sources` | A list of its sources, without headers |
 

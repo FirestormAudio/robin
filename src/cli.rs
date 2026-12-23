@@ -156,6 +156,14 @@ fn build(args: &BuildArgs) -> Outcome<bool> {
     let targets = args.requests.iter().map(|r| Some(r.split_once(':')?.1.to_string())).collect();
     let ws = load(&args.common, targets)?;
     let requests = requests(args, &ws).map_err(mistake)?;
+    let is_plugin = |r: &Request, name: &str| r.resolved.library(name).kind == manifest::Kind::Plugin;
+    let mut wanted = requests.iter().flat_map(|r| r.targets.iter().map(move |name| (r, name)));
+    if cfg!(windows)
+        && let Some((_, name)) = wanted.find(|(r, name)| is_plugin(r, name))
+    {
+        let why = "Robin cannot link plugins on Windows, where it only cross-compiles";
+        return Err(mistake(Error(format!("`{name}`: {why}"))));
+    }
     let options = options(&args.common, args.keep_going).map_err(mistake)?;
     let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
     Ok(report.failures.is_empty())

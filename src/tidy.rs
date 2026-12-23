@@ -1,6 +1,6 @@
 //! Removes Robin's own files that nobody needs any more.
 use crate::cache::{Cache, write_whole};
-use crate::manifest::Workspace;
+use crate::manifest::{Kind, Workspace};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, FileTimes};
 use std::path::Path;
@@ -80,7 +80,7 @@ pub fn placed(root: &Path, cache: &Cache, build: &str, new: Placed) {
 pub fn is_wanted(ws: &Workspace, path: &str, owner: &str) -> bool {
     match owner.strip_prefix(TEST) {
         Some(test) => ws.tests.get(test).is_some_and(|test| test.output.as_deref() == Some(path)),
-        None => ws.libraries.contains_key(owner),
+        None => ws.libraries.get(owner).is_some_and(|l| l.kind != Kind::Plugin || l.plugin_file(owner) == path),
     }
 }
 

@@ -216,9 +216,23 @@ deps = ["engine", "ui"]
 the archives in their order. The file changes only if one of them does. [Link lists](docs/link-lists.md) describes it and
 has an example for Cargo.
 
+## Plugins
+
+A plugin is a module that a program loads while it runs, on Linux and macOS:
+
+```toml
+[plugin.reverb]
+file = "reverb.clap"        # `reverb.so` if this is left out
+sources = ["entry.cpp"]
+deps = ["effects"]
+```
+
+On Linux, everything in it has to be compiled with `-fPIC`, for example by the platform's `flags`. A test gets its path
+from `{reverb}` in `args` or `env`.
+
 ## Linking a library whole
 
-A program gets only those objects of a library that something in it calls. `link_whole` gives it every object, for
+A program or plugin gets only those objects of a library that something in it calls. `link_whole` gives it every object, for
 libraries whose parts register themselves when the program starts:
 
 ```toml
