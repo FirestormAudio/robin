@@ -196,12 +196,17 @@ def main():
     root = scratch / "checkout"
     stage(options.deluge.resolve(), root, options.toolchain, options.commit, options.plain_clang)
 
-    def robin(*args):
+    def readable(text):
+        """The lines of `text` but for the commands."""
+        return [line[:1000] for line in text.splitlines() if not re.match(r"\S*clang\+\+ ", line)]
+
+    def robin(*args, apart=False):
         command = [str(options.robin), *args, "-C", str(root), "-v"]
         environment = {**os.environ, "ROBIN_CACHE": str(cache)}
         # A test says why it failed in whatever bytes it likes.
+        errors = subprocess.PIPE if apart else subprocess.STDOUT
         return subprocess.run(
-            command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+            command, env=environment, stdout=subprocess.PIPE, stderr=errors, text=True, errors="replace"
         )
 
     results = scratch / "results.xml"
@@ -211,10 +216,22 @@ def main():
             if case.find("failure") is not None:
                 print(f"{case.get('name')} failed:", *case.itertext(), sep="\n")
     if not results.exists():
-        # The build failed. This names all that is wrong, not only the first of it.
-        again = robin("build", BUILD, "--keep-going").stdout.splitlines()
-        lines = [line[:1000] for line in again if not re.match(r"\S*clang\+\+ ", line)]
-        need(False, "robin test:\n" + "\n".join(lines[-200:]))
+        # The build failed, at the first thing that is wrong. Another go, for all the programs of these tests, names
+        # the rest.
+        said = readable(done.stdout)[-100:]
+        asked = robin("query", BUILD, apart=True)
+        if asked.returncode == 0:
+            about = json.loads(asked.stdout)
+            skipped = "linux" if MAC else "mac"
+            runs = {test["run"] for test in about["tests"].values() if skipped not in test["labels"]}
+            programs = sorted(runs & about["targets"].keys())
+            said += ["", "with --keep-going:"]
+            said += readable(robin("build", "--keep-going", *(f"{BUILD}:{name}" for name in programs)).stdout)[-300:]
+        else:
+            # There are sources that cannot be scanned. This goes on after those.
+            said += ["", "robin compdb:"]
+            said += readable(robin("compdb", BUILD).stdout)[-300:]
+        need(False, "robin test:\n" + "\n".join(said))
     cases = ElementTree.parse(results).getroot().iter("testcase")
     ours = {case.get("name"): case.find("failure") is None for case in cases}
     failed = {name for name, passed in ours.items() if not passed}

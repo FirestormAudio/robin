@@ -527,3 +527,18 @@ fn query_lists_tests_that_run_tools_beside_a_dependency() {
     assert_eq!(tests(&["debug"])["check"]["run"], "git");
     assert_eq!(tests(&["debug", "text"]), serde_json::json!({}));
 }
+
+/// Otherwise it would be the first to go when the cache is full, and be downloaded again.
+#[test]
+fn a_dependency_in_place_counts_as_used() {
+    let (s, _) = from_git();
+    s.build(&["debug"]);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 60 * 60);
+    let entries = common::files(&s.cache);
+    let is_header = |path: &&PathBuf| std::fs::read(path).unwrap() == LIBRARY[0].1.as_bytes();
+    let header = entries.iter().find(is_header).unwrap();
+    std::fs::File::options().write(true).open(header).unwrap().set_modified(old).unwrap();
+    s.build(&["debug"]);
+    let marked = std::fs::metadata(header).unwrap().modified().unwrap();
+    assert!(marked > old + std::time::Duration::from_secs(60 * 60), "{marked:?}");
+}

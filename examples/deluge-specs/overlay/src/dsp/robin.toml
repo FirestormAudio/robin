@@ -35,4 +35,4 @@ link_deps = ["dsp_closure"]
 # For processors that can multiply and add with one rounding.
 [library.dsp_float_fma]
 variant_of = "dsp_float"
-flags = ["-mfma"]
+when.neon.simde.flags = ["-mfma"] # ARM processors do that without being told

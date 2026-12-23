@@ -169,3 +169,20 @@ fn a_wrong_size_is_an_error() {
         stderr(&out)
     );
 }
+
+#[test]
+fn an_empty_size_is_none() {
+    let s = Space::small();
+    build(&s, "");
+}
+
+/// One that began before this build may still think that it is unused.
+#[test]
+fn what_is_verified_counts_as_used_at_once() {
+    let f = Fixture::new();
+    let blob = f.store('a', 10);
+    let path = f.cache.dir.join("cas").join(blob.to_string());
+    assert!(f.cache.verify(blob));
+    let marked = fs::metadata(path).unwrap().modified().unwrap();
+    assert!(marked.elapsed().unwrap() < MINUTE, "{marked:?}");
+}

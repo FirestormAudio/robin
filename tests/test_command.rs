@@ -364,6 +364,9 @@ fn an_output_that_is_something_elses_is_refused() {
         (with("pass", "a.txt") + &with("env", "./a.txt"), "`a.txt` is an output of test `env` too"),
         (with("pass", "tester"), "`tester` is the output of executable `tester`"),
         (with("pass", "libtext.a"), "`libtext.a` is the output of library `text`"),
+        (with("pass", "a") + &with("env", "a/b.txt"), "`a/b.txt` is inside `a`, which is an output of test `pass`"),
+        (with("pass", "a/b/c.txt") + &with("env", "a"), "`a/b/c.txt` is inside `a`, which is an output of test `env`"),
+        (with("pass", "tester/a.txt"), "`tester/a.txt` is inside `tester`, which is the output of executable `tester`"),
         (with("pass", "../a.txt"), "`../a.txt` leaves the folder of outputs"),
         (with("pass", "/a.txt"), "`/a.txt` leaves the folder of outputs"),
     ] {

@@ -21,8 +21,9 @@ pub fn write(
 ) -> Result<(usize, Report)> {
     let root = std::path::absolute(&ws.root).map_err(|e| Error(format!("{}: {e}", ws.root.display())))?;
     let named: Vec<PathBuf> = files.iter().map(|file| real(&root.join(file))).collect();
+    let others = || if files.is_empty() { Ok(vec![]) } else { others(output, &named) };
     // Before any work, since this may fail.
-    let mut all = if files.is_empty() { vec![] } else { others(output, &named)? };
+    others()?;
 
     let mut request = Request { resolved: request.resolved.clone(), targets: request.targets.clone() };
     query::singly(&mut request.resolved);
@@ -31,6 +32,12 @@ pub fn write(
     let ((entries, failures), mut report, _) = session(ws, options, &cache, true, commands)?;
     report.failures = failures;
     let count = entries.len();
+    // Others may do this for other files at the same time, and each has to keep what the last one wrote.
+    let failed = |e| Error(format!("cannot lock .robin/compdb.lock: {e}"));
+    let lock = std::fs::File::options().write(true).create(true).truncate(false).open(root.join(".robin/compdb.lock"));
+    let lock = lock.map_err(failed)?;
+    lock.lock().map_err(failed)?;
+    let mut all = others()?;
     for entry in entries {
         all.push(serde_json::to_value(entry).map_err(|e| Error(e.to_string()))?);
     }
@@ -38,7 +45,10 @@ pub fn write(
     // Beside it, since it may be on another disk than the workspace.
     let mut aside = output.as_os_str().to_owned();
     aside.push(format!(".{}", cache.scratch_name()));
-    crate::cache::write_whole(output, &text, Path::new(&aside))?;
+    let written = crate::cache::write_whole(output, &text, Path::new(&aside));
+    // By hand, since a process forked at this moment would hold a copy of the lock a little longer.
+    let _ = lock.unlock();
+    written?;
     Ok((count, report))
 }
 

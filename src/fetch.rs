@@ -358,6 +358,8 @@ impl<'a> Fetcher<'a> {
             let there = extra.contains(&path);
             let to = self.root.join(&path);
             if there && self.files.hash(&path).is_ok_and(|hash| hash == item.blob) {
+                // This counts as a use of the stored copy, which other checkouts and a later cleanup here need.
+                self.cache.has(item.blob);
                 if files::is_executable(&to, item.executable) == item.executable {
                     continue;
                 }

@@ -104,7 +104,8 @@ struct CommonArgs {
     verbose: bool,
 }
 
-/// 0 is success, 1 a failed build, and 2 a mistake in the request or the manifests.
+/// 0 is success, 1 a failed build, and 2 a mistake in the request or the manifests. 3 is for `compdb`, if it wrote its
+/// file although some code does not compile.
 pub fn main() -> ExitCode {
     // First, while there is only one thread.
     crate::process::guard();
@@ -119,14 +120,13 @@ pub fn main() -> ExitCode {
         eprintln!("warning: cannot handle Ctrl-C: {e}");
     }
     let done = match &command {
-        Command::Build(args) => build(args),
-        Command::Test(args) => test(args),
-        Command::Query(args) => query(args),
-        Command::Compdb(args) => compdb(args),
+        Command::Build(args) => build(args).map(|good| if good { 0 } else { 1 }),
+        Command::Test(args) => test(args).map(|good| if good { 0 } else { 1 }),
+        Command::Query(args) => query(args).map(|()| 0),
+        Command::Compdb(args) => compdb(args).map(|good| if good { 0 } else { 3 }),
     };
     match done {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
+        Ok(code) => ExitCode::from(code),
         Err((e, code)) => {
             eprintln!("error: {e}");
             let (Command::Build(BuildArgs { common, .. })
@@ -195,7 +195,7 @@ fn test(args: &TestArgs) -> Outcome<bool> {
     test::run(&ws.root, &args.build, &tests, &programs, &options, args.junit.as_deref()).map_err(failure)
 }
 
-fn query(args: &QueryArgs) -> Outcome<bool> {
+fn query(args: &QueryArgs) -> Outcome<()> {
     let wanted = args.targets.iter().map(|t| Some(t.clone())).collect::<Option<BTreeSet<_>>>();
     let ws = load(&args.common, wanted.filter(|targets| !targets.is_empty()))?;
     check_targets(&ws, args.targets.iter()).map_err(mistake)?;
@@ -208,9 +208,9 @@ fn query(args: &QueryArgs) -> Outcome<bool> {
     let text = serde_json::to_string(&document).map_err(|e| failure(Error(e.to_string())))?;
     match writeln!(std::io::stdout(), "{text}") {
         // Whoever reads it has seen enough.
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         Err(e) => Err(failure(Error(format!("cannot print the result: {e}")))),
-        Ok(()) => Ok(true),
+        Ok(()) => Ok(()),
     }
 }
 
@@ -280,9 +280,9 @@ fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifes
 
 /// `ROBIN_CACHE_SIZE`, or else 20 GB.
 fn cache_limit() -> Result<u64> {
-    match std::env::var("ROBIN_CACHE_SIZE") {
-        Err(_) => Ok(20 << 30),
-        Ok(text) => match budget::size(&text) {
+    match std::env::var("ROBIN_CACHE_SIZE").ok().filter(|text| !text.is_empty()) {
+        None => Ok(20 << 30),
+        Some(text) => match budget::size(&text) {
             Some(bytes) => Ok(bytes),
             None => fail!("ROBIN_CACHE_SIZE must be a size such as 20G or 500M, not `{text}`"),
         },

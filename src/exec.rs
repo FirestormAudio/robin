@@ -75,6 +75,20 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
 /// What a run put in each build's folder of outputs, or found there.
 type AllPlaced = BTreeMap<String, tidy::Placed>;
 
+/// Does `work` again while it says in `lost` that the cache is damaged or a scan in it is wrong, but then with `verify`,
+/// which is to trust nothing in it unread. Another build may be removing things from it, so once more may not do.
+fn until_kept<T>(lost: &AtomicBool, verify: &AtomicBool, work: impl Fn() -> T) -> T {
+    let mut done = work();
+    for _ in 0..3 {
+        if !lost.swap(false, Ordering::Relaxed) {
+            break;
+        }
+        verify.store(true, Ordering::Relaxed);
+        done = work();
+    }
+    done
+}
+
 /// Does `work`, and tidies up after it. If `lenient`, sources that cannot be scanned and imports that cannot be found
 /// are only noted. The report still lacks the units and the failures.
 fn session<T>(
@@ -117,12 +131,7 @@ fn session<T>(
         placed: Mutex::default(),
         cargo_ready: Mutex::default(),
     };
-    let mut done = work(&runner);
-    if runner.lost.load(Ordering::Relaxed) {
-        // The cache is damaged, or a scan in it is wrong. Once more, trusting nothing in it unread.
-        runner.verify.store(true, Ordering::Relaxed);
-        done = work(&runner);
-    }
+    let done = until_kept(&runner.lost, &runner.verify, || work(&runner));
     let saved = runner.files.save(&ws.root.join(&runner.scratch).join("hashes"));
     let _ = std::fs::remove_dir_all(ws.root.join(&runner.scratch));
     trim::after_build(cache, options.cache_limit);
@@ -726,8 +735,10 @@ impl Runner<'_> {
             }
             let read = real(&path);
             if !scan.deps.iter().any(|(p, _)| real(p) == read) {
-                self.distrusted.lock().unwrap().insert(source.into());
-                self.lost.store(true, Ordering::Relaxed);
+                // If the new scan misses it too, a third would not help.
+                if self.distrusted.lock().unwrap().insert(source.into()) {
+                    self.lost.store(true, Ordering::Relaxed);
+                }
                 fail!("{source}: the compiler read {path}, which the scan did not; the result was not kept");
             }
         }
@@ -1163,4 +1174,28 @@ pub(crate) fn schedule(
     let mut failures = queue.into_inner().unwrap().failures;
     failures.sort_by_key(|(node, _)| *node);
     failures.into_iter().map(|(_, e)| e).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How often work is done that finds the cache damaged the first `losses` times, and whether it ends well.
+    fn done(losses: usize) -> (usize, bool) {
+        let (lost, verify, count) = (AtomicBool::new(false), AtomicBool::new(false), AtomicUsize::new(0));
+        let good = until_kept(&lost, &verify, || {
+            let before = count.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(verify.load(Ordering::Relaxed), before > 0);
+            lost.store(before < losses, Ordering::Relaxed);
+            before >= losses
+        });
+        (count.into_inner(), good)
+    }
+
+    #[test]
+    fn what_the_cache_loses_is_made_again_a_few_times() {
+        assert_eq!(done(0), (1, true));
+        assert_eq!(done(2), (3, true));
+        assert_eq!(done(9), (4, false));
+    }
 }

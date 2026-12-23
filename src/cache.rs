@@ -152,7 +152,11 @@ impl Cache {
         let stored = self.blob(blob);
         let Some(bytes) = read(&stored) else { return false };
         let good = Hash::of_bytes(&bytes) == blob;
-        if !good {
+        if good {
+            // Now, however recent the last use was: a build that removes what is unused may have begun before us, and
+            // looks at this once more.
+            let _ = File::options().write(true).open(stored).and_then(|file| file.set_modified(SystemTime::now()));
+        } else {
             let _ = std::fs::remove_file(stored);
         }
         good

@@ -333,6 +333,7 @@ struct NestedFile {
 }
 
 const NAME: &str = "robin.toml";
+const NO_VARIANT: &str = "`variant_of` is for libraries";
 const UNSUPPORTED: &str = "plugin";
 /// The fields of `NestedFile`, and those a `RootFile` has besides.
 const NESTED: [&str; 5] = ["command", "library", "executable", "cargo", "test"];
@@ -502,6 +503,9 @@ pub fn load_with(
     for (name, mut settings) in top.preset {
         let place = Place { file: NAME, dir: "", what: format!("preset `{name}`"), text: texts.get(NAME) };
         ws.finish(&trees[0], &place, &mut settings)?;
+        if std::iter::once(&settings).chain(settings.when.iter().map(|(_, s)| s)).any(|s| s.variant_of.is_some()) {
+            return Err(place.error(NO_VARIANT));
+        }
         ws.presets.insert(name, settings);
     }
     for (name, (mut library, tree)) in libraries {
@@ -512,6 +516,9 @@ pub fn load_with(
             text: texts.get(&library.file),
         };
         let is_variant = library.settings.variant_of.is_some();
+        if is_variant && library.kind == Kind::Executable {
+            return Err(place.error(NO_VARIANT));
+        }
         let check_variant = |block: &Settings| match block.fixed().filter(|_| is_variant) {
             Some(field) => Err(place.error(format!("a variant cannot have a `{field}` of its own, only flags"))),
             None => Ok(()),
@@ -1089,9 +1096,11 @@ impl Workspace {
         }
         for (name, test) in &self.tests {
             if let Some(output) = &test.output
-                && let Some(other) = outputs.insert(output.clone(), format!("an output of test `{name}` too"))
+                && let Some(other) = outputs.insert(output.clone(), format!("an output of test `{name}`"))
             {
-                fail!("{}: test `{name}`: `{output}` is {other}", test.file);
+                // Another test's, or that of a target.
+                let too = if other.starts_with("an ") { " too" } else { "" };
+                fail!("{}: test `{name}`: `{output}` is {other}{too}", test.file);
             }
             if test.timeout == 0 {
                 fail!("{}: test `{name}`: `timeout` is a number of seconds above 0", test.file);
@@ -1105,6 +1114,12 @@ impl Workspace {
                     fail!("{}: test `{name}`: `{}` is both an executable and a tool", test.file, test.run)
                 }
                 _ => {}
+            }
+        }
+        for output in self.tests.values().filter_map(|test| test.output.as_ref()) {
+            let mut folders = output.match_indices('/').map(|(at, _)| &output[..at]);
+            if let Some((folder, whose)) = folders.find_map(|folder| outputs.get_key_value(folder)) {
+                fail!("a test's output `{output}` is inside `{folder}`, which is {whose}");
             }
         }
         let owners = self.presets.iter().map(|(n, s)| (NAME, format!("preset `{n}`"), s));
