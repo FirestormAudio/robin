@@ -176,6 +176,9 @@ pub struct Test {
     pub env: Map<String>,
     #[serde(default)]
     pub labels: Vec<String>,
+    /// The platforms, profiles and builds that have it, of those that have its program. Empty for all.
+    #[serde(default)]
+    pub only: Vec<String>,
     /// How many seconds it may take.
     #[serde(default = "five_minutes")]
     pub timeout: u64,
@@ -244,6 +247,8 @@ pub struct Settings {
     pub use_: Vec<String>,
     /// For a library that is another one compiled again with other flags: which.
     pub variant_of: Option<String>,
+    /// The platforms, profiles and builds that have this target. Empty for all.
+    pub only: Vec<String>,
     pub sources: Vec<String>,
     pub flags: Vec<String>,
     pub cxx_flags: Vec<String>,
@@ -509,6 +514,9 @@ pub fn load_with(
         if std::iter::once(&settings).chain(settings.when.iter().map(|(_, s)| s)).any(|s| s.variant_of.is_some()) {
             return Err(place.error(NO_VARIANT));
         }
+        if std::iter::once(&settings).chain(settings.when.iter().map(|(_, s)| s)).any(|s| !s.only.is_empty()) {
+            return Err(place.error("`only` is for targets and tests"));
+        }
         ws.presets.insert(name, settings);
     }
     for (name, (mut library, tree)) in libraries {
@@ -540,6 +548,9 @@ pub fn load_with(
         }
         if settings.when.iter().any(|(_, s)| s.variant_of.is_some()) {
             return Err(place.error("`variant_of` cannot appear inside `when`"));
+        }
+        if settings.when.iter().any(|(_, s)| !s.only.is_empty()) {
+            return Err(place.error("`only` cannot appear inside `when`"));
         }
         if is_variant {
             // Its sources import its own modules, which then have to be built with them too.
@@ -1100,6 +1111,7 @@ impl Workspace {
             outputs.insert(file, format!("the output of {} `{name}`", library.kind));
         }
         for (name, test) in &self.tests {
+            self.check_only(&test.only).map_err(|e| Error(format!("{}: test `{name}`: {e}", test.file)))?;
             if let Some(output) = &test.output
                 && let Some(other) = outputs.insert(output.clone(), format!("an output of test `{name}`"))
             {
@@ -1133,6 +1145,7 @@ impl Workspace {
             (l.file.as_str(), what, &l.settings)
         }));
         for (file, what, settings) in owners {
+            self.check_only(&settings.only).map_err(|e| Error(format!("{file}: {what}: {e}")))?;
             for preset in &settings.use_ {
                 known(&self.presets, "preset", preset, file, &what)?;
             }
@@ -1156,6 +1169,14 @@ impl Workspace {
             }
         }
         Ok(())
+    }
+
+    fn check_only(&self, only: &[String]) -> Result<()> {
+        let names = self.names();
+        match only.iter().find(|name| !names.contains(name)) {
+            Some(name) => fail!("only: `{name}` is not a platform, profile or build"),
+            None => Ok(()),
+        }
     }
 
     /// Whether `value` is one that option `name` takes.

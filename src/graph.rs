@@ -471,6 +471,7 @@ mod tests {
             emulator: vec![],
             options: BTreeMap::new(),
             libraries,
+            elsewhere: BTreeMap::new(),
             commands: BTreeMap::new(),
             std: None,
             platform_flags: vec![],

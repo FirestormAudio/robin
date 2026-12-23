@@ -91,6 +91,8 @@ pub struct Resolved {
     pub options: BTreeMap<String, String>,
     /// Dependencies come before the libraries that use them.
     pub libraries: Vec<Library>,
+    /// The targets that this build does not have, and which names do.
+    pub elsewhere: BTreeMap<String, Vec<String>>,
     pub commands: BTreeMap<String, Command>,
     pub std: Option<Std>,
     /// The platform's and profile's flags for C++, which `import std` starts from.
@@ -108,6 +110,14 @@ pub struct Resolved {
 impl Resolved {
     pub fn library(&self, name: &str) -> &Library {
         self.libraries.iter().find(|l| l.name == name).expect("dependencies are checked on loading")
+    }
+
+    /// Fails if `name` is a target of other builds only.
+    pub fn check_has(&self, name: &str) -> Result<()> {
+        match self.elsewhere.get(name) {
+            Some(only) => Err(not_here(name, &self.build, only)),
+            None => Ok(()),
+        }
     }
 
     /// The libraries that `name` is linked with, each before those it needs itself. A variant is in the place of its
@@ -229,7 +239,8 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         }),
     };
     let mut tests = BTreeMap::new();
-    for (name, test) in &ws.tests {
+    let has_program = |test: &Test| ws.libraries.get(&test.run).is_none_or(|l| active.has(&l.settings.only));
+    for (name, test) in ws.tests.iter().filter(|(_, test)| active.has(&test.only) && has_program(test)) {
         // What is only known during a build is of no use to a test.
         let fill = |text: &String| expand(&active.expand(text)?, |_| None);
         let expanded = || -> Result<Test> {
@@ -247,6 +258,12 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         toolchain: platform.toolchain.clone(),
         options: active.options.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(),
         libraries,
+        elsewhere: ws
+            .libraries
+            .iter()
+            .filter(|(_, l)| !active.has(&l.settings.only))
+            .map(|(name, l)| (name.clone(), l.settings.only.clone()))
+            .collect(),
         commands,
         std,
         std_flags,
@@ -270,6 +287,10 @@ fn only<'a>(language: Language, cxx: &'a [String], c: &'a [String]) -> &'a [Stri
 
 type PlatformFlags = BTreeMap<Language, Vec<String>>;
 
+fn not_here(name: &str, build: &str, only: &[String]) -> Error {
+    Error(format!("`{name}` is not in the build `{build}`, only in {}", only.join(", ")))
+}
+
 fn in_file(file: &str, what: &str, e: Error) -> Error {
     Error(format!("{file}: {what}: {e}"))
 }
@@ -290,6 +311,11 @@ impl<'a> Active<'a> {
             When::Name(name) => [self.build, self.platform, self.profile].contains(&name.as_str()),
             When::Option { name, value } => self.options.get(name.as_str()) == Some(&value.as_str()),
         }
+    }
+
+    /// Whether this build has a target or test with such an `only`.
+    fn has(&self, only: &[String]) -> bool {
+        only.is_empty() || only.iter().any(|name| [self.build, self.platform, self.profile].contains(&name.as_str()))
     }
 
     /// `settings`, then each of its `when` blocks that applies.
@@ -607,8 +633,14 @@ fn ordered<'a>(ws: &'a Workspace, active: &Active<'a>) -> Result<Vec<&'a str>> {
         if let Some(at) = path.iter().position(|p| *p == name) {
             fail!("libraries depend on each other: {} -> {name}", path[at..].join(" -> "));
         }
+        let library = &active.ws.libraries[name];
+        if !active.has(&library.settings.only) {
+            let user = &active.ws.libraries[*path.last().expect("one that is asked for is there")];
+            let what = format!("{} `{}`", user.kind, path[path.len() - 1]);
+            return Err(in_file(&user.file, &what, not_here(name, active.build, &library.settings.only)));
+        }
         path.push(name);
-        if let Some(original) = &active.ws.libraries[name].settings.variant_of {
+        if let Some(original) = &library.settings.variant_of {
             visit(active, original, done, path)?;
         }
         let compiled = active.dependencies(name)?.into_iter().map(|(dep, _)| dep);
@@ -620,7 +652,7 @@ fn ordered<'a>(ws: &'a Workspace, active: &Active<'a>) -> Result<Vec<&'a str>> {
         Ok(())
     }
     let mut done = Vec::new();
-    for name in ws.libraries.keys() {
+    for (name, _) in ws.libraries.iter().filter(|(_, l)| active.has(&l.settings.only)) {
         visit(active, name, &mut done, &mut Vec::new())?;
     }
     Ok(done)

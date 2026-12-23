@@ -218,7 +218,8 @@ fn query(args: &QueryArgs) -> Outcome<()> {
     let ws = load(&args.common, wanted.filter(|targets| !targets.is_empty()))?;
     check_targets(&ws, args.targets.iter()).map_err(mistake)?;
     let resolved = resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
-    let targets = if args.targets.is_empty() { everything(&ws) } else { args.targets.clone() };
+    let targets = if args.targets.is_empty() { everything(&ws, &resolved) } else { args.targets.clone() };
+    args.targets.iter().try_for_each(|name| resolved.check_has(name)).map_err(mistake)?;
     let options = options(&args.common, false).map_err(mistake)?;
     let (document, report) =
         exec::query::query(&ws, &Request { resolved, targets }, args.targets.is_empty(), &options).map_err(failure)?;
@@ -236,7 +237,7 @@ fn compdb(args: &CompdbArgs) -> Outcome<bool> {
     let ws = load(&args.common, None)?;
     let resolved = resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
     let files = args.files.iter().map(|f| compdb::source(&ws.root, f)).collect::<Result<Vec<_>>>().map_err(mistake)?;
-    let mut targets = if files.is_empty() { everything(&ws) } else { vec![] };
+    let mut targets = if files.is_empty() { everything(&ws, &resolved) } else { vec![] };
     for file in &files {
         let has_it = |l: &&resolve::Library| l.units.iter().any(|u| u.source == *file);
         let users: Vec<String> = resolved.libraries.iter().filter(has_it).map(|l| l.name.clone()).collect();
@@ -269,11 +270,12 @@ fn check_targets<'t>(ws: &manifest::Workspace, mut targets: impl Iterator<Item =
 
 /// The targets of a request for everything, which is all of the workspace's own. An empty list stands for every
 /// target there is.
-fn everything(ws: &manifest::Workspace) -> Vec<String> {
+fn everything(ws: &manifest::Workspace, resolved: &resolve::Resolved) -> Vec<String> {
     if !ws.libraries.values().any(|l| l.fetched) {
         return vec![];
     }
-    ws.libraries.iter().filter(|(_, l)| !l.fetched).map(|(name, _)| name.clone()).collect()
+    let own = resolved.libraries.iter().filter(|l| !ws.libraries[&l.name].fetched);
+    own.map(|l| l.name.clone()).collect()
 }
 
 fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
@@ -339,8 +341,10 @@ fn requests(args: &BuildArgs, ws: &manifest::Workspace) -> Result<Vec<Request>> 
     }
     let mut requests = Vec::new();
     for (build, targets, all) in builds {
-        let targets = if all { everything(ws) } else { targets };
-        requests.push(Request { resolved: resolve::resolve(ws, build, &options)?, targets });
+        let resolved = resolve::resolve(ws, build, &options)?;
+        targets.iter().try_for_each(|name| resolved.check_has(name))?;
+        let targets = if all { everything(ws, &resolved) } else { targets };
+        requests.push(Request { resolved, targets });
     }
     Ok(requests)
 }

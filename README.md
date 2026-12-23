@@ -166,6 +166,19 @@ The variant's settings are only for its own sources. Whoever imports a module of
 interface, even in a program with the variant. So use `defines` only for what is inside source files, not for anything
 that changes an exported declaration or an inline function.
 
+## Targets for some builds only
+
+A target can name the platforms, profiles and builds that have it. All others leave it out:
+
+```toml
+[library.neon_kernels]
+only = ["arm"]
+sources = ["neon/*.cpp"]
+```
+
+A test is there wherever its program is, and can have an `only` of its own. Nothing that a build has may depend on a
+target that it does not have.
+
 ## Linking a library whole
 
 A program gets only those objects of a library that something in it calls. `link_whole` gives it every object, for
