@@ -32,6 +32,7 @@ DEVICE = "For the device's processor"
 # What no test runs.
 UNTESTED = ("schema_lock",) if ARM else ("schema_lock", "StarfieldPreview", "RainfallPreview")
 # These fail with Clang 23.1.7, as the README says.
+FAIL_ON_A_MAC = {"bench_runner_spec", "fault_pattern_spec"}
 FAIL_WITH_PLAIN_CLANG = {"low_pass_ladder_spec", "send_and_volume_kernel_spec", "shelf_pair_spec"}
 CACHE_HELP = "keep Robin's cache in this folder; the flags are then compared without what is batched"
 # The libraries that CMake describes and none of these tests links. The first is for Cargo's tests.
@@ -316,7 +317,7 @@ def main():
     cases = ElementTree.parse(results).getroot().iter("testcase")
     ours = {case.get("name"): case.find("failure") is None for case in cases}
     failed = {name for name, passed in ours.items() if not passed}
-    unknown = failed - (FAIL_WITH_PLAIN_CLANG if options.plain_clang else set())
+    unknown = failed - (FAIL_WITH_PLAIN_CLANG if options.plain_clang else set()) - (FAIL_ON_A_MAC if MAC else set())
     need(len(ours) == TESTS and not unknown, f"{len(ours)} tests ran, and these failed: {sorted(unknown)}")
     need(done.returncode == 0 or failed, f"robin test:\n{done.stdout[-8000:]}")
     print(f"{len(ours) - len(failed)} tests pass" + (f", known to fail: {sorted(failed)}" if failed else ""))

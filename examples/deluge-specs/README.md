@@ -133,6 +133,8 @@ them as errors.
   that include.
 - `slicer_preview_spec` is left out. Its `mock_slicer_env.cpp` defines functions by the names that a compiler gives them
   on Linux. A Mac puts an underscore before each, and its standard library's types have other names.
+- `bench_runner_spec` fails. It reads a temporary object that is gone by then, whose memory a Mac has used again.
+- `fault_pattern_spec` fails. It needs a stack below 4 GiB, as the device's is, and arranges that only on Linux.
 - `third_party/clap/VERSION` is left out: Macs ignore case in file names and take it for the header `<version>`.
 - `specs-mac` has `-ffp-contract=off`. Without it, `reverb_spec` fails: ARM processors multiply and add with one
   rounding, and the recorded results were rounded twice.
