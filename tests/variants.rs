@@ -132,3 +132,17 @@ fn the_variant_is_linked_where_the_original_would_be() {
         run(&s, "fast");
     }
 }
+
+#[test]
+fn only_a_library_can_be_a_variant() {
+    let s = space();
+    s.put("other/robin.toml", "[executable.odd]\nvariant_of = \"math\"\n");
+    assert!(error(&s, 2).contains("executable `odd`: `variant_of` is for libraries"), "{}", error(&s, 2));
+    let s = space();
+    for preset in ["variant_of = \"math\"", "when.debug.variant_of = \"math\""] {
+        let s = space();
+        s.put("robin.toml", &format!("{}\n[preset.odd]\n{preset}\n", s.read("robin.toml")));
+        assert!(error(&s, 2).contains("preset `odd`: `variant_of` is for libraries"), "{preset}: {}", error(&s, 2));
+    }
+    s.build(&["debug:math"]);
+}

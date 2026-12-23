@@ -118,8 +118,12 @@ fn session<T>(
         cargo_ready: Mutex::default(),
     };
     let mut done = work(&runner);
-    if runner.lost.load(Ordering::Relaxed) {
-        // The cache is damaged, or a scan in it is wrong. Once more, trusting nothing in it unread.
+    for _ in 0..3 {
+        if !runner.lost.swap(false, Ordering::Relaxed) {
+            break;
+        }
+        // The cache is damaged, or a scan in it is wrong. Again, trusting nothing in it unread. Another build may be
+        // removing things from it, so once more may not do.
         runner.verify.store(true, Ordering::Relaxed);
         done = work(&runner);
     }
@@ -726,8 +730,10 @@ impl Runner<'_> {
             }
             let read = real(&path);
             if !scan.deps.iter().any(|(p, _)| real(p) == read) {
-                self.distrusted.lock().unwrap().insert(source.into());
-                self.lost.store(true, Ordering::Relaxed);
+                // If the new scan misses it too, a third would not help.
+                if self.distrusted.lock().unwrap().insert(source.into()) {
+                    self.lost.store(true, Ordering::Relaxed);
+                }
                 fail!("{source}: the compiler read {path}, which the scan did not; the result was not kept");
             }
         }

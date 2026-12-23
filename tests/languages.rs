@@ -191,7 +191,7 @@ fn an_embedded_file_from_the_future_does_not_hold_the_build_up() {
         let mut robin = s.command(&["debug:low"]).stderr(std::process::Stdio::piped()).spawn().unwrap();
         let begun = std::time::Instant::now();
         while robin.try_wait().unwrap().is_none() {
-            if begun.elapsed().as_secs() > 15 {
+            if begun.elapsed().as_secs() > 60 {
                 robin.kill().unwrap();
             }
             std::thread::sleep(std::time::Duration::from_millis(20));

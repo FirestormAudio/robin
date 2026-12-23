@@ -229,8 +229,8 @@ robin compdb debug greet/greet.cppm    # replace only the commands of these sour
 
 clangd, clang-tidy and similar tools read this file. Robin also builds the modules that the commands need, so that
 `import` works, but links nothing. Run it again after you change a module's interface, to see the change in the sources
-that import it. If some code does not compile, Robin says so and still writes the commands. clangd and clang-tidy have
-to be of the same version as the Clang of the build, or they cannot read its modules.
+that import it. If some code does not compile, Robin says so, still writes the commands, and exits with 3. clangd and
+clang-tidy have to be of the same version as the Clang of the build, or they cannot read its modules.
 
 ### For scripts
 

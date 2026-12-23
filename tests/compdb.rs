@@ -145,7 +145,7 @@ fn a_broken_module_does_not_stop_the_rest() {
     s.edit("text/src/text.cppm", "export int length", "export itn length");
     s.put("app/other.cpp", "#include \"missing.h\"\nint other() {\n\treturn 1;\n}\n");
     let out = compdb(&s, &["debug"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     let said = stderr(&out);
     assert!(said.contains("text/src/text.cppm") && said.contains("unknown type name 'itn'"), "{said}");
     assert!(said.contains("app/other.cpp") && said.contains("missing.h"), "{said}");
@@ -163,7 +163,7 @@ fn a_module_that_cannot_be_scanned_does_not_stop_the_rest() {
     let s = Space::small();
     s.edit("text/include/shout.h", "", "#include \"missing.h\"\n");
     let out = compdb(&s, &["debug"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     let said = stderr(&out);
     assert!(said.contains("missing.h") && !said.contains("nothing in this build provides"), "{said}");
     assert_eq!(sources(&entries(&s)), ALL);
@@ -172,7 +172,7 @@ fn a_module_that_cannot_be_scanned_does_not_stop_the_rest() {
     let s = Space::small();
     s.put("app/other.cpp", "import nowhere;\n");
     let out = compdb(&s, &["debug"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     assert!(stderr(&out).contains("app/other.cpp imports `nowhere`"), "{}", stderr(&out));
     assert_eq!(sources(&entries(&s)), ALL);
 }
@@ -185,4 +185,23 @@ fn a_file_of_no_target_is_a_mistake() {
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).contains("no target has the source lost.cpp"), "{}", stderr(&out));
     assert!(!s.root.join("compile_commands.json").exists());
+}
+
+#[test]
+fn runs_at_once_keep_each_others_commands() {
+    let s = Space::small();
+    write(&s, &["debug"]);
+    for _ in 0..3 {
+        std::fs::remove_file(s.root.join("compile_commands.json")).unwrap();
+        std::thread::scope(|scope| {
+            for file in ALL {
+                let s = &s;
+                scope.spawn(move || {
+                    let out = compdb(s, &["debug", file]);
+                    assert!(out.status.success(), "{}", stderr(&out));
+                });
+            }
+        });
+        assert_eq!(sources(&entries(&s)), ALL);
+    }
 }
