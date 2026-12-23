@@ -164,6 +164,7 @@ those that use them.
 | `-Xclang -include-pch` | CMake | As above |
 | `-Xclang *cmake_pch.hxx*` | CMake | As above |
 | `-Winvalid-pch` | CMake | As above |
+| `-include list` | Robin | For the float specs: `<list>` comes first there, as in that precompiled header |
 | `-DCMAKE_INTDIR=*` | CMake | Nothing reads it |
 | `-fcolor-diagnostics` | CMake | Changes messages only |
 | `-g` | CMake | The later `-ggdb3` replaces it |

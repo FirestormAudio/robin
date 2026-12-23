@@ -85,8 +85,7 @@ flags = [
 ]
 cxx_flags = ["-std=gnu++26"]
 c_flags = ["-std=gnu23"]
-# GCC's cross compiler has linker scripts that name its libraries by their paths in there.
-link_flags = ["-Wl,--sysroot=/usr/arm-linux-gnueabihf"]
+link_flags = ["-Ltests/support/arm-linux"] # its libc.so comes before the system's
 emulator = ["qemu-arm", "-L", "/usr/arm-linux-gnueabihf", "-cpu", "cortex-a9"]
 
 [build.specs-arm]
