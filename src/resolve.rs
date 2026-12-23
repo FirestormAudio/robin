@@ -1,4 +1,5 @@
 //! Turns the manifests and a build name into compile units with their flags.
+use crate::graph::TAKES_VALUE;
 use crate::manifest::{
     Command, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, When, Workspace, glob,
 };
@@ -40,7 +41,7 @@ pub struct Unit {
     pub language: Language,
     /// Flags a module this unit imports must also be built with.
     pub context_flags: Vec<String>,
-    /// Defines and include folders: they stay with the source, whoever it is compiled for.
+    /// Defines, include folders and included files: they stay with the source, whoever it is compiled for.
     pub local_flags: Vec<String>,
     /// Whether it has settings of its own, which keep it out of batches.
     pub special: bool,
@@ -227,6 +228,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     let in_build = |e| in_file("robin.toml", &format!("build `{build}`"), e);
     let mut std_flags = platform_flags[&Language::Cxx].clone();
     std_flags.extend(active.expand_all(&profile.speed).map_err(in_build)?);
+    take_included(&mut std_flags);
     let mut link_flags = active.expand_all(&platform.link_flags).map_err(in_build)?;
     // For the sanitizer's own library.
     link_flags.extend(sanitizers(profile));
@@ -312,6 +314,22 @@ fn common_flags(platform: &Platform, profile: &Profile, language: Language, sani
         Lto::Full => "-flto=full".to_string(),
     }));
     flags
+}
+
+/// Takes the files that are included before a source out of `flags`. Clang lets nothing come before a module, and none
+/// of what it says changes with the files of those who import it.
+fn take_included(flags: &mut Vec<String>) -> Vec<String> {
+    let mut included = Vec::new();
+    let mut kept = Vec::new();
+    let mut rest = std::mem::take(flags).into_iter();
+    while let Some(flag) = rest.next() {
+        let value = if TAKES_VALUE.contains(&flag.as_str()) { rest.next() } else { None };
+        let to = if ["-include", "-imacros"].contains(&flag.as_str()) { &mut included } else { &mut kept };
+        to.push(flag);
+        to.extend(value);
+    }
+    *flags = kept;
+    included
 }
 
 fn sanitizers(profile: &Profile) -> Option<String> {
@@ -435,12 +453,14 @@ impl<'a> Active<'a> {
             context.extend(self.expand_all(&file_flags)?);
             let mut own = local.clone();
             own.add(&file_defines, &[], &[]);
+            let mut local_flags = take_included(&mut context);
+            local_flags.extend(self.expand_all(&own.flags())?);
             units.push(Unit {
                 library: name.into(),
                 source: self.expand(&source)?,
                 language,
                 context_flags: context,
-                local_flags: self.expand_all(&own.flags())?,
+                local_flags,
                 special,
             });
         }

@@ -54,8 +54,17 @@ pub struct Wanted<'a> {
 pub type ScanAll<'s> = dyn FnMut(&[Wanted]) -> Result<Vec<Scan>> + 's;
 
 /// Flags whose value is the next argument, which must stay with them.
-const TAKES_VALUE: [&str; 8] =
-    ["-Xclang", "-Xpreprocessor", "-Xassembler", "-Xlinker", "-mllvm", "-include", "-isystem", "-idirafter"];
+pub const TAKES_VALUE: [&str; 9] = [
+    "-Xclang",
+    "-Xpreprocessor",
+    "-Xassembler",
+    "-Xlinker",
+    "-mllvm",
+    "-include",
+    "-imacros",
+    "-isystem",
+    "-idirafter",
+];
 
 /// Whether a BMI may be built without `flag` though its importer has it, or the other way round. Every flag here is
 /// tried against clang by the test `ignorable_flags_are_safe`; any other flag counts.

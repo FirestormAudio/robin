@@ -277,6 +277,29 @@ fn a_file_a_flag_names_is_an_input() {
 }
 
 #[test]
+fn an_included_file_does_not_reach_the_modules_that_are_imported() {
+    let manifest = "sources = [\"a.cpp\"]\nflags = [\"-include\", \"extra/first.h\"]\ndeps = [\"text\"]\n";
+    let s = with_extra(manifest, "a.cpp", "import text;\nint a = first();\n");
+    s.put("extra/first.h", "inline int first() { return 1; }\n");
+    let list = s.build(&["debug:extra"]).list();
+    // The modules are those of `text` itself.
+    assert!(list.contains(&"compile extra/a.cpp".into()) && !list.iter().any(|a| a.starts_with("bmi ")), "{list:?}");
+}
+
+#[test]
+fn a_module_keeps_its_included_file_for_every_importer() {
+    let s = with_extra(
+        "sources = [\"m.cppm\"]\nflags = [\"-include\", \"extra/size.h\"]\n",
+        "m.cppm",
+        "export module m;\nexport constexpr int size = SIZE;\n",
+    );
+    s.put("extra/size.h", "#define SIZE 3\n");
+    s.put("user/robin.toml", "[library.user]\nsources = [\"u.cpp\"]\nflags = [\"-O1\"]\ndeps = [\"extra\"]\n");
+    s.put("user/u.cpp", "import m;\nstatic_assert(size == 3);\n");
+    assert!(s.build(&["debug:user"]).list().contains(&"bmi extra/m.cppm".into()));
+}
+
+#[test]
 fn flags_that_hide_other_flags_are_refused() {
     for flag in ["@flags.txt", "--config=flags.cfg"] {
         let s = with_extra(&format!("sources = [\"a.cpp\"]\nflags = [{flag:?}]\n"), "a.cpp", "int a;\n");
