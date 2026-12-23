@@ -1,0 +1,36 @@
+# What takes long, or waits long for a machine.
+name: Full
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-${{ github.ref }}
+
+jobs:
+  macos:
+    uses: ./.github/workflows/check.yml
+    with:
+      runner: macos-15
+      toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
+      builds: device-debug device-release host
+  linux-deluge:
+    uses: ./.github/workflows/check.yml
+    with:
+      runner: ubuntu-latest
+      container: archlinux:latest
+      toolchain: dbt-toolchain-30-linux-x86_64.tar.gz
+      deluge: true
+  macos-deluge:
+    uses: ./.github/workflows/check.yml
+    with:
+      runner: macos-26 # the specs read a double with std::from_chars, which needs it
+      toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
+      deluge: true

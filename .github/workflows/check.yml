@@ -1,0 +1,127 @@
+# The steps that ci.yml and full.yml run on each system.
+name: Check
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      container:
+        type: string
+      toolchain:
+        description: The archive with Deluge's toolchain
+        type: string
+        required: true
+      builds:
+        description: The builds of Deluge's base libraries
+        type: string
+      deluge:
+        description: Run Deluge's host tests, and not Robin's own
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ${{ inputs.runner }}
+    container: ${{ inputs.container }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          pacman -Syu --noconfirm --needed base-devel clang cmake git lld llvm ninja openssl python rustup
+          git config --global --add safe.directory '*'
+          echo ROBIN_TEST_LLVM=/usr >> "$GITHUB_ENV"
+      - name: Install clang (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm
+          echo "ROBIN_TEST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
+          echo "DELUGE_HOST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SynthstromAudible/DelugeFirmware
+          ref: ac62ec254ac142576874add4b74398eda6f350ce
+          path: target/deluge
+      - name: Get Deluge's toolchain
+        env:
+          ARCHIVE: ${{ inputs.toolchain }}
+        run: |
+          mkdir -p target/dbt && cd target/dbt
+          url="https://github.com/SynthstromAudible/dbt-toolchain/releases/download/v30/$ARCHIVE"
+          curl -fsSL --retry 3 -O "$url" -O "$url.sha256"
+          test "$(openssl dgst -sha256 "$ARCHIVE" | awk '{print $NF}')" = "$(awk '{print $1}' "$ARCHIVE.sha256")"
+          case "$ARCHIVE" in
+            *.zip) 7z x -bso0 -bsp0 "$ARCHIVE" ;; # it holds Cyrillic names, which tar.exe refuses
+            *) tar -xzf "$ARCHIVE" ;;
+          esac
+          rm "$ARCHIVE"
+          folder="$PWD/$(dirname "$(find . -maxdepth 3 -type d -name atfe | head -1)")"
+          if [ "$RUNNER_OS" = Windows ]; then
+            folder="$(cygpath -m "$folder")"
+            echo "ROBIN_TEST_LLVM=$folder/atfe" >> "$GITHUB_ENV"
+          fi
+          echo "DBT=$folder" >> "$GITHUB_ENV"
+      - run: cargo fmt --check
+        if: ${{ !inputs.deluge }}
+      - run: cargo clippy --all-targets -- -D warnings
+        if: ${{ !inputs.deluge }}
+      - run: cargo test --no-fail-fast
+        if: ${{ !inputs.deluge }}
+        timeout-minutes: 35 # a Mac needs about 20
+      - name: A build with nothing to do
+        if: ${{ !cancelled() && env.DBT && !inputs.deluge }} # also after a failed test
+        run: cargo test --release --test noop -- --ignored --nocapture
+      # The examples compare their flags with those of CMake's build, which only has to be configured for that.
+      - name: Configure Deluge's own build
+        if: ${{ !cancelled() && env.DBT && runner.os == 'Linux' }}
+        run: |
+          deluge="$PWD/target/deluge"
+          mkdir -p "$deluge/toolchain/v30"
+          ln -s "$DBT" "$deluge/toolchain/v30/linux-x86_64"
+          export DBT_TOOLCHAIN_PATH="$deluge" DELUGE_FW_ROOT="$deluge"
+          cd "$deluge"
+          cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_TOOLCHAIN_FILE="$deluge/scripts/cmake/CMakeToolchainDelugeClang.cmake"
+          cmake -S tests/trees/host -B build/test-host -G "Ninja Multi-Config" \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+      - name: Deluge's base libraries
+        if: ${{ !cancelled() && env.DBT && !inputs.deluge }} # also after a failed test
+        env:
+          BUILDS: ${{ inputs.builds }}
+        run: |
+          cargo build --release
+          python=$(command -v python3 || command -v python)
+          robin=target/release/robin
+          if [ "$RUNNER_OS" = Windows ]; then robin=$robin.exe; fi
+          "$python" examples/deluge-base/check.py target/deluge target --robin "$PWD/$robin" --toolchain "$DBT" \
+            ${{ runner.os != 'Linux' && '--no-cmake' || '' }} --builds $BUILDS
+      # Only where flags are not compared, since that needs every command to run.
+      - name: Get the last run's cache
+        if: inputs.deluge && runner.os == 'macOS'
+        uses: actions/cache/restore@v4
+        with:
+          path: target/robin-cache
+          key: robin-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: robin-${{ runner.os }}-
+      - name: Deluge's host tests
+        if: inputs.deluge
+        env:
+          ROBIN_CACHE_SIZE: 5G # GitHub keeps 10 GB for the whole repository
+        run: |
+          cargo build --release
+          python3 examples/deluge-specs/check.py target/deluge target --toolchain "$DBT" --plain-clang \
+            ${{ runner.os == 'Linux' && '--flags-only' || '--no-cmake --cache target/robin-cache' }}
+      - name: Keep the cache
+        if: ${{ !cancelled() && inputs.deluge && runner.os == 'macOS' }} # what was built is right even if a test fails
+        uses: actions/cache/save@v4
+        with:
+          path: target/robin-cache
+          key: robin-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}

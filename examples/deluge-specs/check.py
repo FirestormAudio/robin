@@ -2,6 +2,7 @@
 
 Usage: check.py <deluge checkout> <scratch folder> [--robin <program>] [--toolchain <folder>] [--commit <name>]
                 [--cmake <build folder> | --no-cmake] [--flags-only] [--plain-clang]
+                [--cache <folder>]
 """
 
 import argparse
@@ -184,7 +185,12 @@ def main():
     parser.add_argument("--no-cmake", action="store_true", help="only build and run the tests")
     parser.add_argument("--flags-only", action="store_true", help="CMake's build is only configured: compare no output")
     parser.add_argument("--plain-clang", action="store_true", help="for a Clang with the bug that the README describes")
+    parser.add_argument("--cache", type=Path, help="keep Robin's cache in this folder; only with --no-cmake")
     options = parser.parse_args()
+    # The flags are those of the commands that ran.
+    if options.cache and not options.no_cmake:
+        parser.error("--cache needs --no-cmake")
+    cache = options.cache.resolve() if options.cache else options.scratch.resolve() / "robin-deluge-specs/cache"
     scratch = options.scratch.resolve() / "robin-deluge-specs"
     shutil.rmtree(scratch, ignore_errors=True)
     root = scratch / "checkout"
@@ -192,7 +198,7 @@ def main():
 
     def robin(*args):
         command = [str(options.robin), *args, "-C", str(root), "-v"]
-        environment = {**os.environ, "ROBIN_CACHE": str(scratch / "cache")}
+        environment = {**os.environ, "ROBIN_CACHE": str(cache)}
         # A test says why it failed in whatever bytes it likes.
         return subprocess.run(
             command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"

@@ -7,119 +7,23 @@ on:
 permissions:
   contents: read
 
+# A new push makes the last one's run pointless, except on main.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Arch has clang 23 and a libstdc++ with `import std`.
-          - name: linux
-            runner: ubuntu-latest
-            container: archlinux:latest
-            toolchain: dbt-toolchain-30-linux-x86_64.tar.gz
-            builds: device-debug device-release host
-          - name: macos
-            runner: macos-26 # the specs read a double with std::from_chars, which needs it
-            toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
-            builds: device-debug device-release host
-          # Deluge's host tests take as long as all the rest.
-          - name: linux-deluge
-            runner: ubuntu-latest
-            container: archlinux:latest
-            toolchain: dbt-toolchain-30-linux-x86_64.tar.gz
-            deluge: true
-          - name: macos-deluge
-            runner: macos-26
-            toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
-            deluge: true
-          # On Windows, Robin only cross-compiles.
-          - name: windows
-            runner: windows-latest
-            toolchain: dbt-toolchain-30-win32-x86_64.zip
-            builds: device-debug device-release
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container }}
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Install clang (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          pacman -Syu --noconfirm --needed base-devel clang cmake git lld llvm ninja openssl python rustup
-          git config --global --add safe.directory '*'
-          echo ROBIN_TEST_LLVM=/usr >> "$GITHUB_ENV"
-      - name: Install clang (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install llvm
-          echo "ROBIN_TEST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
-          echo "DELUGE_HOST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: SynthstromAudible/DelugeFirmware
-          ref: ac62ec254ac142576874add4b74398eda6f350ce
-          path: target/deluge
-      - name: Get Deluge's toolchain
-        env:
-          ARCHIVE: ${{ matrix.toolchain }}
-        run: |
-          mkdir -p target/dbt && cd target/dbt
-          url="https://github.com/SynthstromAudible/dbt-toolchain/releases/download/v30/$ARCHIVE"
-          curl -fsSL --retry 3 -O "$url" -O "$url.sha256"
-          test "$(openssl dgst -sha256 "$ARCHIVE" | awk '{print $NF}')" = "$(awk '{print $1}' "$ARCHIVE.sha256")"
-          case "$ARCHIVE" in
-            *.zip) 7z x -bso0 -bsp0 "$ARCHIVE" ;; # it holds Cyrillic names, which tar.exe refuses
-            *) tar -xzf "$ARCHIVE" ;;
-          esac
-          rm "$ARCHIVE"
-          folder="$PWD/$(dirname "$(find . -maxdepth 3 -type d -name atfe | head -1)")"
-          if [ "$RUNNER_OS" = Windows ]; then
-            folder="$(cygpath -m "$folder")"
-            echo "ROBIN_TEST_LLVM=$folder/atfe" >> "$GITHUB_ENV"
-          fi
-          echo "DBT=$folder" >> "$GITHUB_ENV"
-      - run: cargo fmt --check
-        if: ${{ !matrix.deluge }}
-      - run: cargo clippy --all-targets -- -D warnings
-        if: ${{ !matrix.deluge }}
-      - run: cargo test --no-fail-fast
-        if: ${{ !matrix.deluge }}
-        timeout-minutes: 35 # a Mac needs about 20
-      - name: A build with nothing to do
-        if: ${{ !cancelled() && env.DBT && !matrix.deluge }} # also after a failed test
-        run: cargo test --release --test noop -- --ignored --nocapture
-      # The examples compare their flags with those of CMake's build, which only has to be configured for that.
-      - name: Configure Deluge's own build
-        if: ${{ !cancelled() && env.DBT && runner.os == 'Linux' }}
-        run: |
-          deluge="$PWD/target/deluge"
-          mkdir -p "$deluge/toolchain/v30"
-          ln -s "$DBT" "$deluge/toolchain/v30/linux-x86_64"
-          export DBT_TOOLCHAIN_PATH="$deluge" DELUGE_FW_ROOT="$deluge"
-          cd "$deluge"
-          cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DCMAKE_TOOLCHAIN_FILE="$deluge/scripts/cmake/CMakeToolchainDelugeClang.cmake"
-          cmake -S tests/trees/host -B build/test-host -G "Ninja Multi-Config" \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-      - name: Deluge's base libraries
-        if: ${{ !cancelled() && env.DBT && !matrix.deluge }} # also after a failed test
-        env:
-          BUILDS: ${{ matrix.builds }}
-        run: |
-          cargo build --release
-          python=$(command -v python3 || command -v python)
-          robin=target/release/robin
-          if [ "$RUNNER_OS" = Windows ]; then robin=$robin.exe; fi
-          "$python" examples/deluge-base/check.py target/deluge target --robin "$PWD/$robin" --toolchain "$DBT" \
-            ${{ matrix.name != 'linux' && '--no-cmake' || '' }} --builds $BUILDS
-      - name: Deluge's host tests
-        if: matrix.deluge
-        run: |
-          cargo build --release
-          python3 examples/deluge-specs/check.py target/deluge target --toolchain "$DBT" \
-            ${{ runner.os == 'Linux' && '--flags-only' || '--no-cmake' }} --plain-clang
+  linux:
+    uses: ./.github/workflows/check.yml
+    with:
+      runner: ubuntu-latest
+      container: archlinux:latest # it has clang 23 and a libstdc++ with `import std`
+      toolchain: dbt-toolchain-30-linux-x86_64.tar.gz
+      builds: device-debug device-release host
+  # There, Robin only cross-compiles.
+  windows:
+    uses: ./.github/workflows/check.yml
+    with:
+      runner: windows-latest
+      toolchain: dbt-toolchain-30-win32-x86_64.zip
+      builds: device-debug device-release
