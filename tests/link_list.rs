@@ -124,7 +124,7 @@ fn has_the_objects_of_std() {
 fn is_no_library_or_program() {
     let s = space();
     s.edit("list/robin.toml", "deps", "flags = [\"-g\"]\ndeps");
-    refused(&s, "link list `bundle`: `flags` means nothing here");
+    refused(&s, "link list `bundle`: `flags` is for libraries, executables and plugins");
     s.edit("list/robin.toml", "flags = [\"-g\"]\n", "");
     s.edit("one/robin.toml", "[library.extra]", "[library.extra]\ndeps = [\"bundle\"]");
     refused(&s, "`bundle` is a link list, which nothing can depend on");
