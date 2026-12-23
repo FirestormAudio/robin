@@ -8,7 +8,7 @@ use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
 use crate::toolchain::{self, Toolchain};
-use crate::{Error, Result, fail, std_provider, tidy};
+use crate::{Error, Result, fail, std_provider, tidy, trim};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -27,6 +27,8 @@ pub struct Options {
     pub rehash: bool,
     pub verbose: bool,
     pub cache: PathBuf,
+    /// How many bytes the cache may hold.
+    pub cache_limit: u64,
 }
 
 /// Some or, if `targets` is empty, all of a build's libraries.
@@ -96,6 +98,7 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
     }
     let saved = runner.files.save(&ws.root.join(&runner.scratch).join("hashes"));
     let _ = std::fs::remove_dir_all(ws.root.join(&runner.scratch));
+    trim::after_build(&cache, options.cache_limit);
     let (units, failures) = done?;
     saved?;
     if failures.is_empty() {

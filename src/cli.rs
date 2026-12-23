@@ -2,7 +2,7 @@
 use crate::cache::Cache;
 use crate::exec::{self, Options, Request};
 use crate::fetch::Fetcher;
-use crate::{Error, Result, budget, fail, manifest, resolve, test};
+use crate::{Error, Result, budget, fail, manifest, resolve, test, trim};
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -149,6 +149,7 @@ fn test(args: &TestArgs) -> Outcome<bool> {
 
 fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
     let root = manifest::open(&args.directory).map_err(mistake)?;
+    let limit = cache_limit().map_err(mistake)?;
     let cache = Cache::open(&cache_folder().map_err(mistake)?).map_err(failure)?;
     // Here too, since a run may end before it builds anything.
     cache.sweep(&root.join(".robin/tmp"));
@@ -161,8 +162,20 @@ fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifes
     let ws = ws.map_err(|e| (e, if failed { 1 } else { 2 }))?;
     if fetched {
         fetcher.save().map_err(failure)?;
+        trim::after_build(&cache, limit);
     }
     Ok(ws)
+}
+
+/// `ROBIN_CACHE_SIZE`, or else 20 GB.
+fn cache_limit() -> Result<u64> {
+    match std::env::var("ROBIN_CACHE_SIZE") {
+        Err(_) => Ok(20 << 30),
+        Ok(text) => match budget::size(&text) {
+            Some(bytes) => Ok(bytes),
+            None => fail!("ROBIN_CACHE_SIZE must be a size such as 20G or 500M, not `{text}`"),
+        },
+    }
 }
 
 fn overrides(args: &CommonArgs) -> Result<BTreeMap<String, String>> {
@@ -223,6 +236,7 @@ fn options(args: &CommonArgs, keep_going: bool) -> Result<Options> {
         rehash: args.rehash,
         verbose: args.verbose,
         cache: cache_folder()?,
+        cache_limit: cache_limit()?,
     })
 }
 
