@@ -36,10 +36,20 @@ fn patience() -> Result<u32> {
     seconds.ok_or_else(|| Error("ROBIN_FETCH_TIMEOUT must be a number of seconds".into()))
 }
 
+/// Runs Git with these arguments.
+type Git<'a> = dyn Fn(&[&str]) -> Result<Done> + 'a;
+
+/// How many files a dependency's links may stand for. Folders that link to each other could make any number.
+const MOST_COPIES: usize = 100_000;
+
+fn broken(e: impl std::fmt::Display) -> Error {
+    Error(format!("the archive is damaged: {e}"))
+}
+
 /// Every file by its path.
 type Tree = BTreeMap<String, Item>;
 
-/// Files and links as they were packed; a link by where it leads.
+/// Files and links as they were packed; a link by where it leads, from the top.
 #[derive(Default)]
 struct Packed {
     files: Tree,
@@ -47,18 +57,33 @@ struct Packed {
 }
 
 impl<'a> Fetcher<'a> {
-    pub fn new(root: &'a Path, cache: &'a Cache) -> Fetcher<'a> {
-        Fetcher { root, cache, files: Files::open(root, false) }
+    /// With `rehash`, it reads every file again to see whether it is as it should be.
+    pub fn new(root: &'a Path, cache: &'a Cache, rehash: bool) -> Fetcher<'a> {
+        Fetcher { root, cache, files: Files::open(root, rehash) }
     }
 
     /// Makes the dependency's folder what the manifest says it is.
     pub fn fetch(&self, name: &str, what: &Fetch) -> Result<()> {
-        let id = what.commit.as_ref().or(what.sha256.as_ref()).expect("checked on loading");
-        let key = Hash::of(&[b"fetch 1", id.as_bytes()]);
+        let (kind, id) = match (&what.commit, &what.sha256) {
+            (Some(commit), _) if what.submodules => ("git with submodules", commit),
+            (Some(commit), _) => ("git", commit),
+            (None, sha256) => ("archive", sha256.as_ref().expect("checked on loading")),
+        };
+        let key = Hash::of(&[b"fetch 2", kind.as_bytes(), id.as_bytes()]);
+        // Says what we last put in the folder. If that is what is wanted, any difference is someone's edit.
+        let record = self.root.join(format!(".robin/fetched/{name}"));
+        let was = std::fs::read_to_string(&record).is_ok_and(|was| was == key.to_string());
+        let was = was && self.root.join(folder(name)).is_dir();
         let claims = Claims::new(self.cache);
         let place = || -> Result<bool> {
             let known = self.cache.get::<Tree>(Kind::Actions, key);
-            known.map_or(Ok(false), |tree| self.place(name, &tree))
+            let Some(tree) = known else { return Ok(false) };
+            let Some(changed) = self.place(name, &tree)? else { return Ok(false) };
+            if was && let Some(first) = changed.first() {
+                let more = if changed.len() > 1 { format!(" and {} more", changed.len() - 1) } else { String::new() };
+                eprintln!("warning: {first}{more} had been changed, and is as fetched again");
+            }
+            Ok(true)
         };
         let mut waiting = false;
         while !place()? {
@@ -82,6 +107,10 @@ impl<'a> Fetcher<'a> {
             let _ = std::fs::remove_dir_all(&folder);
             self.cache.put(Kind::Actions, key, &tree?)?;
         }
+        if !was {
+            let aside = self.root.join(".robin/tmp").join(self.cache.scratch_name());
+            crate::cache::write_whole(&record, key.to_string().as_bytes(), &aside)?;
+        }
         Ok(())
     }
 
@@ -92,7 +121,7 @@ impl<'a> Fetcher<'a> {
 
     fn get(&self, what: &Fetch, scratch: &Path) -> Result<Tree> {
         if let (Some(url), Some(commit)) = (&what.git, &what.commit) {
-            return self.clone_git(url, commit, scratch)?.resolve();
+            return self.clone_git(url, commit, what.submodules, scratch)?.resolve();
         }
         let (Some(url), Some(wanted)) = (&what.url, &what.sha256) else { fail!("it says neither `git` nor `url`") };
         let file = scratch.join("archive");
@@ -110,10 +139,10 @@ impl<'a> Fetcher<'a> {
         if found != wanted.to_lowercase() {
             fail!("{url} has the SHA-256 {found}, not {wanted}");
         }
-        self.unpack(&bytes, scratch)?.without_top_folder().resolve()
+        self.unpack(&bytes, scratch)?.without_top_folder()?.resolve()
     }
 
-    fn clone_git(&self, url: &str, commit: &str, scratch: &Path) -> Result<Packed> {
+    fn clone_git(&self, url: &str, commit: &str, submodules: bool, scratch: &Path) -> Result<Packed> {
         let patient = format!("http.lowSpeedTime={}", patience()?);
         // Settings of the user's could change the files.
         let git = |args: &[&str]| {
@@ -126,6 +155,8 @@ impl<'a> Fetcher<'a> {
                 "core.autocrlf=false",
                 "-c",
                 "core.eol=lf",
+                "-c",
+                "core.symlinks=false",
                 "-c",
                 "core.hooksPath=/dev/null",
             ];
@@ -146,48 +177,67 @@ impl<'a> Fetcher<'a> {
         if String::from_utf8_lossy(&head.stdout).trim() != commit.to_lowercase() {
             fail!("{url}: {commit} is not a commit");
         }
-        self.collect(&scratch.join("tree"))
-    }
-
-    /// Stores everything in the checked out folder `dir`, but for Git's own folder.
-    fn collect(&self, dir: &Path) -> Result<Packed> {
-        let mut packed = Packed::default();
-        let mut pending = vec![String::new()];
-        while let Some(folder) = pending.pop() {
-            let failed = |e| Error(format!("cannot list {folder}: {e}"));
-            for entry in std::fs::read_dir(dir.join(&folder)).map_err(failed)? {
-                let entry = entry.map_err(failed)?;
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { fail!("{} has a name that is not Unicode", name.display()) };
-                let path = if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") };
-                let kind = entry.file_type().map_err(failed)?;
-                if path == ".git" {
-                } else if kind.is_dir() {
-                    pending.push(path);
-                } else if kind.is_symlink() {
-                    let to = std::fs::read_link(entry.path()).map_err(failed)?;
-                    packed.links.insert(path, to.display().to_string().replace('\\', "/"));
-                } else {
-                    let executable = is_executable(&entry.path());
-                    packed.files.insert(path, Item { blob: self.cache.put_file(&entry.path())?, executable });
-                }
+        if submodules {
+            // Theirs are often given from where the repository is.
+            must(in_tree(&["remote", "add", "origin", &from])?)?;
+            let update = ["submodule", "--quiet", "update", "--init", "--recursive"];
+            if !in_tree(&[&update[..], &["--depth", "1"]].concat())?.ok {
+                must(in_tree(&update)?)?;
             }
         }
+        let mut packed = Packed::default();
+        self.collect(&git, &scratch.join("tree"), "", submodules, &mut packed)?;
         Ok(packed)
     }
 
-    /// Stores the files of a tar archive, which may be packed with gzip.
+    /// Stores the files that Git has checked out in `folder`, a path within the repository. What each of them is comes
+    /// from Git, since not every system can show it.
+    fn collect(&self, git: &Git, tree: &Path, folder: &str, submodules: bool, packed: &mut Packed) -> Result<()> {
+        let at = tree.join(folder);
+        let at = at.to_str().ok_or_else(|| Error(format!("{} is not Unicode", at.display())))?;
+        let done = git(&["-C", at, "ls-files", "-s", "-z"])?;
+        if !done.ok {
+            fail!("cannot list its files: {}", said(&done));
+        }
+        for entry in done.stdout.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
+            let Ok(entry) = std::str::from_utf8(entry) else {
+                fail!("{} has a name that is not Unicode", String::from_utf8_lossy(entry))
+            };
+            let Some((about, name)) = entry.split_once('\t') else { fail!("cannot read what Git says: {entry}") };
+            let path = if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") };
+            let file = tree.join(&path);
+            match about.split(' ').next().unwrap_or_default() {
+                "160000" if submodules => self.collect(git, tree, &path, true, packed)?,
+                "160000" => {}
+                // With `core.symlinks` off, a link is a file that says where it leads.
+                "120000" => {
+                    let to = std::fs::read(&file).map_err(|e| Error(format!("cannot read {path}: {e}")))?;
+                    packed.link(path, &String::from_utf8_lossy(&to))?;
+                }
+                mode => {
+                    let item = Item { blob: self.cache.put_file(&file)?, executable: mode == "100755" };
+                    packed.files.insert(path, item);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores the files of an archive.
     fn unpack(&self, bytes: &[u8], scratch: &Path) -> Result<Packed> {
+        if bytes.starts_with(b"PK\x03\x04") {
+            return self.unzip(bytes, scratch);
+        }
         let unpacked: Box<dyn Read> = if bytes.starts_with(&[0x1f, 0x8b]) {
             Box::new(flate2::read::MultiGzDecoder::new(bytes))
+        } else if bytes.starts_with(b"\xfd7zXZ\0") {
+            Box::new(lzma_rust2::XzReader::new(bytes, true))
         } else if bytes.get(257..262) == Some(b"ustar") {
             Box::new(bytes)
         } else {
-            fail!("this is not a .tar or .tar.gz archive");
+            fail!("this is not a .tar, .tar.gz, .tar.xz or .zip archive");
         };
-        let broken = |e| Error(format!("the archive is damaged: {e}"));
         let mut packed = Packed::default();
-        let aside = scratch.join("file");
         for entry in tar::Archive::new(unpacked).entries().map_err(broken)? {
             let mut entry = entry.map_err(broken)?;
             let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
@@ -199,15 +249,21 @@ impl<'a> Fetcher<'a> {
             if kind.is_symlink() || kind.is_hard_link() {
                 let to = entry.link_name_bytes().unwrap_or_default();
                 let to = String::from_utf8_lossy(&to).into_owned();
-                // A hard link's is a path in the archive, and a symbolic link's is from where the link is.
-                let to = if kind.is_symlink() { to } else { up(&path, &inside("", &to)?) };
-                packed.links.insert(path, to);
+                if kind.is_symlink() {
+                    packed.link(path, &to)?;
+                    continue;
+                }
+                // The other file is named from the top, and comes first.
+                let to = inside("", &to)?;
+                if let Some(item) = packed.files.get(&to).cloned() {
+                    packed.files.insert(path, item);
+                } else {
+                    packed.links.insert(path, to);
+                }
             } else if kind.is_file() || kind.is_contiguous() {
-                let mut contents = Vec::new();
-                entry.read_to_end(&mut contents).map_err(broken)?;
-                std::fs::write(&aside, &contents).map_err(|e| Error(format!("cannot unpack {name}: {e}")))?;
                 let executable = entry.header().mode().is_ok_and(|mode| mode & 0o100 != 0);
-                packed.files.insert(path, Item { blob: self.cache.put_file(&aside)?, executable });
+                let item = Item { blob: self.keep(&mut entry, &name, scratch)?, executable };
+                packed.files.insert(path, item);
             } else {
                 fail!("the archive has {name}, which is no file, folder or link");
             }
@@ -215,8 +271,41 @@ impl<'a> Fetcher<'a> {
         Ok(packed)
     }
 
-    /// Makes the dependency's folder hold `tree` and nothing else. False if the cache has lost any of it.
-    fn place(&self, name: &str, tree: &Tree) -> Result<bool> {
+    fn unzip(&self, bytes: &[u8], scratch: &Path) -> Result<Packed> {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(broken)?;
+        let mut packed = Packed::default();
+        for number in 0..archive.len() {
+            let mut entry = archive.by_index(number).map_err(broken)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().map_err(broken)?.into_owned();
+            let path = inside("", &name)?;
+            if entry.is_symlink() {
+                let mut to = String::new();
+                entry.read_to_string(&mut to).map_err(broken)?;
+                packed.link(path, &to)?;
+                continue;
+            }
+            let executable = entry.unix_mode().is_some_and(|mode| mode & 0o100 != 0);
+            let item = Item { blob: self.keep(&mut entry, &name, scratch)?, executable };
+            packed.files.insert(path, item);
+        }
+        Ok(packed)
+    }
+
+    /// Stores the contents of an archive's file `name`.
+    fn keep(&self, entry: &mut impl Read, name: &str, scratch: &Path) -> Result<Hash> {
+        let mut contents = Vec::new();
+        entry.read_to_end(&mut contents).map_err(broken)?;
+        let aside = scratch.join("file");
+        std::fs::write(&aside, &contents).map_err(|e| Error(format!("cannot unpack {name}: {e}")))?;
+        self.cache.put_file(&aside)
+    }
+
+    /// Makes the dependency's folder hold `tree` and nothing else, and returns the files that were not so. None if the
+    /// cache has lost any of it.
+    fn place(&self, name: &str, tree: &Tree) -> Result<Option<Vec<String>>> {
         let folder = folder(name);
         let scratch = self.root.join(".robin/tmp");
         std::fs::create_dir_all(&scratch).map_err(|e| Error(format!("cannot create .robin/tmp: {e}")))?;
@@ -245,7 +334,9 @@ impl<'a> Fetcher<'a> {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error(format!("cannot remove {path}: {e}"))),
             _ => Ok(()),
         };
+        let mut changed = Vec::new();
         for path in extra.difference(&wanted) {
+            changed.push(path.clone());
             gone(std::fs::remove_file(self.root.join(path)), path)?;
         }
         // The inner ones were found after those around them.
@@ -260,14 +351,15 @@ impl<'a> Fetcher<'a> {
             }
             self.files.forget(&path);
             let to = self.root.join(&path);
+            changed.push(path);
             if !self.cache.copy_out(item.blob, &to, &scratch)? {
-                return Ok(false);
+                return Ok(None);
             }
             if item.executable {
                 files::make_executable(&to)?;
             }
         }
-        Ok(true)
+        Ok(Some(changed))
     }
 
     fn run(&self, program: &str, args: Vec<String>, cwd: &Path) -> Result<Done> {
@@ -284,26 +376,38 @@ impl<'a> Fetcher<'a> {
 }
 
 impl Packed {
+    /// Adds a link that leads from its own folder to `to`.
+    fn link(&mut self, path: String, to: &str) -> Result<()> {
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let to = inside(dir, to).map_err(|e| Error(format!("the link {path}: {e}")))?;
+        self.links.insert(path, to);
+        Ok(())
+    }
+
     /// Leaves out the one folder that everything is in, as archives of releases have it.
-    fn without_top_folder(self) -> Packed {
+    fn without_top_folder(self) -> Result<Packed> {
         let paths = || self.files.keys().chain(self.links.keys());
         let top = paths().next().and_then(|p| p.split_once('/')).map(|(top, _)| format!("{top}/"));
-        let Some(top) = top.filter(|top| paths().all(|p| p.starts_with(top.as_str()))) else { return self };
-        fn cut<T>(map: BTreeMap<String, T>, top: &str) -> BTreeMap<String, T> {
-            map.into_iter().map(|(path, value)| (path[top.len()..].to_string(), value)).collect()
+        let Some(top) = top.filter(|top| paths().all(|p| p.starts_with(top.as_str()))) else { return Ok(self) };
+        let files = self.files.into_iter().map(|(path, item)| (path[top.len()..].to_string(), item)).collect();
+        let mut links = BTreeMap::new();
+        for (path, to) in self.links {
+            let path = path[top.len()..].to_string();
+            let to = match to.strip_prefix(&top) {
+                Some(to) => to.to_string(),
+                None if top.strip_suffix('/') == Some(&to) => ".".into(),
+                None => fail!("the link {path}: `{to}` is outside of the dependency"),
+            };
+            links.insert(path, to);
         }
-        Packed { files: cut(self.files, &top), links: cut(self.links, &top) }
+        Ok(Packed { files, links })
     }
 
     /// Puts copies in the place of links, since not every system has those. One that leads nowhere is left out.
     fn resolve(self) -> Result<Tree> {
-        let mut links = BTreeMap::new();
-        for (path, to) in self.links {
-            let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
-            let to = inside(dir, &to).map_err(|e| Error(format!("the link {path}: {e}")))?;
-            links.insert(path, to);
-        }
+        let links = self.links;
         let mut tree = self.files;
+        let most = tree.len() + MOST_COPIES;
         // A link may lead to another, or into a folder that is one. Each round goes one further.
         for _ in 0..40 {
             let before = tree.len();
@@ -320,6 +424,9 @@ impl Packed {
                 };
                 for (path, item) in copies {
                     tree.entry(path).or_insert(item);
+                }
+                if tree.len() > most {
+                    fail!("its links stand for more than {MOST_COPIES} files; do they lead into each other?");
                 }
             }
             if tree.len() == before {
@@ -340,23 +447,7 @@ fn inside(dir: &str, path: &str) -> Result<String> {
     }
 }
 
-/// `to` as a link at `path` would name it.
-fn up(path: &str, to: &str) -> String {
-    format!("{}{to}", "../".repeat(path.matches('/').count()))
-}
-
 fn said(done: &Done) -> String {
     let said = String::from_utf8_lossy(&done.stderr).trim().to_string();
     if said.is_empty() { done.status.clone() } else { said }
-}
-
-#[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o100 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable(_: &Path) -> bool {
-    false
 }

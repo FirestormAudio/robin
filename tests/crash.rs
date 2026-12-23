@@ -90,6 +90,17 @@ fn next_run_clears_a_dead_runs_scratch() {
 }
 
 #[test]
+fn a_run_that_goes_wrong_early_clears_scratch_too() {
+    let s = Space::small();
+    s.build(&["debug"]);
+    // As a process that no longer runs would have named it.
+    let left = s.root.join(".robin/tmp/1-1-0-5");
+    fs::create_dir_all(&left).unwrap();
+    assert_eq!(s.try_build(&["nonsense"]).status.code(), Some(2));
+    assert!(!left.exists());
+}
+
+#[test]
 fn live_runs_scratch_is_left_alone() {
     let s = Space::small();
     let alive = Cache::open(&s.cache).unwrap();

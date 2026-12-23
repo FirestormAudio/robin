@@ -144,7 +144,9 @@ fn test(args: &TestArgs) -> Outcome<bool> {
 fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
     let root = manifest::open(&args.directory).map_err(mistake)?;
     let cache = Cache::open(&cache_folder().map_err(mistake)?).map_err(failure)?;
-    let fetcher = Fetcher::new(&root, &cache);
+    // Here too, since a run may end before it builds anything.
+    cache.sweep(&root.join(".robin/tmp"));
+    let fetcher = Fetcher::new(&root, &cache, args.rehash);
     let (mut fetched, mut failed) = (false, false);
     let ws = manifest::load_with(&root, targets.as_ref(), &mut |name, what| {
         fetched = true;

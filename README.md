@@ -155,12 +155,14 @@ commit = "0123456789abcdef0123456789abcdef01234567"   # a full commit ID, not a 
 manifest = "deps/fmt.toml"                            # its robin.toml, if it has none of its own
 
 [fetch.zlib]
-url = "https://example.com/zlib.tar.gz"               # a .tar or .tar.gz archive
+url = "https://example.com/zlib.tar.gz"               # a .tar, .tar.gz, .tar.xz or .zip archive
 sha256 = "..."
 ```
 
 Its targets can then be used like your own, and `{fmt}` stands for its folder. Robin fetches a dependency only when a
-target you build may use it, and once for all checkouts. This needs `git` or `curl`. Git submodules are not fetched.
+target you build may use it, and once for all checkouts. This needs `git` or `curl`.
+For a repository with submodules, set `submodules = true`. If you change files in `.robin/fetch`, Robin puts them back
+and says so.
 
 ## Usage
 

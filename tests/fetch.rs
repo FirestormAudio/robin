@@ -158,16 +158,109 @@ fn edited_copy_is_restored() {
     assert!(!s.root.join(".robin/fetch/dep/src/more.cpp").exists());
 }
 
+#[test]
+fn putting_edits_back_is_said() {
+    let (s, dir) = from_git();
+    let build = |args: &[&str]| {
+        let out = s.try_build(args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stderr(&out)
+    };
+    assert!(!build(&["debug"]).contains("changed"));
+    s.edit(".robin/fetch/dep/src/dep.cpp", "7", "8");
+    let said = build(&["debug"]);
+    assert!(said.contains(".robin/fetch/dep/src/dep.cpp") && said.contains("changed"), "{said}");
+    assert!(!build(&["debug"]).contains("changed"));
+    // Another version changes the files too, and that was asked for.
+    let old = run("git", &["rev-parse", "HEAD"], &dir);
+    write(&dir, &[("src/dep.cpp", "#include \"dep.h\"\nint dep() { return 9; }\n")]);
+    run("git", &["commit", "-q", "-a", "-m", "two"], &dir);
+    s.edit("robin.toml", &old, &run("git", &["rev-parse", "HEAD"], &dir));
+    assert!(!build(&["debug"]).contains("changed"));
+}
+
+#[test]
+fn rehash_reads_fetched_files_again() {
+    let (s, _) = from_git();
+    s.build(&["debug"]);
+    // Until then, files are too new for their timestamps to be trusted.
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    s.build(&["debug"]);
+    let state = s.read(".robin/hashes.json");
+    let at = state.find("fetch/dep/src/dep.cpp").expect("it is remembered");
+    let at = at + state[at..].find("\"hash\":\"").unwrap() + 8;
+    let wrong = format!("{}{}{}", &state[..at], "0".repeat(64), &state[at + 64..]);
+    s.put(".robin/hashes.json", &wrong);
+    let said = stderr(&s.try_build(&["debug", "--rehash"]));
+    assert!(!said.contains("changed"), "{said}");
+    s.put(".robin/hashes.json", &wrong);
+    let said = stderr(&s.try_build(&["debug"]));
+    assert!(said.contains("changed"), "{said}");
+}
+
+/// Git for Windows checks links out as files that hold where they lead.
+#[test]
+fn links_in_a_repository_are_followed() {
+    let s = Space::small();
+    let (dir, _) = repository(&s);
+    std::fs::rename(dir.join("src"), dir.join("real")).unwrap();
+    write(&dir, &[("to", "real")]);
+    let blob = run("git", &["hash-object", "-w", "to"], &dir);
+    std::fs::remove_file(dir.join("to")).unwrap();
+    run("git", &["add", "-A"], &dir);
+    run("git", &["update-index", "--add", "--cacheinfo", &format!("120000,{blob},src")], &dir);
+    run("git", &["commit", "-q", "-m", "link"], &dir);
+    user(&s, &git(&dir, &run("git", &["rev-parse", "HEAD"], &dir)));
+    s.build(&["debug"]);
+    assert_eq!(s.read(".robin/fetch/dep/src/dep.cpp"), LIBRARY[1].1);
+}
+
+#[test]
+fn submodules_are_fetched_if_asked_for() {
+    let s = Space::small();
+    let (inner, _) = repository(&s);
+    let outer = s.dir.path().join("outer.git");
+    write(&outer, &[("readme", "x\n")]);
+    run("git", &["init", "-q", "-b", "main"], &outer);
+    // A path beside its own, as is usual on servers.
+    let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q", "--name", "inner"];
+    run("git", &[&add[..], &[&inner.display().to_string(), "inner"]].concat(), &outer);
+    run("git", &["config", "-f", ".gitmodules", "submodule.inner.url", "../dep.git"], &outer);
+    run("git", &["add", "-A"], &outer);
+    run("git", &["commit", "-q", "-m", "one"], &outer);
+    let commit = run("git", &["rev-parse", "HEAD"], &outer);
+    user(&s, &format!("{}\nsubmodules = true", git(&outer, &commit)));
+    s.put("deps/dep.toml", &MANIFEST.replace("src/", "inner/src/").replace("\"include\"", "\"inner/include\""));
+    // Git asks for this before it follows a submodule to this disk.
+    let build = || s.command(&["debug"]).env("GIT_ALLOW_PROTOCOL", "file").output().unwrap();
+    let out = build();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(s.read(".robin/fetch/dep/inner/src/dep.cpp"), LIBRARY[1].1);
+    assert!(!s.root.join(".robin/fetch/dep/inner/.git").exists());
+    // Without the setting, its folder is empty.
+    s.edit("robin.toml", "submodules = true", "submodules = false");
+    assert!(!build().status.success());
+}
+
 /// One file of an archive: its name as it is in there, and its contents, or what it links to.
 enum Entry<'a> {
     File(&'a str, &'a str),
     Link(&'a str, &'a str),
+    /// The same as another file of the archive.
+    Hard(&'a str, &'a str),
 }
 
 fn archive(entries: &[Entry]) -> Vec<u8> {
-    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    use std::io::Write;
+    let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    out.write_all(&tarred(entries)).unwrap();
+    out.finish().unwrap()
+}
+
+fn tarred(entries: &[Entry]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
     for entry in entries {
-        let (Entry::File(name, text) | Entry::Link(name, text)) = entry;
+        let (Entry::File(name, text) | Entry::Link(name, text) | Entry::Hard(name, text)) = entry;
         let mut header = tar::Header::new_gnu();
         // The crate itself refuses to write some of these names.
         header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
@@ -178,8 +271,9 @@ fn archive(entries: &[Entry]) -> Vec<u8> {
                 header.set_cksum();
                 tar.append(&header, text.as_bytes()).unwrap();
             }
-            Entry::Link(..) => {
-                header.set_entry_type(tar::EntryType::Symlink);
+            Entry::Link(..) | Entry::Hard(..) => {
+                let hard = matches!(entry, Entry::Hard(..));
+                header.set_entry_type(if hard { tar::EntryType::Link } else { tar::EntryType::Symlink });
                 header.set_size(0);
                 header.set_link_name(text).unwrap();
                 header.set_cksum();
@@ -187,7 +281,7 @@ fn archive(entries: &[Entry]) -> Vec<u8> {
             }
         }
     }
-    tar.into_inner().unwrap().finish().unwrap()
+    tar.into_inner().unwrap()
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -196,11 +290,14 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 fn from_archive(entries: &[Entry]) -> Space {
+    from_bytes(&archive(entries))
+}
+
+fn from_bytes(bytes: &[u8]) -> Space {
     let s = Space::small();
-    let bytes = archive(entries);
     let file = s.dir.path().join("dep.tar.gz");
-    std::fs::write(&file, &bytes).unwrap();
-    user(&s, &format!("url = \"{}\"\nsha256 = \"{}\"", url(&file), sha256(&bytes)));
+    std::fs::write(&file, bytes).unwrap();
+    user(&s, &format!("url = \"{}\"\nsha256 = \"{}\"", url(&file), sha256(bytes)));
     s
 }
 
@@ -221,6 +318,63 @@ fn good() -> Vec<Entry<'static>> {
 fn builds_from_an_archive() {
     let s = from_archive(&good());
     assert_eq!(s.build(&["debug:dep"]).list(), ["archive dep", "compile .robin/fetch/dep/src/dep.cpp"]);
+}
+
+#[test]
+fn builds_from_other_kinds_of_archives() {
+    use std::io::Write;
+    let mut xz = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+    xz.write_all(&tarred(&good())).unwrap();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.add_directory("dep-1.0/include", options).unwrap();
+    for entry in good() {
+        match entry {
+            Entry::File(name, text) => {
+                zip.start_file(name, options.unix_permissions(0o755)).unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            Entry::Link(name, to) | Entry::Hard(name, to) => zip.add_symlink(name, to, options).unwrap(),
+        }
+    }
+    for bytes in [xz.finish().unwrap(), zip.finish().unwrap().into_inner()] {
+        let s = from_bytes(&bytes);
+        assert_eq!(s.build(&["debug:dep"]).list(), ["archive dep", "compile .robin/fetch/dep/src/dep.cpp"]);
+    }
+}
+
+#[test]
+fn hard_links_are_copies() {
+    let mut entries = good();
+    entries.push(Entry::Hard("dep-1.0/include/more/same.h", "dep-1.0/include/dep.h"));
+    let s = from_archive(&entries);
+    s.build(&["debug:dep"]);
+    assert_eq!(s.read(".robin/fetch/dep/include/more/same.h"), LIBRARY[0].1);
+}
+
+/// Folders that link to each other can stand for far more files than there are.
+#[test]
+fn links_that_multiply_without_end_are_refused() {
+    let names: Vec<String> = (0..8).map(|n| format!("dep-1.0/loop/{n}")).collect();
+    let files: Vec<String> = names.iter().map(|name| format!("{name}/file")).collect();
+    let links: Vec<(String, String)> =
+        names.iter().flat_map(|name| (0..8).map(move |to| (format!("{name}/to{to}"), format!("../{to}")))).collect();
+    let mut entries = good();
+    entries.extend(files.iter().map(|name| Entry::File(name, "x")));
+    entries.extend(links.iter().map(|(name, to)| Entry::Link(name, to)));
+    let s = from_archive(&entries);
+    let begun = std::time::Instant::now();
+    let mut command = s.command(&["debug"]);
+    let mut robin = command.stderr(std::process::Stdio::piped()).spawn().unwrap();
+    while robin.try_wait().unwrap().is_none() {
+        if begun.elapsed().as_secs() > 20 {
+            robin.kill().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = robin.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("links"), "{}", stderr(&out));
 }
 
 #[test]

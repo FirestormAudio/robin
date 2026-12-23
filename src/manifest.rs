@@ -149,7 +149,10 @@ pub struct Fetch {
     /// A repository, and which commit of it.
     pub git: Option<String>,
     pub commit: Option<String>,
-    /// A .tar or .tar.gz archive, and its hash.
+    /// Whether to get the repository's submodules too.
+    #[serde(default)]
+    pub submodules: bool,
+    /// An archive, and its hash.
     pub url: Option<String>,
     pub sha256: Option<String>,
     /// A file in the workspace that stands for the robin.toml it does not have.
@@ -771,6 +774,7 @@ impl Fetch {
             (Some(_), Some(commit), None, None) => {
                 fail!("`{commit}` is not a full commit ID; the names of branches and tags can move")
             }
+            (None, None, Some(_), Some(_)) if self.submodules => fail!("an archive has no `submodules`"),
             (None, None, Some(_), Some(hash)) if hex(hash, &[64]) => Ok(()),
             (None, None, Some(_), Some(hash)) => fail!("`{hash}` is not a SHA-256 hash, which has 64 hex digits"),
             _ => fail!("it needs either `git` and `commit`, or `url` and `sha256`"),
