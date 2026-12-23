@@ -4,8 +4,6 @@ A rule is a kind of target that a workspace defines itself. It is a function, wr
 [Starlark](https://github.com/bazelbuild/starlark/blob/master/spec.md), that turns the attributes in a `robin.toml` into
 generated files, libraries, executables, commands and tests.
 
-**This interface may still change.** A new version of Robin may need changes to your rules.
-
 ## An example
 
 This rule makes one program out of a folder of checks, and one test for each of them:
