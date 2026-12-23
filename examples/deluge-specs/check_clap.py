@@ -2,6 +2,7 @@
 
 Usage: check_clap.py <deluge checkout> <scratch folder> [--robin <program>] [--toolchain <folder>]
                      [--commit <name>] [--plain-clang] [--cmake <build folder>]
+                     [--cache <folder>]
 """
 
 import argparse
@@ -58,25 +59,33 @@ def main():
     parser.add_argument("--commit", default="HEAD", help="the Deluge commit to build")
     parser.add_argument("--plain-clang", action="store_true", help="for a Clang with the bug that the README describes")
     parser.add_argument("--cmake", type=Path, help="compare the flags with this build, which need only be configured")
+    parser.add_argument("--cache", type=Path, help=check.CACHE_HELP)
     options = parser.parse_args()
     scratch = options.scratch.resolve() / "robin-deluge-clap"
     shutil.rmtree(scratch, ignore_errors=True)
     root = scratch / "checkout"
     stage(options.deluge.resolve(), root, options.toolchain, options.commit, options.plain_clang)
 
-    # The flags are those of the commands that ran, so the cache starts empty.
-    command = [str(options.robin.resolve()), "build", *(f"clap:{name}" for name in PLUGINS), "-C", str(root), "-v"]
-    environment = {**os.environ, "ROBIN_CACHE": str(scratch / "cache")}
-    done = subprocess.run(command, env=environment, capture_output=True, text=True, errors="replace")
+    environment = {**os.environ, "ROBIN_CACHE": str((options.cache or scratch / "cache").resolve())}
+
+    def robin(*args):
+        command = [str(options.robin.resolve()), *args, "-C", str(root)]
+        return subprocess.run(command, env=environment, capture_output=True, text=True, errors="replace")
+
+    done = robin("build", *(f"clap:{name}" for name in PLUGINS), "-v")
     need(done.returncode == 0, f"robin build:\n{(done.stdout + done.stderr)[-8000:]}")
     if options.cmake:
         build = options.cmake.resolve()
         home = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$", (build / "CMakeCache.txt").read_text(), re.MULTILINE)
         tree = Path(home[1]).parents[1]
-        ours, theirs = check.robin_commands(root, done.stdout + done.stderr), check.cmake_commands(tree, build, UNUSED)
+        theirs = check.cmake_commands(tree, build, UNUSED)
+        if options.cache:
+            ours, theirs = check.queried_commands(root, "clap", PLUGINS, robin), check.without_batches(theirs)
+        else:
+            ours = check.robin_commands(root, done.stdout + done.stderr)
         # CMake's has more libraries than the plugins need.
         need(ours.keys() <= theirs.keys(), f"only Robin compiles {sorted(ours.keys() - theirs.keys())}")
-        check.compare_flags(ours, {source: theirs[source] for source in ours}, ["For the plugins"])
+        check.compare_flags(ours, {s: theirs[s] for s in ours}, ["For the plugins"], bool(options.cache))
     for name in PLUGINS:
         count = plugins_in(root / ".robin/out/clap" / f"{name}.clap")
         need(count > 0, f"{name}.clap offers no plugins")

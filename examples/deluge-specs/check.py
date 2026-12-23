@@ -33,6 +33,7 @@ DEVICE = "For the device's processor"
 UNTESTED = ("schema_lock",) if ARM else ("schema_lock", "StarfieldPreview", "RainfallPreview")
 # These fail with Clang 23.1.7, as the README says.
 FAIL_WITH_PLAIN_CLANG = {"low_pass_ladder_spec", "send_and_volume_kernel_spec", "shelf_pair_spec"}
+CACHE_HELP = "keep Robin's cache in this folder; the flags are then compared without what is batched"
 # The libraries that CMake describes and none of these tests links. The first is for Cargo's tests.
 UNUSED = ["region_fill_differential_cc"]
 if ARM:
@@ -121,6 +122,37 @@ def robin_commands(root, said):
     return found
 
 
+def queried_commands(root, build, targets, run):
+    """As `robin_commands`, but from `robin query`, which knows the flags of what is in the cache too.
+
+    It names each source by itself, whatever batch it is in.
+    """
+    done = run("query", build, *targets)
+    need(done.returncode == 0, f"robin query:\n{done.stderr[-8000:]}")
+    found = collections.defaultdict(set)
+    for target in json.loads(done.stdout)["targets"].values():
+        for source in target["sources"]:
+            found[unit(root, source["path"], robin_name)].add(frozenset(BASE.flags_of(source["flags"], robin_name)))
+    return found
+
+
+def tested(robin):
+    """The targets that the tests run or name in their arguments, and `UNTESTED`."""
+    about = json.loads(robin("query", BUILD, apart=True).stdout)
+    words = [word for test in about["tests"].values() for word in (test["run"], *test["args"])]
+    named = {name for word in words for name in (word, *re.findall(r"{([\w-]+)}", word))}
+    return sorted(named & about["targets"].keys() | set(UNTESTED))
+
+
+def without_batches(commands):
+    """`commands`, with each batch's sources by themselves."""
+    found = collections.defaultdict(set)
+    for name, flags in commands.items():
+        for source in name.removeprefix("batch of ").split() if name.startswith("batch of ") else [name]:
+            found[source] |= flags
+    return found
+
+
 def compare_generated(root, tree, build):
     """Flags do not tell what is in a generated file. The programs' lists of specs are part of the sources' names."""
     pairs = {
@@ -148,7 +180,10 @@ def allowed(headings):
     return {who: [flag for table in tables for flag, w in table if w == who] for who in ("Robin", "CMake")}, needed
 
 
-def compare_flags(ours, theirs, headings):
+def compare_flags(ours, theirs, headings, queried=False):
+    """`queried`: whether `ours` are those of `robin query`, which do not tell what is batched or is about modules."""
+    if queried:
+        theirs = without_batches(theirs)
     need(set(ours) == set(theirs), f"only one compiles {sorted(set(ours) ^ set(theirs))}")
     only, needed = allowed(headings)
     used, unknown = set(), collections.defaultdict(list)
@@ -174,7 +209,7 @@ def compare_flags(ours, theirs, headings):
                     unknown[who, flag].append(source)
     lines = [f"  only {who} passes `{flag}`: {len(of)} times, as for {of[0]}" for (who, flag), of in unknown.items()]
     need(not unknown, "differences that the README does not list:\n" + "\n".join(sorted(lines)))
-    stale = needed - used
+    stale = set() if queried else needed - used
     need(not stale, f"the README lists differences that are none: {sorted(stale)}")
     batches = sum(source.startswith("batch") for source in ours)
     print(f"{len(ours)} sources, {batches} of them batches, have CMake's flags, but for the README's {len(used)}")
@@ -234,11 +269,8 @@ def main():
     parser.add_argument("--no-cmake", action="store_true", help="only build and run the tests")
     parser.add_argument("--flags-only", action="store_true", help="CMake's build is only configured: compare no output")
     parser.add_argument("--plain-clang", action="store_true", help="for a Clang with the bug that the README describes")
-    parser.add_argument("--cache", type=Path, help="keep Robin's cache in this folder; only with --no-cmake")
+    parser.add_argument("--cache", type=Path, help=CACHE_HELP)
     options = parser.parse_args()
-    # The flags are those of the commands that ran.
-    if options.cache and not options.no_cmake:
-        parser.error("--cache needs --no-cmake")
     cache = options.cache.resolve() if options.cache else options.scratch.resolve() / "robin-deluge-specs/cache"
     scratch = options.scratch.resolve() / "robin-deluge-specs"
     shutil.rmtree(scratch, ignore_errors=True)
@@ -294,8 +326,12 @@ def main():
         build = (options.cmake or options.deluge / ("build/test-arm" if ARM else "build/test-host")).resolve()
         home = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$", (build / "CMakeCache.txt").read_text(), re.MULTILINE)
         tree = Path(home[1]).parents[2]
-        commands = robin_commands(root, done.stdout + rest.stdout)
-        compare_flags(commands, cmake_commands(tree, build, UNUSED), [DEVICE] if ARM else [])
+        if options.cache:
+            commands = queried_commands(root, BUILD, tested(robin), lambda *a: robin(*a, apart=True))
+        else:
+            commands = robin_commands(root, done.stdout + rest.stdout)
+        headings = [DEVICE] if ARM else []
+        compare_flags(commands, cmake_commands(tree, build, UNUSED), headings, queried=bool(options.cache))
         compare_generated(root, tree, build)
         theirs = cmake_tests(build, options.flags_only)
         # Where two programs have a spec of one name, CMake has two tests of that name.
