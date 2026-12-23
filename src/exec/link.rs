@@ -13,15 +13,24 @@ impl Runner<'_> {
         let name = &node.subject;
         let (linker, linker_id) = plan.linker.as_ref().expect("found if anything is linked");
         // Named by their contents, so that no other build changes them, and the same in every checkout.
-        let mut objects = Vec::new();
-        for input in inputs {
+        let program = plan.resolved.library(name);
+        let is_whole = |library: &str| {
+            let original = plan.resolved.library(library).variant_of.as_deref();
+            program.whole.iter().any(|whole| whole == library || Some(whole.as_str()) == original)
+        };
+        let (mut objects, mut listed) = (Vec::new(), Vec::new());
+        for (input, from) in inputs.iter().zip(&node.deps) {
             let (blob, ending) = match (input.archive, input.object) {
                 (Some(archive), _) => (archive, "a"),
                 (None, object) => (object.expect("a link's inputs are objects and archives"), "o"),
             };
-            objects.push((blob, format!(".robin/link/{blob}.{ending}")));
+            let path = format!(".robin/link/{blob}.{ending}");
+            match input.archive {
+                Some(_) if is_whole(&plan.nodes[*from].library) => listed.extend(whole(&path)),
+                _ => listed.push(path.clone()),
+            }
+            objects.push((blob, path));
         }
-        let program = plan.resolved.library(name);
         let parts: Vec<_> = std::iter::once(program).chain(plan.resolved.linked(name)).collect();
 
         let mut args = plan.toolchain.base_flags.clone();
@@ -31,7 +40,7 @@ impl Runner<'_> {
         args.extend(plan.resolved.link_flags.iter().cloned());
         args.extend(parts.iter().flat_map(|p| &p.link_flags).cloned());
         let flags = args.clone();
-        args.extend(objects.iter().map(|(_, path)| path.clone()));
+        args.extend(listed);
         args.extend(parts.iter().flat_map(|p| &p.system_libs).map(|l| format!("-l{l}")));
 
         let mut key = Key::new("link 1");
@@ -160,6 +169,14 @@ impl Runner<'_> {
         }
         files::make_executable(&root.join(path))
     }
+}
+
+/// The arguments that link every object of the archive at `path`.
+fn whole(path: &str) -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        return vec![format!("-Wl,-force_load,{path}")];
+    }
+    vec!["-Wl,--whole-archive".into(), path.into(), "-Wl,--no-whole-archive".into()]
 }
 
 /// The files Apple's linker says it read. Each record is a byte that tells its kind, a path and a zero.

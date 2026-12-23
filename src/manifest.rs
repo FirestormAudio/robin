@@ -253,6 +253,8 @@ pub struct Settings {
     pub compile_deps: Vec<String>,
     /// Libraries it needs when linking only.
     pub link_deps: Vec<String>,
+    /// For executables: libraries of which it gets every object, also those that nothing calls.
+    pub link_whole: Vec<String>,
     /// Given to the link of every executable that this is part of.
     pub link_flags: Vec<String>,
     /// Libraries of the system's, without the `lib` and the ending.
@@ -522,6 +524,9 @@ pub fn load_with(
                 return Err(place.error(format!("`{field}` means nothing here")));
             }
             check_variant(block)?;
+            if library.kind != Kind::Executable && !block.link_whole.is_empty() {
+                return Err(place.error("`link_whole` is for executables"));
+            }
         }
         if settings.when.iter().any(|(_, s)| s.variant_of.is_some()) {
             return Err(place.error("`variant_of` cannot appear inside `when`"));
@@ -610,7 +615,7 @@ struct Mentions<'a> {
 impl<'a> Mentions<'a> {
     fn settings(&mut self, s: &'a Settings) {
         self.presets.extend(s.use_.iter().map(|t| t.as_str()));
-        for deps in [&s.deps, &s.private_deps, &s.compile_deps, &s.link_deps] {
+        for deps in [&s.deps, &s.private_deps, &s.compile_deps, &s.link_deps, &s.link_whole] {
             self.deps.extend(deps.iter().map(|t| t.as_str()));
         }
         self.deps.extend(s.variant_of.as_deref());
@@ -1122,7 +1127,7 @@ impl Workspace {
             }
             for block in std::iter::once(settings).chain(settings.when.iter().map(|(_, s)| s)) {
                 let deps = block.deps.iter().chain(&block.private_deps);
-                for dep in deps.chain(&block.compile_deps).chain(&block.link_deps) {
+                for dep in deps.chain(&block.compile_deps).chain(&block.link_deps).chain(&block.link_whole) {
                     known(&self.libraries, "library", dep, file, &what)?;
                     if self.libraries[dep].kind == Kind::Executable {
                         fail!("{file}: {what}: `{dep}` is an executable, which nothing can depend on");

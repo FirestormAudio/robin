@@ -150,6 +150,17 @@ It has the sources, dependencies and public settings of `filters`, and can add `
 `defines` and `optimize`. A program that lists it, or gets it through a library, is linked with it in place of `filters`
 everywhere. Other programs keep the original.
 
+## Linking a library whole
+
+A program gets only those objects of a library that something in it calls. `link_whole` gives it every object, for
+libraries whose parts register themselves when the program starts:
+
+```toml
+[executable.synth]
+sources = ["main.cpp"]
+link_whole = ["effects"]
+```
+
 ## Rust
 
 Robin runs Cargo for the Rust parts of a program. The package must be a static library:

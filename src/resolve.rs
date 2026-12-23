@@ -58,6 +58,8 @@ pub struct Library {
     pub file: String,
     /// The libraries it lists itself that an executable must link along with it.
     pub links: Vec<String>,
+    /// Those of them of which it gets every object.
+    pub whole: Vec<String>,
     /// The include folders it names itself, for its own sources or for others.
     pub include_dirs: Vec<String>,
     pub link_flags: Vec<String>,
@@ -403,6 +405,7 @@ impl<'a> Active<'a> {
             visible,
             file: library.file.clone(),
             links: links.into_iter().map(String::from).collect(),
+            whole: blocks.iter().flat_map(|b| &b.link_whole).cloned().collect(),
             variant_of: library.settings.variant_of.clone(),
             include_dirs: [
                 list(|b| &b.include_dirs)?,
@@ -463,7 +466,7 @@ impl<'a> Active<'a> {
     fn links(&self, name: &str) -> Result<Vec<&'a str>> {
         let mut found: Vec<&str> = Vec::new();
         for block in self.target_blocks(name)? {
-            for dep in block.deps.iter().chain(&block.private_deps).chain(&block.link_deps) {
+            for dep in block.deps.iter().chain(&block.private_deps).chain(&block.link_deps).chain(&block.link_whole) {
                 if !found.contains(&dep.as_str()) {
                     found.push(dep);
                 }
