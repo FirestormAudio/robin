@@ -75,9 +75,9 @@ fn scratch(s: &Space) -> Vec<String> {
 
 #[test]
 fn next_run_clears_a_dead_runs_scratch() {
-    // Not every kill lands inside an action.
-    let killed = || Some(Space::small()).filter(|s| kill_at(s, 12, Duration::ZERO) && !scratch(s).is_empty());
-    let s = (0..50).find_map(|_| killed()).expect("no kill interrupted an action");
+    // Not every kill lands inside an action, and at some amounts of work none can: nothing runs between two builds.
+    let killed = |amount| Some(Space::small()).filter(|s| kill_at(s, amount, Duration::ZERO) && !scratch(s).is_empty());
+    let s = (8..24).cycle().take(48).find_map(killed).expect("no kill interrupted an action");
     s.build(&["debug"]);
     // A Mac cannot tie compilers to Robin, so a killed run's go on for a while, and may write as the next run tidies.
     let mut tries = if cfg!(target_os = "macos") { 40 } else { 0 };

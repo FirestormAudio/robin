@@ -113,7 +113,7 @@ fn files_that_inline_assembly_reads_count() {
             "a.cpp",
             "#include \"table.h\"\nasm(\".data\\n\" /* here */ \"a_data: .incbin \\\"low/a.bin\\\"\\n\");\nint a;\n",
         ),
-        ("b.c", "__asm__(\".data; b_data: .incbin \\\"b.bin\\\"\");\nint b;\n"),
+        ("b.c", "__asm__(\".data\\nb_data: .incbin \\\"b.bin\\\"\");\nint b;\n"),
         ("c.cpp", "// asm: .incbin \"low/a.bin\"\nint c;\n"),
     ]);
     s.edit("low/robin.toml", "defines", "include_dirs = [\"parts\"]\ndefines");
