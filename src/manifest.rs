@@ -218,6 +218,15 @@ pub enum Kind {
     Executable,
     /// A static library that Cargo builds.
     Cargo,
+    /// A list of what another linker has to link.
+    LinkList,
+}
+
+impl Kind {
+    /// Whether it brings libraries together, and so is nothing for others to depend on.
+    pub fn is_linked(self) -> bool {
+        matches!(self, Kind::Executable | Kind::LinkList)
+    }
 }
 
 pub struct Library {
@@ -327,6 +336,7 @@ struct RootFile {
     library: Map<Settings>,
     executable: Map<Settings>,
     cargo: Map<Settings>,
+    link_list: Map<Settings>,
     test: Map<Test>,
 }
 
@@ -337,6 +347,7 @@ struct NestedFile {
     library: Map<Settings>,
     executable: Map<Settings>,
     cargo: Map<Settings>,
+    link_list: Map<Settings>,
     test: Map<Test>,
 }
 
@@ -344,7 +355,7 @@ const NAME: &str = "robin.toml";
 const NO_VARIANT: &str = "`variant_of` is for libraries";
 const UNSUPPORTED: &str = "plugin";
 /// The fields of `NestedFile`, and those a `RootFile` has besides.
-const NESTED: [&str; 5] = ["command", "library", "executable", "cargo", "test"];
+const NESTED: [&str; 6] = ["command", "library", "executable", "cargo", "link_list", "test"];
 const ROOT: [&str; 9] = ["toolchain", "platform", "profile", "preset", "option", "build", "tool", "fetch", "rules"];
 
 /// Loads the workspace at `root`, without any dependencies it would fetch.
@@ -438,8 +449,9 @@ pub fn load_with(
     let mut tests: Map<Test> = BTreeMap::new();
     for manifest in manifests {
         let Manifest { dir, file, text, targets, tree, from } = manifest;
-        let NestedFile { command, library, executable, cargo, test } = targets;
-        for name in command.keys().chain(library.keys()).chain(executable.keys()).chain(cargo.keys()) {
+        let NestedFile { command, library, executable, cargo, link_list, test } = targets;
+        let names = command.keys().chain(library.keys()).chain(executable.keys()).chain(cargo.keys());
+        for name in names.chain(link_list.keys()) {
             if let Some(other) = owners.insert(name.clone(), file.clone()) {
                 fail!("target `{name}` is declared in both {other} and {file}");
             }
@@ -449,7 +461,13 @@ pub fn load_with(
             command.inputs = trees[tree].expand(&dir, &command.inputs).map_err(at)?;
             commands.insert(name, command);
         }
-        for (kind, targets) in [(Kind::Library, library), (Kind::Executable, executable), (Kind::Cargo, cargo)] {
+        let kinds = [
+            (Kind::Library, library),
+            (Kind::Executable, executable),
+            (Kind::Cargo, cargo),
+            (Kind::LinkList, link_list),
+        ];
+        for (kind, targets) in kinds {
             for (name, settings) in targets {
                 let library = Library { kind, dir: dir.clone(), file: file.clone(), fetched: from.is_some(), settings };
                 libraries.insert(name, (library, tree));
@@ -527,7 +545,7 @@ pub fn load_with(
             text: texts.get(&library.file),
         };
         let is_variant = library.settings.variant_of.is_some();
-        if is_variant && library.kind == Kind::Executable {
+        if is_variant && library.kind.is_linked() {
             return Err(place.error(NO_VARIANT));
         }
         let check_variant = |block: &Settings| match block.fixed().filter(|_| is_variant) {
@@ -542,7 +560,7 @@ pub fn load_with(
                 return Err(place.error(format!("`{field}` means nothing here")));
             }
             check_variant(block)?;
-            if library.kind != Kind::Executable && !block.link_whole.is_empty() {
+            if !library.kind.is_linked() && !block.link_whole.is_empty() {
                 return Err(place.error("`link_whole` is for executables"));
             }
         }
@@ -688,7 +706,11 @@ impl Settings {
             ("files", !self.files.is_empty()),
             ("variant_of", self.variant_of.is_some()),
         ];
-        let misplaced = if kind == Kind::Cargo { &sources[..] } else { &cargo[..] };
+        let misplaced = match kind {
+            Kind::Library | Kind::Executable => &cargo[..],
+            Kind::Cargo => &sources[..],
+            Kind::LinkList => &[&sources[..], &cargo[..]].concat(),
+        };
         misplaced.iter().find(|(_, given)| *given).map(|(name, _)| *name)
     }
 }
@@ -800,6 +822,7 @@ impl RootFile {
             library: std::mem::take(&mut self.library),
             executable: std::mem::take(&mut self.executable),
             cargo: std::mem::take(&mut self.cargo),
+            link_list: std::mem::take(&mut self.link_list),
             test: std::mem::take(&mut self.test),
         }
     }
@@ -815,8 +838,8 @@ impl RootFile {
         let mut targets: BTreeMap<&str, (&Manifest, &Settings)> = BTreeMap::new();
         let mut commands: BTreeMap<&str, (&Manifest, &Command)> = BTreeMap::new();
         for manifest in manifests.iter().chain(described.values()) {
-            let own =
-                manifest.targets.library.iter().chain(&manifest.targets.executable).chain(&manifest.targets.cargo);
+            let NestedFile { library, executable, cargo, link_list, .. } = &manifest.targets;
+            let own = library.iter().chain(executable).chain(cargo).chain(link_list);
             targets.extend(own.map(|(name, settings)| (name.as_str(), (manifest, settings))));
             commands.extend(manifest.targets.command.iter().map(|(name, c)| (name.as_str(), (manifest, c))));
         }
@@ -979,6 +1002,7 @@ impl std::fmt::Display for Kind {
             Kind::Library => "library",
             Kind::Executable => "executable",
             Kind::Cargo => "cargo target",
+            Kind::LinkList => "link list",
         })
     }
 }
@@ -1106,6 +1130,7 @@ impl Workspace {
         for (name, library) in &self.libraries {
             let file = match library.kind {
                 Kind::Executable => format!("{name}{}", std::env::consts::EXE_SUFFIX),
+                Kind::LinkList => format!("{name}.link.json"),
                 _ => format!("lib{name}.a"),
             };
             outputs.insert(file, format!("the output of {} `{name}`", library.kind));
@@ -1162,8 +1187,10 @@ impl Workspace {
                 let deps = block.deps.iter().chain(&block.private_deps);
                 for dep in deps.chain(&block.compile_deps).chain(&block.link_deps).chain(&block.link_whole) {
                     known(&self.libraries, "library", dep, file, &what)?;
-                    if self.libraries[dep].kind == Kind::Executable {
-                        fail!("{file}: {what}: `{dep}` is an executable, which nothing can depend on");
+                    let kind = self.libraries[dep].kind;
+                    if kind.is_linked() {
+                        let article = if kind == Kind::Executable { "an" } else { "a" };
+                        fail!("{file}: {what}: `{dep}` is {article} {kind}, which nothing can depend on");
                     }
                 }
             }

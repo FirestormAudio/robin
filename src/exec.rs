@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 mod cargo;
 pub mod compdb;
 mod link;
+mod link_list;
 pub mod query;
 
 pub struct Options {
@@ -277,6 +278,7 @@ impl Runner<'_> {
             let turn = match node.action {
                 Action::Archive => self.archive(plan, node, &inputs)?,
                 Action::Link => self.link(plan, node, &inputs)?,
+                Action::List => self.link_list(plan, node, &inputs)?,
                 Action::Cargo => self.cargo(plan, node)?,
                 _ => self.compile(plan, node, &inputs)?,
             };
@@ -864,6 +866,11 @@ fn output_path(build: &str, file: &str) -> String {
 /// The file of a library's archive.
 fn archive_file(library: &str) -> String {
     format!("lib{library}.a")
+}
+
+/// The file of a link list.
+fn list_file(name: &str) -> String {
+    format!("{name}.link.json")
 }
 
 /// An archive member's name: the source's path, so that files with the same name can be told apart.

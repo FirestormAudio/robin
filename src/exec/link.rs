@@ -14,10 +14,6 @@ impl Runner<'_> {
         let (linker, linker_id) = plan.linker.as_ref().expect("found if anything is linked");
         // Named by their contents, so that no other build changes them, and the same in every checkout.
         let program = plan.resolved.library(name);
-        let is_whole = |library: &str| {
-            let original = plan.resolved.library(library).variant_of.as_deref();
-            program.whole.iter().any(|whole| whole == library || Some(whole.as_str()) == original)
-        };
         let (mut objects, mut listed) = (Vec::new(), Vec::new());
         for (input, from) in inputs.iter().zip(&node.deps) {
             let (blob, ending) = match (input.archive, input.object) {
@@ -26,7 +22,7 @@ impl Runner<'_> {
             };
             let path = format!(".robin/link/{blob}.{ending}");
             match input.archive {
-                Some(_) if is_whole(&plan.nodes[*from].library) => listed.extend(whole(&path)),
+                Some(_) if is_whole(plan, program, &plan.nodes[*from].library) => listed.extend(whole(&path)),
                 _ => listed.push(path.clone()),
             }
             objects.push((blob, path));
@@ -169,6 +165,12 @@ impl Runner<'_> {
         }
         files::make_executable(&root.join(path))
     }
+}
+
+/// Whether `program` gets every object of `library`, or of the original if that is a variant.
+pub(super) fn is_whole(plan: &Planned, program: &crate::resolve::Library, library: &str) -> bool {
+    let original = plan.resolved.library(library).variant_of.as_deref();
+    program.whole.iter().any(|whole| whole == library || Some(whole.as_str()) == original)
 }
 
 /// The arguments that link every object of the archive at `path`.

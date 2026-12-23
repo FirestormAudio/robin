@@ -26,6 +26,8 @@ pub enum Action {
     Cargo,
     /// An executable: its own objects, then its libraries, then the objects of `std`.
     Link,
+    /// A list of the same for another linker.
+    List,
 }
 
 #[derive(Debug)]
@@ -99,7 +101,7 @@ pub fn plan(
     if !wanted.is_empty() {
         is_wanted.retain(|name| wanted.iter().any(|w| w == name));
     }
-    let programs = is_wanted.iter().filter(|name| resolved.library(name).kind == Kind::Executable);
+    let programs = is_wanted.iter().filter(|name| resolved.library(name).kind.is_linked());
     let programs: Vec<&str> = programs.copied().collect();
     is_wanted.extend(programs.iter().flat_map(|name| resolved.linked(name)).map(|l| l.name.as_str()));
     let pool = reachable(resolved, wanted);
@@ -375,7 +377,7 @@ impl<'a> Planner<'a> {
                 Kind::Cargo => continue,
                 Kind::Library if deps.is_empty() => continue,
                 Kind::Library => Action::Archive,
-                Kind::Executable => {
+                Kind::Executable | Kind::LinkList => {
                     let linked = self.resolved.linked(&library.name);
                     deps.extend(linked.iter().filter_map(|l| archives.get(l.name.as_str())));
                     if linked.iter().any(|l| std_users.contains(l.name.as_str()))
@@ -383,7 +385,7 @@ impl<'a> Planner<'a> {
                     {
                         deps.extend(std.modules.iter().filter_map(|(_, unit)| object(unit)).map(|job| place[*job]));
                     }
-                    Action::Link
+                    if library.kind == Kind::Executable { Action::Link } else { Action::List }
                 }
             };
             archives.insert(&library.name, nodes.len());
@@ -530,6 +532,7 @@ mod tests {
                 Action::Bmi => format!("bmi {} {}", n.subject, n.flags.join(" ")),
                 Action::Archive => format!("archive {}", n.subject),
                 Action::Link => format!("link {}", n.subject),
+                Action::List => format!("list {}", n.subject),
                 Action::Cargo => format!("cargo {}", n.subject),
             })
             .collect();

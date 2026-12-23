@@ -138,15 +138,16 @@ impl Resolved {
         if self.libraries.iter().all(|l| l.variant_of.is_none()) {
             return Ok(());
         }
-        for program in self.libraries.iter().filter(|l| l.kind == Kind::Executable) {
+        for program in self.libraries.iter().filter(|l| l.kind.is_linked()) {
             let mut variants: BTreeMap<&str, &str> = BTreeMap::new();
             for name in self.needed(&program.name) {
                 if let Some(original) = &self.library(name).variant_of
                     && let Some(other) = variants.insert(original, name)
                 {
                     fail!(
-                        "{}: executable `{}` gets two variants of `{original}`, `{other}` and `{name}`",
+                        "{}: {} `{}` gets two variants of `{original}`, `{other}` and `{name}`",
                         program.file,
+                        program.kind,
                         program.name
                     );
                 }

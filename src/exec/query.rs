@@ -1,6 +1,6 @@
 //! Describes a build to other programs. `docs/query.md` has the format.
 use super::*;
-use crate::manifest::{Kind as TargetKind, Test};
+use crate::manifest::Test;
 
 /// Changes when a program that reads the document would have to.
 const VERSION: u32 = 1;
@@ -82,7 +82,7 @@ impl Runner<'_> {
         let is_wanted = |name: &str| request.targets.is_empty() || request.targets.iter().any(|t| t == name);
         let mut targets = BTreeMap::new();
         for library in resolved.libraries.iter().filter(|l| is_wanted(&l.name)) {
-            let is_program = library.kind == TargetKind::Executable;
+            let is_program = library.kind.is_linked();
             let linked = || resolved.linked(&library.name).into_iter().map(|l| l.name.clone()).collect();
             let target = Target {
                 kind: library.kind.to_string(),
@@ -107,6 +107,7 @@ impl Runner<'_> {
                     target.outputs.push(output_path(&plan.build, &archive_file(&node.subject)));
                 }
                 Action::Link => target.outputs.push(output_path(&plan.build, &node.subject)),
+                Action::List => target.outputs.push(output_path(&plan.build, &list_file(&node.subject))),
             }
         }
         targets.values_mut().for_each(|t| t.sources.sort_by(|a, b| a.path.cmp(&b.path)));

@@ -187,6 +187,19 @@ sources = ["neon/*.cpp"]
 A test is there wherever its program is, and can have an `only` of its own. Nothing that a build has may depend on a
 target that it does not have.
 
+## Linking with another linker
+
+If Robin builds the C++ code of a program that Cargo or another tool links, a link list says what that has to link:
+
+```toml
+[link_list.app]
+deps = ["engine", "ui"]
+```
+
+`robin build release:app` builds these libraries and all they need, and writes `.robin/out/release/app.link.json`, with
+the archives in their order. The file changes only if one of them does. [Link lists](docs/link-lists.md) describes it and
+has an example for Cargo.
+
 ## Linking a library whole
 
 A program gets only those objects of a library that something in it calls. `link_whole` gives it every object, for
