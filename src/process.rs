@@ -397,7 +397,7 @@ mod system {
                 unsafe { libc::killpg(pid, libc::SIGKILL) };
                 #[cfg(target_os = "macos")]
                 // SAFETY: these were just seen to run, and only a signal is sent.
-                started.into_iter().for_each(|pid| unsafe { drop(libc::kill(pid, libc::SIGKILL)) });
+                started.into_iter().for_each(|pid| _ = unsafe { libc::kill(pid, libc::SIGKILL) });
                 has_ended(pid, 0);
                 break;
             }

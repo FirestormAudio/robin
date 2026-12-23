@@ -6,6 +6,7 @@ use crate::process::{Cmd, Long, run};
 use crate::resolve::{expand, link};
 use crate::{Error, Result, fail};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Toolchain {
     /// What the compiler is, wherever it is installed.
@@ -251,20 +252,31 @@ fn make_link(at: &Path, target: &Path) -> Result<()> {
     let is_made = || std::fs::canonicalize(at).is_ok_and(|p| crate::manifest::plain(p) == target);
     let make = || -> std::io::Result<()> {
         std::fs::create_dir_all(at.parent().expect("a link has a folder"))?;
+        // Made elsewhere and moved, so that nobody finds it half made.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let aside = at.with_extension(format!("new-{}-{number}", std::process::id()));
         #[cfg(unix)]
         {
-            let aside = at.with_extension(format!("new-{}", std::process::id()));
             let _ = std::fs::remove_file(&aside);
             std::os::unix::fs::symlink(target, &aside)?;
             std::fs::rename(aside, at)
         }
         #[cfg(windows)]
         {
-            if junction::exists(at).unwrap_or(false) {
-                junction::delete(at)?;
-                std::fs::remove_dir(at)?;
+            let _ = std::fs::remove_dir(&aside);
+            junction::create(target, &aside)?;
+            let mut done = std::fs::rename(&aside, at);
+            // Windows replaces no folder. What is there may lead elsewhere, or be what an interrupted build left.
+            if done.is_err() && !is_made() {
+                let _ = std::fs::remove_dir(at);
+                done = std::fs::rename(&aside, at);
             }
-            junction::create(target, at)
+            if done.is_err() {
+                // This takes the link away, not what it leads to.
+                let _ = std::fs::remove_dir(&aside);
+            }
+            done
         }
     };
     let mut tries = 0;
@@ -298,6 +310,26 @@ mod tests {
             });
             assert_eq!(real(&at).unwrap(), target);
         }
+    }
+
+    #[test]
+    fn a_link_that_leads_elsewhere_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = real(dir.path()).unwrap();
+        let at = base.join("root");
+        for name in ["one", "two"] {
+            std::fs::create_dir(base.join(name)).unwrap();
+            std::fs::write(base.join(name).join("file"), name).unwrap();
+        }
+        // An empty folder is what an interrupted build could leave on Windows.
+        #[cfg(windows)]
+        std::fs::create_dir(&at).unwrap();
+        for name in ["one", "two", "one"] {
+            make_link(&at, &base.join(name)).unwrap();
+            assert_eq!(std::fs::read_to_string(at.join("file")).unwrap(), name);
+        }
+        assert!(base.join("two/file").exists());
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 3);
     }
 
     #[test]
