@@ -103,13 +103,9 @@ impl Runner<'_> {
             match node.action {
                 Action::Bmi => {}
                 Action::Compile { .. } => target.sources.push(self.source(&plan, node, &modules)?),
-                Action::Archive | Action::Cargo => {
-                    target.outputs.push(output_path(&plan.build, &archive_file(&node.subject)));
-                }
-                Action::Link => {
+                Action::Archive | Action::Cargo | Action::Link | Action::List => {
                     target.outputs.push(output_path(&plan.build, &resolved.library(&node.subject).output));
                 }
-                Action::List => target.outputs.push(output_path(&plan.build, &list_file(&node.subject))),
             }
         }
         targets.values_mut().for_each(|t| t.sources.sort_by(|a, b| a.path.cmp(&b.path)));

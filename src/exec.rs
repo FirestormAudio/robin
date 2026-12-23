@@ -3,7 +3,7 @@ use crate::budget::{Budget, Claims, Limits};
 use crate::cache::{Cache, Kind};
 use crate::files::{self, Files, Hash};
 use crate::graph::{self, Action, Node, Wanted};
-use crate::manifest::Workspace;
+use crate::manifest::{Workspace, plain};
 use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
@@ -29,6 +29,8 @@ pub struct Options {
     pub keep_going: bool,
     pub rehash: bool,
     pub verbose: bool,
+    /// Whether to run every command once more with only the files it declares.
+    pub check_inputs: bool,
     pub cache: PathBuf,
     /// How many bytes the cache may hold.
     pub cache_limit: u64,
@@ -65,7 +67,7 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
     let ((units, failures), mut report, placed) =
         session(ws, options, &cache, false, |runner| runner.build(&requests))?;
     if failures.is_empty() {
-        let is_wanted = |path: &str, owner: &str| !ws.whole || tidy::is_wanted(ws, path, owner);
+        let is_wanted = |build: &str, path: &str, owner: &str| !ws.whole || tidy::is_wanted(ws, build, path, owner);
         tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), is_wanted);
         tidy::sweep(&ws.root);
     }
@@ -171,8 +173,8 @@ struct Runner<'a> {
     distrusted: Mutex<HashSet<String>>,
     /// The results whose messages this run has shown.
     shown: Mutex<HashSet<Hash>>,
-    /// The file each flag names, if it names one.
-    flag_files: Mutex<HashMap<String, Option<String>>>,
+    /// The files each flag names.
+    flag_files: Mutex<HashMap<String, Vec<String>>>,
     /// The folders clang searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
@@ -225,6 +227,8 @@ struct Compiled {
 #[derive(Clone, Serialize, Deserialize)]
 struct Generated {
     deps: Vec<(String, Hash)>,
+    /// Files it looked for and did not find.
+    absent: Vec<String>,
     outputs: Vec<(String, Hash)>,
     said: String,
 }
@@ -668,23 +672,29 @@ impl Runner<'_> {
     /// The files that `args` name outside of what clang lists in a depfile, such as a profile to optimise by. This
     /// goes by which files exist, since clang has too many flags to know them all; one too many does no harm.
     fn flag_files(&self, args: &[String]) -> Vec<String> {
-        let find = |arg: &String| -> Option<String> {
+        let find = |arg: &String| -> Vec<String> {
+            let for_linker = arg.strip_prefix("-Wl,");
             // `-DX=file` is only text, and `-Wx=y` takes no files.
-            if ["-D", "-U", "-W", "-fmodule-file=", "-fmodule-output="].iter().any(|f| arg.starts_with(f)) {
-                return None;
+            let is_text = ["-D", "-U", "-W", "-fmodule-file=", "-fmodule-output="].iter().any(|f| arg.starts_with(f));
+            if is_text && for_linker.is_none() {
+                return vec![];
             }
-            // `-fflag=file` and `-fflag=list=file`, or the file alone after its flag.
-            let ends = arg.match_indices('=').map(|(at, _)| &arg[at + 1..]);
-            let mut names = ends.chain((!arg.starts_with('-')).then_some(arg.as_str())).filter(|n| !n.is_empty());
-            names.find_map(|name| {
-                // `-fprofile-use=` also takes the folder.
-                let inside = format!("{name}/default.profdata");
-                let is_file = |path: &&str| self.ws.root.join(path).is_file();
-                [name, &inside].into_iter().find(is_file).map(String::from)
-            })
+            let parts = for_linker.map_or(vec![arg.as_str()], |flags| flags.split(',').collect());
+            let file = |part: &str| {
+                // `-fflag=file` and `-fflag=list=file`, or the file alone after its flag.
+                let ends = part.match_indices('=').map(|(at, _)| &part[at + 1..]);
+                let mut names = ends.chain((!part.starts_with('-')).then_some(part)).filter(|n| !n.is_empty());
+                names.find_map(|name| {
+                    // `-fprofile-use=` also takes the folder.
+                    let inside = format!("{name}/default.profdata");
+                    let is_file = |path: &&str| self.ws.root.join(path).is_file();
+                    [name, &inside].into_iter().find(is_file).map(String::from)
+                })
+            };
+            parts.into_iter().filter_map(file).collect()
         };
         let mut known = self.flag_files.lock().unwrap();
-        args.iter().filter_map(|arg| known.entry(arg.clone()).or_insert_with(|| find(arg)).clone()).collect()
+        args.iter().flat_map(|arg| known.entry(arg.clone()).or_insert_with(|| find(arg)).clone()).collect()
     }
 
     /// `key`, with the contents of the files that `args` name.
@@ -819,7 +829,8 @@ impl Runner<'_> {
         // One that is only linked into something wanted stays in the cache.
         if plan.wanted.is_empty() || plan.wanted.contains(&node.subject) {
             let name = &node.subject;
-            self.place(archive, &self.output(&plan.build, &archive_file(name), name))?;
+            let file = &plan.resolved.library(name).output;
+            self.place(archive, &self.output(&plan.build, file, name))?;
         }
         Ok(Turn::Done(Made { archive: Some(archive), ..Made::default() }))
     }
@@ -829,6 +840,7 @@ impl Runner<'_> {
         let records: Vec<Generated> = self.cache.get(Kind::Actions, key)?;
         let holds = |g: &Generated| {
             g.deps.iter().all(|(path, hash)| self.files.hash(path).is_ok_and(|now| now == *hash))
+                && !g.absent.iter().any(|path| self.ws.root.join(path).exists())
                 && g.outputs.iter().all(|(_, blob)| self.has(*blob))
         };
         records.into_iter().find(holds).inspect(|g| self.show(key, what, &g.said))
@@ -861,16 +873,6 @@ fn module_file(name: &str, bmi: Hash) -> String {
 /// Where a file in a build's folder of outputs is.
 fn output_path(build: &str, file: &str) -> String {
     format!(".robin/out/{build}/{file}")
-}
-
-/// The file of a library's archive.
-fn archive_file(library: &str) -> String {
-    format!("lib{library}.a")
-}
-
-/// The file of a link list.
-fn list_file(name: &str) -> String {
-    format!("{name}.link.json")
 }
 
 /// An archive member's name: the source's path, so that files with the same name can be told apart.
@@ -968,11 +970,12 @@ impl Commands<'_> {
                 tools.insert(tool, find_tool(tool, &spec.find)?);
             }
         }
-        let mut key = Key::new("command 2");
+        let mut key = Key::new("command 3");
         key.add(name);
         key.add(args.len());
         args.iter().for_each(|a| key.add(a));
         command.outputs.iter().for_each(|o| key.add(o));
+        key.add(command.depfile.as_deref().unwrap_or_default());
         for path in tools.values() {
             key.add(runner.files.hash(&path.display().to_string())?);
         }
@@ -984,10 +987,12 @@ impl Commands<'_> {
             key.add(path);
             key.add(hash);
         }
-        let key = key.finish();
+        // A script, for one, may be named only there.
+        let named = runner.flag_files(&args);
+        let key = runner.with_flag_files(key.finish(), &args)?;
 
         let what = format!("command {name}");
-        let known = || runner.recorded(key, &what).map(|g| g.outputs);
+        let known = || runner.recorded(key, &what);
         let run = || {
             let mut tries = 0;
             let (record, peak) = loop {
@@ -998,20 +1003,25 @@ impl Commands<'_> {
                 }
                 std::thread::sleep(Duration::from_millis(30));
             };
-            runner.check_unchanged(inputs.iter().map(|(path, _)| path))?;
+            runner.check_unchanged(inputs.iter().map(|(path, _)| path).chain(&named))?;
             runner.show(key, &what, &record.said);
-            let outputs = record.outputs.clone();
-            runner.record(key, record)?;
+            runner.record(key, record.clone())?;
             let context = graph::context(self.toolchain.id, &[]);
             runner.ran.lock().unwrap().push(Ran { kind: "command", subject: name.into(), context });
-            Ok((outputs, peak))
+            Ok((record, peak))
         };
-        let outputs = loop {
+        let record = loop {
             match runner.once(key, &["command", name], LARGE, known, run)? {
-                Turn::Done(outputs) => break outputs,
+                Turn::Done(record) => break record,
                 Turn::Claimed | Turn::Full => std::thread::sleep(AGAIN),
             }
         };
+        if runner.options.check_inputs {
+            let declared = inputs.iter().map(|(path, _)| path).chain(&named);
+            let read = declared.chain(record.deps.iter().map(|(path, _)| path)).cloned().collect();
+            self.check_inputs(name, &args, &tools, read, &record.outputs)?;
+        }
+        let outputs = record.outputs;
         let mut id = Key::new("outputs");
         for (path, blob) in &outputs {
             id.add(path);
@@ -1022,6 +1032,70 @@ impl Commands<'_> {
             runner.place(*blob, &format!("{folder}/{path}"))?;
         }
         Ok(folder)
+    }
+
+    /// Runs the command again where there is nothing but the files that it is known to read.
+    fn check_inputs(
+        &self,
+        name: &str,
+        args: &[String],
+        tools: &BTreeMap<&str, PathBuf>,
+        read: BTreeSet<String>,
+        outputs: &[(String, Hash)],
+    ) -> Result<()> {
+        let root = &self.runner.ws.root;
+        let alone = root.join(&self.runner.scratch).join(self.runner.cache.scratch_name());
+        // What Robin itself puts there is named by its contents, or pinned.
+        for folder in [".robin/tc", ".robin/gen", ".robin/fetch"].map(|f| (root.join(f), alone.join(f))) {
+            if let Ok(target) = std::fs::canonicalize(&folder.0) {
+                toolchain::make_link(&folder.1, &plain(target))?;
+            }
+        }
+        for path in read.iter().filter(|p| !p.starts_with(".robin/") && Path::new(p).is_relative()) {
+            let to = alone.join(path);
+            std::fs::create_dir_all(to.parent().expect("it is in a folder"))
+                .and_then(|()| std::fs::copy(root.join(path), &to))
+                .map_err(|e| Error(format!("cannot copy {path} to check the inputs: {e}")))?;
+        }
+        let out = "out";
+        let list = "list what it reads in `inputs`, or in a `depfile`";
+        self.start(&alone, out, name, args, tools)
+            .map_err(|e| Error(format!("it fails without the files it does not declare; {list}\n{e}")))?;
+        for (output, blob) in outputs {
+            let made = std::fs::read(alone.join(out).join(output)).ok();
+            if made.is_none_or(|made| Hash::of_bytes(&made) != *blob) {
+                fail!("{output} is not the same without the files it does not declare, or in every run; {list}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&alone);
+        Ok(())
+    }
+
+    /// Runs the command in the folder `root`, to put its outputs in `out` there.
+    fn start(
+        &self,
+        root: &Path,
+        out: &str,
+        name: &str,
+        args: &[String],
+        tools: &BTreeMap<&str, PathBuf>,
+    ) -> Result<(Done, String)> {
+        std::fs::create_dir_all(root.join(out)).map_err(|e| Error(format!("cannot create {out}: {e}")))?;
+        let mut full = Vec::new();
+        for arg in args {
+            full.push(expand(arg, |n| match n {
+                "out" => Some(out.into()),
+                "clang" => Some(self.toolchain.clang.display().to_string()),
+                n => tools.get(n).map(|path| path.display().to_string()),
+            })?);
+        }
+        if full.is_empty() {
+            fail!("`run` is empty");
+        }
+        let program = PathBuf::from(full.remove(0));
+        let long = if program == self.toolchain.clang { Long::File } else { Long::Direct };
+        let cmd = Cmd { program, args: full, cwd: root.into(), env: Default::default(), long };
+        self.runner.run(&cmd, &format!("command {name}"))
     }
 
     /// Runs the command. None if a file it read changed at the time.
@@ -1035,23 +1109,8 @@ impl Commands<'_> {
         let command = &self.resolved.commands[name];
         let root = &runner.ws.root;
         let out = format!("{}/{}", runner.scratch, runner.cache.scratch_name());
-        std::fs::create_dir_all(root.join(&out)).map_err(|e| Error(format!("cannot create {out}: {e}")))?;
-        let mut full = Vec::new();
-        for arg in args {
-            full.push(expand(arg, |n| match n {
-                "out" => Some(out.clone()),
-                "clang" => Some(self.toolchain.clang.display().to_string()),
-                n => tools.get(n).map(|path| path.display().to_string()),
-            })?);
-        }
-        if full.is_empty() {
-            fail!("`run` is empty");
-        }
-        let program = PathBuf::from(full.remove(0));
-        let long = if program == self.toolchain.clang { Long::File } else { Long::Direct };
         let start = SystemTime::now();
-        let cmd = Cmd { program, args: full, cwd: root.clone(), env: Default::default(), long };
-        let (done, said) = runner.run(&cmd, &format!("command {name}"))?;
+        let (done, said) = self.start(root, &out, name, args, tools)?;
 
         let mut deps = Vec::new();
         if let Some(depfile) = &command.depfile {
@@ -1077,7 +1136,7 @@ impl Commands<'_> {
             outputs.push((output.clone(), runner.cache.put_file(&path)?));
         }
         let _ = std::fs::remove_dir_all(root.join(&out));
-        Ok(Some((Generated { deps, outputs, said }, done.peak_bytes)))
+        Ok(Some((Generated { deps, absent: vec![], outputs, said }, done.peak_bytes)))
     }
 }
 

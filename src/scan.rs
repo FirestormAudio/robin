@@ -99,10 +99,9 @@ impl Scanner<'_> {
                     data.extend(self.find(name, &folders));
                     data.extend(self.find(&format!("{folder}/{name}"), &[]));
                 }
-                // A system header's own macros do not ask for the workspace's files.
-                asks.any |= one.any && is_project(path);
-                // Nobody assembles a system header's files from the workspace.
+                // A system header's macros do not ask for the workspace's files, and nobody assembles its own from there.
                 if is_project(path) || [".robin/fetch/", ".robin/gen/"].iter().any(|own| path.starts_with(own)) {
+                    asks.any |= one.any;
                     asks.embeds.extend(one.embeds.iter().cloned());
                     if let Some(directive) = &one.hidden {
                         scan.said += &unnamed(path, directive);

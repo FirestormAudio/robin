@@ -96,3 +96,19 @@ fn a_target_may_be_named_like_a_test() {
     s.build(&["debug"]);
     assert!(s.root.join(".robin/out/debug/libtest foo.a").exists());
 }
+
+#[test]
+fn outputs_go_when_a_target_changes_kind_or_leaves_a_build() {
+    let s = Space::small();
+    s.put("prog/robin.toml", "[library.prog]\nsources = [\"main.cpp\"]\n");
+    s.put("prog/main.cpp", "int main() { return 0; }\n");
+    s.build(&["debug", "release"]);
+    let is_there = |path: &str| s.root.join(".robin/out").join(path).exists();
+    assert!(is_there("debug/libprog.a") && is_there("release/libprog.a"));
+    s.edit("prog/robin.toml", "[library.prog]", "[library.prog]\nonly = [\"release\"]");
+    s.build(&["debug", "release"]);
+    assert!(!is_there("debug/libprog.a") && is_there("release/libprog.a"));
+    s.put("prog/robin.toml", "[link_list.prog]\ndeps = [\"text\"]\n");
+    s.build(&["debug"]);
+    assert!(is_there("debug/prog.link.json") && !is_there("release/libprog.a"));
+}

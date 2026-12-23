@@ -36,6 +36,9 @@ struct BuildArgs {
     /// After a failure, finish the work that does not depend on it
     #[arg(short, long)]
     keep_going: bool,
+    /// Run every command once more with only the files that it declares, to see whether it reads any other
+    #[arg(long)]
+    check_inputs: bool,
     #[command(flatten)]
     common: CommonArgs,
 }
@@ -163,7 +166,8 @@ fn build(args: &BuildArgs) -> Outcome<bool> {
         let hint = "to build everything else, name other targets, or keep it out of this build with `only`";
         return Err(mistake(Error(format!("`{name}`: {why}; {hint}"))));
     }
-    let options = options(&args.common, args.keep_going).map_err(mistake)?;
+    let options =
+        Options { check_inputs: args.check_inputs, ..options(&args.common, args.keep_going).map_err(mistake)? };
     let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
     Ok(report.failures.is_empty())
 }
@@ -386,6 +390,7 @@ fn options(args: &CommonArgs, keep_going: bool) -> Result<Options> {
         keep_going,
         rehash: args.rehash,
         verbose: args.verbose,
+        check_inputs: false,
         cache: cache_folder()?,
         cache_limit: cache_limit()?,
     })

@@ -54,7 +54,7 @@ pub struct Wanted<'a> {
 pub type ScanAll<'s> = dyn FnMut(&[Wanted]) -> Result<Vec<Scan>> + 's;
 
 /// Flags whose value is the next argument, which must stay with them.
-pub const TAKES_VALUE: [&str; 9] = [
+pub const TAKES_VALUE: [&str; 12] = [
     "-Xclang",
     "-Xpreprocessor",
     "-Xassembler",
@@ -62,6 +62,9 @@ pub const TAKES_VALUE: [&str; 9] = [
     "-mllvm",
     "-include",
     "-imacros",
+    "--include",
+    "--imacros",
+    "-include-pch",
     "-isystem",
     "-idirafter",
 ];

@@ -96,13 +96,14 @@ impl Runner<'_> {
         self.copy_local(&made, hash, &input)?;
         tidy::used(&root.join(&input));
         if plan.wanted.is_empty() || plan.wanted.contains(name) {
-            self.copy_local(&made, hash, &self.output(&plan.build, &archive_file(name), name))?;
+            let file = &plan.resolved.library(name).output;
+            self.copy_local(&made, hash, &self.output(&plan.build, file, name))?;
         }
         Ok(Turn::Done(Made { archive: Some(hash), ..Made::default() }))
     }
 
     /// Makes `to` a copy of `from`, whose contents are `hash`, unless it is one.
-    fn copy_local(&self, from: &str, hash: Hash, to: &str) -> Result<()> {
+    pub(super) fn copy_local(&self, from: &str, hash: Hash, to: &str) -> Result<()> {
         if self.files.hash(to).is_ok_and(|there| there == hash) {
             return Ok(());
         }

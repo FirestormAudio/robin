@@ -44,7 +44,7 @@ impl Runner<'_> {
         args.extend(listed);
         args.extend(parts.iter().flat_map(|p| &p.system_libs).map(|l| format!("-l{l}")));
 
-        let mut key = Key::new("link 1");
+        let mut key = Key::new("link 2");
         key.add(plan.toolchain.id);
         key.add(linker_id);
         key.add(name);
@@ -113,6 +113,7 @@ impl Runner<'_> {
         let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
         let (out, list) = (format!("{aside}.out"), format!("{aside}.d"));
         let mut args = args.to_vec();
+        let candidates = candidates(&args);
         if cfg!(target_os = "macos") {
             // The debug information names the objects, which should not depend on the checkout.
             args.extend([format!("-Wl,-dependency_info,{list}"), "-Wl,-oso_prefix,.".into()]);
@@ -147,11 +148,13 @@ impl Runner<'_> {
         }
         deps.sort();
         deps.dedup();
+        // One that comes to be there could be found first.
+        let absent = candidates.into_iter().filter(|path| !root.join(path).exists()).collect();
         let outputs = vec![(name.to_string(), self.cache.put_file(&root.join(&out))?)];
         for file in [out, list] {
             let _ = std::fs::remove_file(root.join(file));
         }
-        Ok(Some((Generated { deps, outputs, said }, done.peak_bytes)))
+        Ok(Some((Generated { deps, absent, outputs, said }, done.peak_bytes)))
     }
 
     /// Puts a program where its contents name the folder, so that a build meanwhile does not change what a test runs,
@@ -191,6 +194,30 @@ fn whole(path: &str) -> Vec<String> {
         return vec![format!("-Wl,-force_load,{path}")];
     }
     vec!["-Wl,--whole-archive".into(), path.into(), "-Wl,--no-whole-archive".into()]
+}
+
+/// The files in the folders of `args`' `-L` that could be a library of its `-l`.
+fn candidates(args: &[String]) -> Vec<String> {
+    let values = |flag: &str| -> Vec<&str> {
+        let mut found = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.strip_prefix(flag) {
+                Some("") => found.extend(args.next().map(|next| next.as_str())),
+                Some(value) => found.push(value),
+                None => {}
+            }
+        }
+        found
+    };
+    let names: Vec<String> = values("-l")
+        .iter()
+        .flat_map(|name| match name.strip_prefix(':') {
+            Some(file) => vec![file.to_string()],
+            None => ["so", "a", "dylib", "tbd"].iter().map(|ending| format!("lib{name}.{ending}")).collect(),
+        })
+        .collect();
+    values("-L").iter().flat_map(|folder| names.iter().map(move |name| format!("{folder}/{name}"))).collect()
 }
 
 /// The files Apple's linker says it read. Each record is a byte that tells its kind, a path and a zero.

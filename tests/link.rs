@@ -141,6 +141,37 @@ fn a_file_the_linker_finds_counts() {
     assert_eq!(Command::new(s.root.join(".robin/out/debug/prog")).status().unwrap().code(), Some(5));
 }
 
+/// `lib<name>.a` in `folder`, whose `extra` returns `value`.
+fn outside(s: &Space, folder: &str, value: u32) {
+    let at = |name: &str| s.root.join(name);
+    s.put("extra.c", &format!("int extra(void) {{ return {value}; }}\n"));
+    std::fs::create_dir_all(at(folder)).unwrap();
+    let ok = |c: &mut Command| assert!(c.status().unwrap().success());
+    let clang = common::llvm("clang++");
+    ok(Command::new(clang).args(["-x", "c", "-c"]).arg(at("extra.c")).arg("-o").arg(at("extra.o")));
+    let archive = at(folder).join("libextra.a");
+    ok(Command::new(common::llvm("llvm-ar")).arg("qcsD").arg(archive).arg(at("extra.o")));
+}
+
+#[test]
+fn a_library_that_comes_to_be_found_first_counts() {
+    for flags in ["\"-Lone\", \"-Ltwo_\"", "\"-L\", \"one\", \"-L\", \"two_\""] {
+        let s = chain("deps");
+        outside(&s, "two_", 4);
+        let settings = format!("system_libs = [\"extra\"]\nlink_flags = [{flags}]\ndeps");
+        s.edit("two/robin.toml", "deps", &settings);
+        s.put("two/two.cpp", "extern \"C\" int extra();\nint one();\nint two() { return one() + 1 + extra(); }\n");
+        let code = || Command::new(s.root.join(".robin/out/debug/prog")).status().unwrap().code();
+        s.build(&["debug:prog"]);
+        assert_eq!(code(), Some(4));
+        assert_eq!(links(&s, &["debug:prog"]), Vec::<String>::new());
+        outside(&s, "one", 7);
+        // Not the file it had, whose time may be too recent.
+        assert_eq!(links(&s, &["debug:prog"]), ["link prog"], "{flags}");
+        assert_eq!(code(), Some(7));
+    }
+}
+
 #[test]
 fn nothing_can_depend_on_an_executable() {
     let s = hello();

@@ -1,6 +1,6 @@
 //! Removes Robin's own files that nobody needs any more.
 use crate::cache::{Cache, write_whole};
-use crate::manifest::{Kind, Workspace};
+use crate::manifest::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, FileTimes};
 use std::path::Path;
@@ -72,26 +72,27 @@ fn sweep_folder(folder: &Path) -> bool {
 /// Adds to the record of what is in a build's folder of outputs.
 pub fn placed(root: &Path, cache: &Cache, build: &str, new: Placed) {
     if !new.is_empty() {
-        outputs(root, cache, BTreeMap::from([(build.to_string(), new)]), |_| true, |_, _| true);
+        outputs(root, cache, BTreeMap::from([(build.to_string(), new)]), |_| true, |_, _, _| true);
     }
 }
 
-/// Whether the workspace still has the file `path` from `owner`, as the record names it.
-pub fn is_wanted(ws: &Workspace, path: &str, owner: &str) -> bool {
-    match owner.strip_prefix(TEST) {
-        Some(test) => ws.tests.get(test).is_some_and(|test| test.output.as_deref() == Some(path)),
-        None => ws.libraries.get(owner).is_some_and(|l| l.kind != Kind::Plugin || l.plugin_file(owner) == path),
-    }
+/// Whether `build` still has the file `path` from `owner`, as the record names it.
+pub fn is_wanted(ws: &Workspace, build: &str, path: &str, owner: &str) -> bool {
+    let has = |target: &str| ws.libraries.get(target).filter(|l| ws.is_in(build, &l.settings.only));
+    let Some(test) = owner.strip_prefix(TEST) else { return has(owner).is_some_and(|l| l.output(owner) == path) };
+    let has_program = |name: &str| has(name).is_some() || !ws.libraries.contains_key(name);
+    let test = ws.tests.get(test).filter(|test| ws.is_in(build, &test.only) && has_program(&test.run));
+    test.is_some_and(|test| test.output.as_deref() == Some(path))
 }
 
 /// Adds to the record of what is in the builds' folders of outputs, and removes what the workspace no longer has.
-/// `is_wanted` gets a file and its owner.
+/// `is_wanted` gets a build, a file and its owner.
 pub fn outputs(
     root: &Path,
     cache: &Cache,
     mut new: BTreeMap<String, Placed>,
     has_build: impl Fn(&str) -> bool,
-    is_wanted: impl Fn(&str, &str) -> bool,
+    is_wanted: impl Fn(&str, &str, &str) -> bool,
 ) {
     let records = root.join(PLACED);
     let mut builds: BTreeSet<String> = new.keys().cloned().collect();
@@ -104,7 +105,7 @@ pub fn outputs(
         let mut now = before.clone();
         now.extend(new.remove(&build).unwrap_or_default());
         now.retain(|file, owner| {
-            if has_build(&build) && is_wanted(file, owner) {
+            if has_build(&build) && is_wanted(&build, file, owner) {
                 return true;
             }
             let path = folder.join(file);

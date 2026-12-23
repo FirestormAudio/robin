@@ -181,3 +181,14 @@ fn cargo_targets_wait_for_the_toolchain() {
     let calls = std::fs::read_to_string(format!("{state}.calls")).unwrap();
     assert!(calls.lines().count() <= 4, "{} calls", calls.lines().count());
 }
+
+#[test]
+fn a_link_list_can_have_a_cargo_target() {
+    let s = counter();
+    s.put("list/robin.toml", "[link_list.bundle]\ndeps = [\"counter\"]\n");
+    s.build(&["debug:bundle"]);
+    let list: serde_json::Value = serde_json::from_str(&s.read(".robin/out/debug/bundle.link.json")).unwrap();
+    let archive = &list["archives"][0];
+    assert_eq!((&archive["target"], &archive["kind"]), (&"counter".into(), &"cargo target".into()));
+    assert!(s.root.join(archive["path"].as_str().unwrap()).is_file());
+}
