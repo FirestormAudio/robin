@@ -349,7 +349,8 @@ can delete the folder whenever no build is running.
 cargo test
 ```
 
-The tests use the Clang in `/usr`. Set `ROBIN_TEST_LLVM` to use another.
+The tests use the Clang in `/usr`. Set `ROBIN_TEST_LLVM` to use another. With `ROBIN_TEST_SMALL_STD=1` they take the small
+standard library that they use on Windows.
 
 ## License
 
