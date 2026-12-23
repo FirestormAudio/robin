@@ -38,6 +38,8 @@ them as errors.
 ## On a Mac
 
 - `src/serialization/value.cpp` reads a `double` with `std::from_chars`, which needs macOS 26.
+- `tests/unit/harness/snapshot_tools_spec.cpp` uses `mkdtemp`, which a Mac has in `<unistd.h>`. The copied source gets
+  that include.
 - `third_party/clap/VERSION` is left out: Macs ignore case in file names and take it for the header `<version>`.
 - `specs-mac` has `-ffp-contract=off`. Without it, `reverb_spec` fails: ARM processors multiply and add with one
   rounding, and the recorded results were rounded twice.

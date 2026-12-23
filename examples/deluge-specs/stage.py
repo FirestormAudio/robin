@@ -7,6 +7,7 @@ Usage: stage.py <deluge checkout> <new folder> [--toolchain <folder with atfe/ a
 import argparse
 import importlib.util
 import shutil
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -24,6 +25,11 @@ def stage(deluge, dest, toolchain=None, commit="HEAD", plain_clang=False):
     # On a disk that takes capitals for small letters, <version> would find it.
     (Path(dest) / "third_party/clap/VERSION").unlink()
     shutil.copytree(HERE / "overlay", dest, dirs_exist_ok=True)
+    if sys.platform == "darwin":
+        spec = Path(dest) / "tests/unit/harness/snapshot_tools_spec.cpp"
+        before = "#include <stdlib.h>\n"
+        assert before in spec.read_text(), f"{spec} has changed"
+        spec.write_text(spec.read_text().replace(before, before + "#include <unistd.h>\n"))
     if plain_clang:
         text = Path(dest) / "src/base/site/text.cppm"
         before = 'consteval fmt<F> operator""_f()'

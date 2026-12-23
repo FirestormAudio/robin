@@ -210,8 +210,11 @@ def main():
         for case in ElementTree.parse(results).getroot().iter("testcase"):
             if case.find("failure") is not None:
                 print(f"{case.get('name')} failed:", *case.itertext(), sep="\n")
-    # Without results, the build failed.
-    need(results.exists(), f"robin test:\n{done.stdout[-8000:]}")
+    if not results.exists():
+        # The build failed. This names all that is wrong, not only the first of it.
+        again = robin("build", BUILD, "--keep-going").stdout.splitlines()
+        lines = [line[:1000] for line in again if not re.match(r"\S*clang\+\+ ", line)]
+        need(False, "robin test:\n" + "\n".join(lines[-200:]))
     cases = ElementTree.parse(results).getroot().iter("testcase")
     ours = {case.get("name"): case.find("failure") is None for case in cases}
     failed = {name for name, passed in ours.items() if not passed}
