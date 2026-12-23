@@ -50,6 +50,8 @@ pub struct Asks {
     names: BTreeSet<String>,
     /// Whether some `__has_include` is of a name only the preprocessor knows.
     any: bool,
+    /// The names in `#embed`. Some versions of clang do not list these files.
+    data: BTreeSet<String>,
     /// The files its inline assembly reads, and whether each is assembly too.
     embeds: BTreeSet<(String, bool)>,
     /// A directive in its inline assembly that does not say which file it reads.
@@ -63,7 +65,7 @@ impl Scanner<'_> {
     /// What a scan of `source` compiled with `args` is stored under.
     pub fn key(&self, args: &[String], source: &str) -> Result<Hash> {
         let (id, own) = (self.toolchain.id.to_string(), self.files.hash(source)?.to_string());
-        let mut parts: Vec<&[u8]> = vec![b"scan 4", source.as_bytes(), id.as_bytes(), own.as_bytes()];
+        let mut parts: Vec<&[u8]> = vec![b"scan 5", source.as_bytes(), id.as_bytes(), own.as_bytes()];
         parts.extend(args.iter().map(|a| a.as_bytes()));
         Ok(Hash::of(&parts))
     }
@@ -88,9 +90,15 @@ impl Scanner<'_> {
             let start = SystemTime::now();
             let (mut scan, peak) = self.run(args, source)?;
             let mut asks = Asks::default();
+            let mut data: BTreeSet<String> = BTreeSet::new();
             for (path, hash) in &scan.deps {
                 let one = self.asks(path, *hash);
-                asks.names.extend(one.names.iter().cloned());
+                asks.names.extend(one.names.iter().chain(&one.data).cloned());
+                let folder = path.rsplit_once('/').map_or(".", |(folder, _)| folder);
+                for name in &one.data {
+                    data.extend(self.find(name, &folders));
+                    data.extend(self.find(&format!("{folder}/{name}"), &[]));
+                }
                 // A system header's own macros do not ask for the workspace's files.
                 asks.any |= one.any && is_project(path);
                 // Nobody assembles a system header's files from the workspace.
@@ -101,7 +109,7 @@ impl Scanner<'_> {
                     }
                 }
             }
-            let whole = self.embed(&mut scan, &asks.embeds, args)?;
+            let whole = self.embed(&mut scan, &asks.embeds, args)? && self.add_data(&mut scan, data)?;
             scan.said.truncate(scan.said.trim_end().len());
             asks.names.extend(asks.embeds.iter().map(|(name, _)| name.clone()));
             let (candidates, dirs) = self.candidates(&scan, &asks, &folders);
@@ -271,6 +279,20 @@ impl Scanner<'_> {
         Ok(true)
     }
 
+    /// Adds to `scan` the files that `#embed` reads and clang did not list. False if one changed.
+    fn add_data(&self, scan: &mut Scan, mut data: BTreeSet<String>) -> Result<bool> {
+        for (path, _) in &scan.deps {
+            data.remove(&files::normal(path));
+        }
+        for path in &data {
+            if !self.add(&mut scan.deps, path, SystemTime::now())? {
+                return Ok(false);
+            }
+        }
+        scan.deps.sort();
+        Ok(true)
+    }
+
     /// The files that the assembler may mean by `name`: from the root, where clang runs, or in the include folders.
     /// Which of several it takes depends on the flags' kinds, so all of them count.
     fn find(&self, name: &str, folders: &[String]) -> Vec<String> {
@@ -353,6 +375,11 @@ impl Asks {
                 let names = line.match_indices(['"', '<']).filter_map(|(at, _)| quoted(&line[at..]));
                 asks.names.extend(names.filter(|n| n.contains("../")).map(String::from));
             }
+        }
+        if text.contains("embed") {
+            let directives = text.lines().filter_map(|l| l.trim_start().strip_prefix('#'));
+            let names = directives.filter_map(|d| quoted(d.trim_start().strip_prefix("embed")?.trim_start()));
+            asks.data.extend(names.map(String::from));
         }
         // Looking for these takes longer, and hardly any file has them.
         let has = |word: &str| text.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word.as_bytes()));
@@ -484,13 +511,15 @@ fn is_project(path: &str) -> bool {
     !path.starts_with(".robin/") && !Path::new(path).is_absolute()
 }
 
-/// The folders `args` search for headers.
+/// The folders `args` search for headers and embedded files.
 fn include_folders(args: &[String]) -> Vec<String> {
     let mut found = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if let Some(folder) =
-            ["-isystem-after", "-isystem", "-iquote", "-idirafter", "-I"].iter().find_map(|f| arg.strip_prefix(f))
+            ["--embed-dir=", "--embed-dir", "-isystem-after", "-isystem", "-iquote", "-idirafter", "-I"]
+                .iter()
+                .find_map(|f| arg.strip_prefix(f))
         {
             let folder = if folder.is_empty() { args.next().cloned() } else { Some(folder.to_string()) };
             found.extend(folder);

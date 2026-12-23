@@ -33,12 +33,13 @@ impl Runner<'_> {
         };
         // rustup installs the toolchain that a folder names when it is first used there, and fails if that happens twice
         // at once.
-        if last.is_none() {
+        if last.is_none() && !self.cargo_ready.lock().unwrap().contains(&cargo.dir) {
             let Some(_setup) = self.claims.try_claim(Hash::of(&[b"cargo toolchain"]))? else {
                 return Ok(Turn::Claimed);
             };
             // If it fails, so does the build below, which says why.
             let _ = crate::process::run(&command(vec!["--version".into()])?, &root.join(&self.scratch));
+            self.cargo_ready.lock().unwrap().insert(cargo.dir.clone());
         }
         let Some(_slot) = self.budget.try_take(last.map_or(LARGE, |peak| peak + peak / 10))? else {
             return Ok(Turn::Full);

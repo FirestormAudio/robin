@@ -52,15 +52,16 @@ struct TestInfo {
     folder: String,
 }
 
-/// Describes the targets of `request` and all those they depend on. Only commands that make sources or flags run.
-pub fn query(ws: &Workspace, request: &Request, options: &Options) -> Result<(Document, Report)> {
+/// Describes the targets of `request` and all those they depend on, and with `all_tests` also the tests that run
+/// something else. Only commands that make sources or flags run.
+pub fn query(ws: &Workspace, request: &Request, all_tests: bool, options: &Options) -> Result<(Document, Report)> {
     let mut request = Request { resolved: request.resolved.clone(), targets: request.targets.clone() };
     if !request.targets.is_empty() {
         request.targets = graph::reachable(&request.resolved, &request.targets).into_iter().map(String::from).collect();
     }
     singly(&mut request.resolved);
     let cache = Cache::open(&options.cache)?;
-    let (document, report, _) = session(ws, options, &cache, false, |runner| runner.describe(&request))?;
+    let (document, report, _) = session(ws, options, &cache, false, |runner| runner.describe(&request, all_tests))?;
     Ok((document, report))
 }
 
@@ -73,7 +74,7 @@ pub(super) fn singly(resolved: &mut Resolved) {
 }
 
 impl Runner<'_> {
-    fn describe(&self, request: &Request) -> Result<Document> {
+    fn describe(&self, request: &Request, all_tests: bool) -> Result<Document> {
         let plan = self.plan(request)?;
         let resolved = &plan.resolved;
         let is_wanted = |name: &str| request.targets.is_empty() || request.targets.iter().any(|t| t == name);
@@ -107,7 +108,7 @@ impl Runner<'_> {
             }
         }
         targets.values_mut().for_each(|t| t.sources.sort_by(|a, b| a.path.cmp(&b.path)));
-        let runs = |test: &Test| request.targets.is_empty() || is_wanted(&test.run);
+        let runs = |test: &Test| all_tests || is_wanted(&test.run);
         let tests = resolved.tests.iter().filter(|(_, test)| runs(test));
         let tests = tests.map(|(name, test)| (name.clone(), about(test, &plan.build))).collect();
         Ok(Document { version: VERSION, build: plan.build.clone(), options: resolved.options.clone(), targets, tests })

@@ -115,6 +115,7 @@ fn session<T>(
         search_folders: Mutex::default(),
         programs: Mutex::default(),
         placed: Mutex::default(),
+        cargo_ready: Mutex::default(),
     };
     let mut done = work(&runner);
     if runner.lost.load(Ordering::Relaxed) {
@@ -166,6 +167,8 @@ struct Runner<'a> {
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
     placed: Mutex<AllPlaced>,
+    /// The folders in which this run has seen to it that Cargo's toolchain is installed.
+    cargo_ready: Mutex<HashSet<String>>,
 }
 
 /// One build, ready to run.

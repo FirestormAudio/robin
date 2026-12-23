@@ -166,11 +166,18 @@ fn cargo_targets_wait_for_the_toolchain() {
     let state = s.dir.path().join("state").display().to_string();
     let script = format!(
         "#!/bin/sh\nif ! [ -e {state} ]; then\n  mkdir {state}.lock || exit 1\n  sleep 0.5\n  touch {state}\n  \
-         rmdir {state}.lock\nfi\nPATH='{path}' exec cargo \"$@\"\n"
+         rmdir {state}.lock\nfi\necho \"$1\" >> {state}.calls\nPATH='{path}' exec cargo \"$@\"\n"
     );
     std::fs::write(bin.join("cargo"), script).unwrap();
     std::fs::set_permissions(bin.join("cargo"), PermissionsExt::from_mode(0o755)).unwrap();
-    let out =
-        s.command(&["debug:counter", "debug:again"]).env("PATH", format!("{}:{path}", bin.display())).output().unwrap();
+    let out = s
+        .command(&["debug:counter", "debug:again"])
+        .env("PATH", format!("{}:{path}", bin.display()))
+        // While one builds, the other has to wait.
+        .env("ROBIN_MEMORY", "1G")
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
+    let calls = std::fs::read_to_string(format!("{state}.calls")).unwrap();
+    assert!(calls.lines().count() <= 4, "{} calls", calls.lines().count());
 }

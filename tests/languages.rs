@@ -201,3 +201,29 @@ fn an_embedded_file_from_the_future_does_not_hold_the_build_up() {
         assert!(stderr(&out).contains("keep changing"), "{name}: {}", stderr(&out));
     }
 }
+
+/// Some versions of clang leave these files out when they list what a source reads.
+#[test]
+fn a_change_to_what_embed_reads_recompiles() {
+    let s = space(&[("a.cpp", "#include \"data/table.h\"\nstatic_assert(sizeof table == 2);\n")]);
+    s.put("low/data/table.h", "constexpr unsigned char table[] = {\n#  embed \"../bin/table.bin\"\n};\n");
+    s.put("low/bin/table.bin", "ab");
+    s.edit("low/robin.toml", "[library.low]", "[library.low]\nflags = [\"-Wno-error\", \"--embed-dir=low/more\"]");
+    s.put("low/b.cpp", "constexpr unsigned char more[] = {\n#embed <more.bin>\n};\nstatic_assert(sizeof more == 3);\n");
+    s.put("low/more/more.bin", "abc");
+    s.edit("low/robin.toml", "\"a.cpp\"", "\"a.cpp\", \"b.cpp\"");
+    s.build(&["debug"]);
+    assert!(s.build(&["debug"]).ran.is_empty());
+    // As long as before, but not the same.
+    s.put("low/bin/table.bin", "xy");
+    let compiled = |s: &Space| -> Vec<String> {
+        s.build(&["debug"]).list().into_iter().filter(|r| r.starts_with("compile ")).collect()
+    };
+    assert_eq!(compiled(&s), ["compile low/a.cpp"]);
+    s.put("low/more/more.bin", "xyz");
+    assert_eq!(compiled(&s), ["compile low/b.cpp"]);
+    // The source is what fails, not Robin.
+    s.put("low/bin/table.bin", "too long");
+    let out = s.try_build(&["debug"]);
+    assert!(stderr(&out).contains("static assertion failed"), "{}", stderr(&out));
+}

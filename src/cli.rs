@@ -202,7 +202,8 @@ fn query(args: &QueryArgs) -> Outcome<bool> {
     let resolved = resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
     let targets = if args.targets.is_empty() { everything(&ws) } else { args.targets.clone() };
     let options = options(&args.common, false).map_err(mistake)?;
-    let (document, report) = exec::query::query(&ws, &Request { resolved, targets }, &options).map_err(failure)?;
+    let (document, report) =
+        exec::query::query(&ws, &Request { resolved, targets }, args.targets.is_empty(), &options).map_err(failure)?;
     write_report(&args.common, &report).map_err(failure)?;
     let text = serde_json::to_string(&document).map_err(|e| failure(Error(e.to_string())))?;
     match writeln!(std::io::stdout(), "{text}") {

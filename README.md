@@ -112,7 +112,8 @@ timeout = 60                     # in seconds; the default is 300
 output = "greet.txt"             # keep what it prints in .robin/out/<build>/greet.txt
 ```
 
-`output` is optional, and the file is there only if the test has passed. `run` can also name a tool, for a test that is a
+`output` is optional. The file gets the standard output, without error messages, and is there only if the test has
+passed. `run` can also name a tool, for a test that is a
 script:
 
 ```toml
@@ -149,6 +150,10 @@ flags = ["-mfma"]
 It has the sources, dependencies and public settings of `filters`, and can add `flags`, `c_flags`, `cxx_flags`,
 `defines` and `optimize`. A program that lists it, or gets it through a library, is linked with it in place of `filters`
 everywhere. Other programs keep the original.
+
+The variant's settings are only for its own sources. Whoever imports a module of `filters` always gets the original's
+interface, even in a program with the variant. So use `defines` only for what is inside source files, not for anything
+that changes an exported declaration or an inline function.
 
 ## Linking a library whole
 
