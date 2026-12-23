@@ -77,6 +77,9 @@ pub struct Platform {
     pub defines: Vec<String>,
     #[serde(default)]
     pub link_flags: Vec<String>,
+    /// What tests run their programs with, if this computer cannot: a program and its first arguments.
+    #[serde(default)]
+    pub emulator: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,6 +105,14 @@ pub struct Profile {
     #[serde(default)]
     pub debug: Vec<String>,
     pub lto: Option<Lto>,
+    /// Clang's names of the sanitizers that check the workspace's own code.
+    #[serde(default)]
+    pub sanitize: Vec<String>,
+    /// A file that says what they leave out, in Clang's format.
+    pub sanitize_ignore: Option<String>,
+    /// Whether they check fetched code and `std` as well.
+    #[serde(default)]
+    pub sanitize_all: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -173,6 +184,9 @@ pub struct Test {
     pub env: Map<String>,
     #[serde(default)]
     pub labels: Vec<String>,
+    /// The platforms, profiles and builds that have it, of those that have its program. Empty for all.
+    #[serde(default)]
+    pub only: Vec<String>,
     /// How many seconds it may take.
     #[serde(default = "five_minutes")]
     pub timeout: u64,
@@ -212,6 +226,17 @@ pub enum Kind {
     Executable,
     /// A static library that Cargo builds.
     Cargo,
+    /// A list of what another linker has to link.
+    LinkList,
+    /// A module that a program loads while it runs.
+    Plugin,
+}
+
+impl Kind {
+    /// Whether it brings libraries together, and so is nothing for others to depend on.
+    pub fn is_linked(self) -> bool {
+        matches!(self, Kind::Executable | Kind::LinkList | Kind::Plugin)
+    }
 }
 
 pub struct Library {
@@ -223,6 +248,13 @@ pub struct Library {
     /// Whether it is a dependency's rather than the workspace's own.
     pub fetched: bool,
     pub settings: Settings,
+}
+
+impl Library {
+    /// What the file of the plugin `name` is called, if this is one.
+    pub fn plugin_file(&self, name: &str) -> String {
+        self.settings.file.clone().unwrap_or(format!("{name}.so"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -241,6 +273,8 @@ pub struct Settings {
     pub use_: Vec<String>,
     /// For a library that is another one compiled again with other flags: which.
     pub variant_of: Option<String>,
+    /// The platforms, profiles and builds that have this target. Empty for all.
+    pub only: Vec<String>,
     pub sources: Vec<String>,
     pub flags: Vec<String>,
     pub cxx_flags: Vec<String>,
@@ -262,6 +296,8 @@ pub struct Settings {
     pub optimize: Option<Intent>,
     /// How many C++ sources to compile as one. 0 or 1 compiles each by itself.
     pub unity: Option<usize>,
+    /// For plugins: what the file is called, if it is not named like the target.
+    pub file: Option<String>,
     /// For Cargo's targets: which package, if it is not named like the target, and how to build it.
     pub package: Option<String>,
     pub profile: Option<String>,
@@ -319,6 +355,8 @@ struct RootFile {
     library: Map<Settings>,
     executable: Map<Settings>,
     cargo: Map<Settings>,
+    link_list: Map<Settings>,
+    plugin: Map<Settings>,
     test: Map<Test>,
 }
 
@@ -329,14 +367,15 @@ struct NestedFile {
     library: Map<Settings>,
     executable: Map<Settings>,
     cargo: Map<Settings>,
+    link_list: Map<Settings>,
+    plugin: Map<Settings>,
     test: Map<Test>,
 }
 
 const NAME: &str = "robin.toml";
 const NO_VARIANT: &str = "`variant_of` is for libraries";
-const UNSUPPORTED: &str = "plugin";
 /// The fields of `NestedFile`, and those a `RootFile` has besides.
-const NESTED: [&str; 5] = ["command", "library", "executable", "cargo", "test"];
+const NESTED: [&str; 7] = ["command", "library", "executable", "cargo", "link_list", "plugin", "test"];
 const ROOT: [&str; 9] = ["toolchain", "platform", "profile", "preset", "option", "build", "tool", "fetch", "rules"];
 
 /// Loads the workspace at `root`, without any dependencies it would fetch.
@@ -430,8 +469,9 @@ pub fn load_with(
     let mut tests: Map<Test> = BTreeMap::new();
     for manifest in manifests {
         let Manifest { dir, file, text, targets, tree, from } = manifest;
-        let NestedFile { command, library, executable, cargo, test } = targets;
-        for name in command.keys().chain(library.keys()).chain(executable.keys()).chain(cargo.keys()) {
+        let NestedFile { command, library, executable, cargo, link_list, plugin, test } = targets;
+        let names = command.keys().chain(library.keys()).chain(executable.keys()).chain(cargo.keys());
+        for name in names.chain(link_list.keys()).chain(plugin.keys()) {
             if let Some(other) = owners.insert(name.clone(), file.clone()) {
                 fail!("target `{name}` is declared in both {other} and {file}");
             }
@@ -441,7 +481,14 @@ pub fn load_with(
             command.inputs = trees[tree].expand(&dir, &command.inputs).map_err(at)?;
             commands.insert(name, command);
         }
-        for (kind, targets) in [(Kind::Library, library), (Kind::Executable, executable), (Kind::Cargo, cargo)] {
+        let kinds = [
+            (Kind::Library, library),
+            (Kind::Executable, executable),
+            (Kind::Cargo, cargo),
+            (Kind::LinkList, link_list),
+            (Kind::Plugin, plugin),
+        ];
+        for (kind, targets) in kinds {
             for (name, settings) in targets {
                 let library = Library { kind, dir: dir.clone(), file: file.clone(), fetched: from.is_some(), settings };
                 libraries.insert(name, (library, tree));
@@ -506,6 +553,12 @@ pub fn load_with(
         if std::iter::once(&settings).chain(settings.when.iter().map(|(_, s)| s)).any(|s| s.variant_of.is_some()) {
             return Err(place.error(NO_VARIANT));
         }
+        if std::iter::once(&settings).chain(settings.when.iter().map(|(_, s)| s)).any(|s| !s.only.is_empty()) {
+            return Err(place.error("`only` is for targets and tests"));
+        }
+        if std::iter::once(&settings).chain(settings.when.iter().map(|(_, s)| s)).any(|s| s.file.is_some()) {
+            return Err(place.error("`file` is for plugins"));
+        }
         ws.presets.insert(name, settings);
     }
     for (name, (mut library, tree)) in libraries {
@@ -516,7 +569,7 @@ pub fn load_with(
             text: texts.get(&library.file),
         };
         let is_variant = library.settings.variant_of.is_some();
-        if is_variant && library.kind == Kind::Executable {
+        if is_variant && library.kind.is_linked() {
             return Err(place.error(NO_VARIANT));
         }
         let check_variant = |block: &Settings| match block.fixed().filter(|_| is_variant) {
@@ -531,12 +584,22 @@ pub fn load_with(
                 return Err(place.error(format!("`{field}` means nothing here")));
             }
             check_variant(block)?;
-            if library.kind != Kind::Executable && !block.link_whole.is_empty() {
-                return Err(place.error("`link_whole` is for executables"));
+            if !library.kind.is_linked() && !block.link_whole.is_empty() {
+                return Err(place.error("`link_whole` is for executables, plugins and link lists"));
             }
         }
         if settings.when.iter().any(|(_, s)| s.variant_of.is_some()) {
             return Err(place.error("`variant_of` cannot appear inside `when`"));
+        }
+        if settings.when.iter().any(|(_, s)| s.file.is_some()) {
+            return Err(place.error("`file` cannot appear inside `when`"));
+        }
+        if settings.file.as_ref().is_some_and(|file| matches!(&file[..], "" | "." | "..") || file.contains(['/', '\\']))
+        {
+            return Err(place.error("`file` is a name, not a path"));
+        }
+        if settings.when.iter().any(|(_, s)| !s.only.is_empty()) {
+            return Err(place.error("`only` cannot appear inside `when`"));
         }
         if is_variant {
             // Its sources import its own modules, which then have to be built with them too.
@@ -674,7 +737,14 @@ impl Settings {
             ("files", !self.files.is_empty()),
             ("variant_of", self.variant_of.is_some()),
         ];
-        let misplaced = if kind == Kind::Cargo { &sources[..] } else { &cargo[..] };
+        if self.file.is_some() && kind != Kind::Plugin {
+            return Some("file");
+        }
+        let misplaced = match kind {
+            Kind::Library | Kind::Executable | Kind::Plugin => &cargo[..],
+            Kind::Cargo => &sources[..],
+            Kind::LinkList => &[&sources[..], &cargo[..]].concat(),
+        };
         misplaced.iter().find(|(_, given)| *given).map(|(name, _)| *name)
     }
 }
@@ -786,6 +856,8 @@ impl RootFile {
             library: std::mem::take(&mut self.library),
             executable: std::mem::take(&mut self.executable),
             cargo: std::mem::take(&mut self.cargo),
+            link_list: std::mem::take(&mut self.link_list),
+            plugin: std::mem::take(&mut self.plugin),
             test: std::mem::take(&mut self.test),
         }
     }
@@ -801,8 +873,8 @@ impl RootFile {
         let mut targets: BTreeMap<&str, (&Manifest, &Settings)> = BTreeMap::new();
         let mut commands: BTreeMap<&str, (&Manifest, &Command)> = BTreeMap::new();
         for manifest in manifests.iter().chain(described.values()) {
-            let own =
-                manifest.targets.library.iter().chain(&manifest.targets.executable).chain(&manifest.targets.cargo);
+            let NestedFile { library, executable, cargo, link_list, plugin, .. } = &manifest.targets;
+            let own = library.iter().chain(executable).chain(cargo).chain(link_list).chain(plugin);
             targets.extend(own.map(|(name, settings)| (name.as_str(), (manifest, settings))));
             commands.extend(manifest.targets.command.iter().map(|(name, c)| (name.as_str(), (manifest, c))));
         }
@@ -813,7 +885,9 @@ impl RootFile {
         }
         for platform in self.platform.values() {
             let flags = [&platform.flags, &platform.cxx_flags, &platform.c_flags, &platform.defines];
-            now.texts.extend(flags.into_iter().chain([&platform.link_flags]).flatten().map(|t| t.as_str()));
+            now.texts.extend(
+                flags.into_iter().chain([&platform.link_flags, &platform.emulator]).flatten().map(|t| t.as_str()),
+            );
         }
         for profile in self.profile.values() {
             let flags = [&profile.flags, &profile.cxx_flags, &profile.c_flags, &profile.defines, &profile.speed];
@@ -912,9 +986,6 @@ fn parse<T: DeserializeOwned>(file: &str, text: &str, known: &[&str]) -> Result<
         Error(format!("{place}: {}", e.message()))
     };
     let mut table = DeTable::parse(text).map_err(located)?;
-    if table.get_ref().contains_key(UNSUPPORTED) {
-        fail!("{file}: `{UNSUPPORTED}` targets are not supported");
-    }
     let mut values: toml::Table = toml::from_str(text).map_err(located)?;
     let other: Vec<_> = table.get_ref().keys().filter(|k| !known.contains(&&**k.get_ref())).cloned().collect();
     let mut instances = Vec::new();
@@ -963,6 +1034,8 @@ impl std::fmt::Display for Kind {
             Kind::Library => "library",
             Kind::Executable => "executable",
             Kind::Cargo => "cargo target",
+            Kind::LinkList => "link list",
+            Kind::Plugin => "plugin",
         })
     }
 }
@@ -1068,6 +1141,13 @@ impl Workspace {
         for (name, platform) in &self.platforms {
             known(&self.toolchains, "toolchain", &platform.toolchain, NAME, &format!("platform `{name}`"))?;
         }
+        for (name, profile) in &self.profiles {
+            let extra =
+                [("sanitize_ignore", profile.sanitize_ignore.is_some()), ("sanitize_all", profile.sanitize_all)];
+            if let Some((key, _)) = extra.iter().find(|(_, given)| *given && profile.sanitize.is_empty()) {
+                fail!("{NAME}: profile `{name}`: `{key}` needs `sanitize`");
+            }
+        }
         for (name, option) in &self.options {
             if !option.values.contains(&option.default) {
                 fail!("{NAME}: option `{name}`: its default `{}` is not one of its values", option.default);
@@ -1090,11 +1170,17 @@ impl Workspace {
         for (name, library) in &self.libraries {
             let file = match library.kind {
                 Kind::Executable => format!("{name}{}", std::env::consts::EXE_SUFFIX),
-                _ => format!("lib{name}.a"),
+                Kind::LinkList => format!("{name}.link.json"),
+                Kind::Plugin => library.plugin_file(name),
+                Kind::Library | Kind::Cargo => format!("lib{name}.a"),
             };
-            outputs.insert(file, format!("the output of {} `{name}`", library.kind));
+            let what = format!("the output of {} `{name}`", library.kind);
+            if let Some(other) = outputs.insert(file.clone(), what) {
+                fail!("{}: {} `{name}`: `{file}` is {other} too", library.file, library.kind);
+            }
         }
         for (name, test) in &self.tests {
+            self.check_only(&test.only).map_err(|e| Error(format!("{}: test `{name}`: {e}", test.file)))?;
             if let Some(output) = &test.output
                 && let Some(other) = outputs.insert(output.clone(), format!("an output of test `{name}`"))
             {
@@ -1128,6 +1214,7 @@ impl Workspace {
             (l.file.as_str(), what, &l.settings)
         }));
         for (file, what, settings) in owners {
+            self.check_only(&settings.only).map_err(|e| Error(format!("{file}: {what}: {e}")))?;
             for preset in &settings.use_ {
                 known(&self.presets, "preset", preset, file, &what)?;
             }
@@ -1144,13 +1231,23 @@ impl Workspace {
                 let deps = block.deps.iter().chain(&block.private_deps);
                 for dep in deps.chain(&block.compile_deps).chain(&block.link_deps).chain(&block.link_whole) {
                     known(&self.libraries, "library", dep, file, &what)?;
-                    if self.libraries[dep].kind == Kind::Executable {
-                        fail!("{file}: {what}: `{dep}` is an executable, which nothing can depend on");
+                    let kind = self.libraries[dep].kind;
+                    if kind.is_linked() {
+                        let article = if kind == Kind::Executable { "an" } else { "a" };
+                        fail!("{file}: {what}: `{dep}` is {article} {kind}, which nothing can depend on");
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    fn check_only(&self, only: &[String]) -> Result<()> {
+        let names = self.names();
+        match only.iter().find(|name| !names.contains(name)) {
+            Some(name) => fail!("only: `{name}` is not a platform, profile or build"),
+            None => Ok(()),
+        }
     }
 
     /// Whether `value` is one that option `name` takes.

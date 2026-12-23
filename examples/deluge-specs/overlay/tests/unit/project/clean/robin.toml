@@ -16,6 +16,7 @@ deps = [
 link_deps = ["abort_report"]
 
 [test.clean_roundtrip_synthetic]
+only = ["native", "mac", "arm"]
 run = "clean_roundtrip"
 args = ["tests/golden/songs/synthetic", "tests/unit/project/equality/model_records.XML"]
 

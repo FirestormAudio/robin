@@ -49,6 +49,8 @@ use = ["library_warnings"]
 sources = ["contract.cppm", "contract/backtrace.cpp"]
 deps = ["site"]
 public.include_dirs = ["contract/include"]
+public.defines = ["DELUGE_CONTRACT_AUDIT={audit.index}"]
+when.stacktrace.on.system_libs = ["stdc++exp"] # which has std::stacktrace
 
 [library.contract.when.sink.device]
 sources = ["contract/violation_device.cpp"]
@@ -58,13 +60,3 @@ public.defines = ["DELUGE_CONTRACT_HOST=0"]
 sources = ["contract/violation_host.cpp"]
 public.defines = ["DELUGE_CONTRACT_HOST=1"]
 defines = ["DELUGE_CONTRACT_RENDERER={renderer.index}", "DELUGE_CONTRACT_STACKTRACE={stacktrace.index}"]
-
-# Audits run wherever there is room for them.
-[library.contract.when.debug]
-public.defines = ["DELUGE_CONTRACT_AUDIT=1"]
-
-[library.contract.when.release]
-public.defines = ["DELUGE_CONTRACT_AUDIT=0"]
-
-[library.contract.when.spec]
-public.defines = ["DELUGE_CONTRACT_AUDIT=1"]

@@ -1,5 +1,7 @@
-//! Links executables.
+//! Links executables and plugins.
 use super::*;
+use crate::manifest;
+use crate::resolve::Library;
 
 /// How often to link again because a file the linker read was being written.
 const TRIES: usize = 5;
@@ -8,16 +10,12 @@ const TRIES: usize = 5;
 const LINKED: Duration = Duration::from_secs(1_000_000_000);
 
 impl Runner<'_> {
-    /// Links `node`'s inputs, in their order, into an executable.
+    /// Links `node`'s inputs, in their order, into an executable or a plugin.
     pub(super) fn link(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
         let name = &node.subject;
         let (linker, linker_id) = plan.linker.as_ref().expect("found if anything is linked");
         // Named by their contents, so that no other build changes them, and the same in every checkout.
         let program = plan.resolved.library(name);
-        let is_whole = |library: &str| {
-            let original = plan.resolved.library(library).variant_of.as_deref();
-            program.whole.iter().any(|whole| whole == library || Some(whole.as_str()) == original)
-        };
         let (mut objects, mut listed) = (Vec::new(), Vec::new());
         for (input, from) in inputs.iter().zip(&node.deps) {
             let (blob, ending) = match (input.archive, input.object) {
@@ -26,7 +24,7 @@ impl Runner<'_> {
             };
             let path = format!(".robin/link/{blob}.{ending}");
             match input.archive {
-                Some(_) if is_whole(&plan.nodes[*from].library) => listed.extend(whole(&path)),
+                Some(_) if is_whole(plan, program, &plan.nodes[*from].library) => listed.extend(whole(&path)),
                 _ => listed.push(path.clone()),
             }
             objects.push((blob, path));
@@ -37,6 +35,9 @@ impl Runner<'_> {
         args.extend(plan.resolved.platform_flags.iter().cloned());
         // Those are for compiling, and a link has no use for many of them.
         args.extend(["-Wno-unused-command-line-argument".to_string(), format!("--ld-path={linker}")]);
+        if program.kind == manifest::Kind::Plugin {
+            args.push(if cfg!(target_os = "macos") { "-bundle" } else { "-shared" }.into());
+        }
         args.extend(plan.resolved.link_flags.iter().cloned());
         args.extend(parts.iter().flat_map(|p| &p.link_flags).cloned());
         let flags = args.clone();
@@ -54,12 +55,19 @@ impl Runner<'_> {
         if cfg!(target_os = "macos") {
             self.place_inputs(&objects)?;
         }
+        let explain = |e: Error| {
+            if program.kind == manifest::Kind::Plugin && e.0.contains("recompile with -fPIC") {
+                let how = "compile all of it with `-fPIC`, for example in the platform's `flags`";
+                return Error(format!("{e}\na plugin can be loaded anywhere, and some of its code cannot: {how}"));
+            }
+            e
+        };
         let known = || self.recorded(key, &what);
         let run = || {
             self.place_inputs(&objects)?;
             let mut tries = 0;
             let (made, peak) = loop {
-                match self.run_link(plan, name, &args)? {
+                match self.run_link(plan, name, &args).map_err(explain)? {
                     Some(done) => break done,
                     None if tries == TRIES => fail!("{what}: the files it reads keep changing; build again"),
                     None => tries += 1,
@@ -77,7 +85,7 @@ impl Runner<'_> {
             Turn::Claimed => return Ok(Turn::Claimed),
             Turn::Full => return Ok(Turn::Full),
         };
-        self.place_program(plan, name, made.outputs[0].1)?;
+        self.place_program(plan, program, made.outputs[0].1)?;
         Ok(Turn::Done(Made::default()))
     }
 
@@ -148,14 +156,14 @@ impl Runner<'_> {
 
     /// Puts a program where its contents name the folder, so that a build meanwhile does not change what a test runs,
     /// and in the folder of outputs, as the same file if the disk can do that.
-    fn place_program(&self, plan: &Planned, name: &str, blob: Hash) -> Result<()> {
-        let root = &self.ws.root;
-        let own = format!(".robin/run/{}/{name}", &blob.to_string()[..16]);
+    fn place_program(&self, plan: &Planned, program: &Library, blob: Hash) -> Result<()> {
+        let (root, name) = (&self.ws.root, &program.name);
+        let own = format!(".robin/run/{}/{}", &blob.to_string()[..16], program.output);
         self.place(blob, &own)?;
         files::make_executable(&root.join(&own))?;
-        self.programs.lock().unwrap().insert((plan.build.clone(), name.into()), own.clone());
+        self.programs.lock().unwrap().insert((plan.build.clone(), name.clone()), own.clone());
 
-        let path = self.output(&plan.build, name, name);
+        let path = self.output(&plan.build, &program.output, name);
         if !self.files.hash(&path).is_ok_and(|there| there == blob) {
             self.files.forget(&path);
             let to = root.join(&path);
@@ -169,6 +177,12 @@ impl Runner<'_> {
         }
         files::make_executable(&root.join(path))
     }
+}
+
+/// Whether `program` gets every object of `library`, or of the original if that is a variant.
+pub(super) fn is_whole(plan: &Planned, program: &Library, library: &str) -> bool {
+    let original = plan.resolved.library(library).variant_of.as_deref();
+    program.whole.iter().any(|whole| whole == library || Some(whole.as_str()) == original)
 }
 
 /// The arguments that link every object of the archive at `path`.

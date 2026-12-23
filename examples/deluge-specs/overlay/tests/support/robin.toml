@@ -4,18 +4,17 @@ sources = ["spec_main.cpp"]
 include_dirs = [".."]
 flags = ["-Wno-missing-template-arg-list-after-template-kw", "-Wno-dollar-in-identifier-extension"]
 deps = ["cppspec"]
-link_deps = ["abort_report"]
+when.with_app.no.link_deps = ["abort_report"]
 
 # What `contract` needs to say where a program has aborted.
 [library.abort_report]
-link_deps = ["deluge_test_rust"]
-when.stacktrace.on.system_libs = ["stdc++exp"]
+when.renderer.on.link_deps = ["deluge_test_rust"]
 
-# deluge_test_dsp_closure in cmake/libs.cmake: what the DSP libraries use of the app.
+# deluge_test_dsp_closure in cmake/libs.cmake: what the DSP libraries use of the app. The app itself has it already.
 [library.dsp_closure]
-sources = ["../../src/deluge/util/lookuptables/lookuptables.cpp", "../../src/deluge/util/synth_noise.cpp"]
 include_dirs = ["../../src/deluge", "../../src", "mocks"]
 private_deps = ["dsp_fixed", "neon"]
+when.with_app.no.sources = ["../../src/deluge/util/lookuptables/lookuptables.cpp", "../../src/deluge/util/synth_noise.cpp"]
 
 # deluge_spec in tests/trees/host/CMakeLists.txt: the parts of the app that many specs use.
 [library.app_for_specs]

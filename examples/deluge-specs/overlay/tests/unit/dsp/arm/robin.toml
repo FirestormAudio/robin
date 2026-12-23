@@ -1,3 +1,7 @@
-# These are for the device's processor.
-[library.dsp_device_specs.when.device]
+[specs.dsp_arm_specs]
+only = ["arm"]
 sources = ["*_spec.cpp"]
+support = ["../reference_neon_fm_kernel.s"]
+defines = ["DELUGE_DX7_ASM_PIN=1"]
+include_dirs = ["..", "../../../../src/deluge", "../../../../src", "../../../../include"]
+deps = ["argon", "neon"]

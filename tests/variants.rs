@@ -45,6 +45,19 @@ fn a_variant_replaces_the_original_in_the_whole_program() {
 }
 
 #[test]
+fn a_file_that_a_variant_includes_reaches_its_own_modules() {
+    let s = space();
+    s.put("math/fast.h", "#define FAST 1\n");
+    s.edit("math/robin.toml", "\"-DFAST=1\"", "\"-include\", \"math/fast.h\"");
+    // The compiler puts this into whoever imports it.
+    s.edit("math/math.cppm", "#ifdef FAST\n", "#ifdef FAST\nconstexpr int one = 1;\n");
+    s.edit("math/math.cppm", "#else\n", "#else\nconstexpr int one = 7;\n");
+    s.edit("math/inner.cpp", "base() / 10 + 1", "base() / 10 + one");
+    s.build(&["debug"]);
+    assert_eq!((run(&s, "plain"), run(&s, "fast")), ("math 1 100\n".into(), "math 2 200\n".into()));
+}
+
+#[test]
 fn other_programs_keep_the_original() {
     let s = space();
     s.build(&["debug"]);

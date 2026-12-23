@@ -1,0 +1,69 @@
+# Link lists
+
+A link list is a target for a program that another tool links, such as Cargo. It takes `deps`, `link_deps`,
+`link_whole`, `link_flags`, `system_libs`, `only` and `when`, which mean the same as for an executable:
+
+```toml
+[link_list.app]
+deps = ["engine", "ui"]
+link_whole = ["plugins"]
+```
+
+`robin build <build>:app` builds the libraries and all they need, puts their archives in `.robin/out/<build>`, and writes
+`.robin/out/<build>/app.link.json`. It writes that file only if its contents change, which they do whenever an archive
+changes. A tool that goes by the file's time does nothing after a build that changed nothing.
+
+## The file
+
+| Key | Value |
+|---|---|
+| `version` | `1`. It changes only if programs that read the file would have to change. New keys may appear without that, so ignore those you do not know |
+| `name`, `build` | The names of the target and the build |
+| `archives` | A list of the archives, each before those it needs |
+| `objects` | A list of objects to link besides, which have the code of `import std` |
+| `link_flags` | The platform's, the profile's and the libraries' `link_flags`, as the compiler gets them |
+| `system_libs` | The system's libraries that the code needs, without the `lib` and the ending |
+
+An archive has these keys, and an object has the `path` and the `hash`:
+
+| Key | Value |
+|---|---|
+| `target` | The library's name |
+| `kind` | `library`, or `cargo target` for one that Cargo built |
+| `path` | The file, relative to the workspace. Its name is `lib<target>.a` |
+| `whole` | Whether to link every object in it, also those that nothing calls |
+| `hash` | It changes with the file's contents |
+
+## With Cargo
+
+This build script links a Rust program with `app`, whose workspace is the folder above the package. It uses the crate
+`serde_json`. Run `robin build release:app` before Cargo.
+
+```rust
+fn main() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let file = root.join(".robin/out/release/app.link.json");
+    println!("cargo:rerun-if-changed={}", file.display());
+    let list: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(list["version"], 1);
+
+    let link = |arg: &str| println!("cargo:rustc-link-arg={arg}");
+    let path = |entry: &serde_json::Value| root.join(entry["path"].as_str().unwrap()).display().to_string();
+    list["objects"].as_array().unwrap().iter().for_each(|object| link(&path(object)));
+    for archive in list["archives"].as_array().unwrap() {
+        if archive["whole"] == true {
+            link("-Wl,--whole-archive");
+        }
+        link(&path(archive));
+        if archive["whole"] == true {
+            link("-Wl,--no-whole-archive");
+        }
+    }
+    for library in list["system_libs"].as_array().unwrap() {
+        link(&format!("-l{}", library.as_str().unwrap()));
+    }
+    link("-lstdc++");
+}
+```
+
+If the C++ code calls the Rust code too, put the archives between `-Wl,--start-group` and `-Wl,--end-group`.

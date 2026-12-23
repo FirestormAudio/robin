@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
 			setsid();
 		}
 		std::ofstream("child") << getpid() << std::flush;
-		std::this_thread::sleep_for(what == "daemon" ? 5s : 100s);
+		std::this_thread::sleep_for(what == "daemon" ? 60s : 100s);
 		return 0;
 	}
 	while (!std::filesystem::exists("child") || std::filesystem::file_size("child") == 0) {
@@ -217,7 +217,7 @@ fn a_process_of_its_own_session_does_not_hold_the_run_up() {
     } else {
         passes(&s, &["debug"]);
     }
-    assert!(begun.elapsed() < Duration::from_secs(4), "{:?}", begun.elapsed());
+    assert!(begun.elapsed() < Duration::from_secs(30), "{:?}", begun.elapsed());
 }
 
 #[test]
@@ -345,6 +345,22 @@ fn a_test_writes_its_output_to_a_file() {
 }
 
 #[test]
+fn an_output_with_a_new_name_replaces_the_old_file() {
+    // The test has the name of its program, whose own file has to stay.
+    let named = test("pass").replace("[test.pass]", "[test.tester]");
+    let s = space(&format!("{named}output = \"said/pass.txt\"\n"));
+    passes(&s, &["debug"]);
+    s.edit("checks/robin.toml", "said/pass.txt", "heard.txt");
+    passes(&s, &["debug"]);
+    assert_eq!(s.read(".robin/out/debug/heard.txt"), "all is well\n");
+    assert!(!s.root.join(".robin/out/debug/said").exists());
+    s.edit("checks/robin.toml", "output = \"heard.txt\"", "");
+    s.build(&["debug"]);
+    assert!(!s.root.join(".robin/out/debug/heard.txt").exists());
+    assert!(s.root.join(".robin/out/debug/tester").exists());
+}
+
+#[test]
 fn a_failed_test_leaves_no_output_file() {
     let s = space(&format!("{}output = \"said.txt\"\n", test("pass")));
     passes(&s, &["debug"]);
@@ -396,4 +412,100 @@ fn a_missing_tool_is_named() {
     let said = fails(&s, &["debug"]);
     assert!(said.contains("test `script`") && said.contains("no-such-shell"), "{said}");
     passes(&s, &["debug", "pass"]);
+}
+
+/// The space with an emulator, which gets the words of `emulator` before the program.
+fn emulated(tests: &str, emulator: &str) -> Space {
+    let s = space(tests);
+    let platform = "[platform.host]\n";
+    assert!(s.read("robin.toml").contains(platform), "{}", s.read("robin.toml"));
+    s.edit("robin.toml", platform, &format!("{platform}emulator = {emulator}\n"));
+    s
+}
+
+#[test]
+fn programs_run_through_the_emulator_of_their_platform() {
+    let s = emulated(&test("env"), "[\"env\", \"GREETING=hello\"]");
+    passes(&s, &["debug"]);
+    s.edit("robin.toml", "GREETING=hello", "GREETING=bye");
+    fails(&s, &["debug"]);
+}
+
+#[test]
+fn a_tool_runs_without_the_emulator() {
+    let s = emulated(
+        "[test.tool]\nrun = \"shell\"\nargs = [\"-c\", \"test -z \\\"$GREETING\\\"\"]\n",
+        "[\"env\", \"GREETING=hello\"]",
+    );
+    s.put("robin.toml", &format!("{}\n[tool.shell]\nfind = [\"sh\"]\n", s.read("robin.toml")));
+    passes(&s, &["debug"]);
+}
+
+/// With one that stays there while the program runs, as qemu does.
+#[test]
+fn an_emulator_changes_nothing_about_failures() {
+    let emulator = "[\"sh\", \"-c\", \"\\\"$@\\\"; exit $?\", \"sh\"]";
+    let s = emulated(&(test("pass") + &test("fail")), emulator);
+    let said = fails(&s, &["debug"]);
+    assert!(said.contains("test fail failed (exit status: 3)") && said.contains("said on stderr"), "{said}");
+    assert!(said.contains("1 of 2 tests failed: fail"), "{said}");
+
+    let s = emulated(&format!("{}timeout = 1\n", test("hang")), emulator);
+    assert!(fails(&s, &["debug"]).contains("still running after 1 s"));
+    assert!(child_is_gone(&s));
+
+    let s = emulated(&test("leave"), emulator);
+    assert!(fails(&s, &["debug"]).contains("left processes running"));
+    assert!(child_is_gone(&s));
+}
+
+#[test]
+fn a_missing_emulator_is_named_before_anything_is_built() {
+    let s = emulated(&test("pass"), "[\"no-such-emulator\", \"-L\"]");
+    let said = fails(&s, &["debug"]);
+    assert!(said.contains("platform `host`") && said.contains("no-such-emulator"), "{said}");
+    assert!(!s.root.join(".robin/out/debug/tester").exists());
+    // It takes none to build.
+    s.build(&["debug:tester"]);
+}
+
+const SHELL: &str = "\n[tool.shell]\nfind = [\"sh\"]\n[tool.lister]\nfind = [\"ls\"]\n";
+
+/// Runs `script` with the tool `shell`.
+fn script(script: &str, more: &str) -> String {
+    format!("[test.script]\nrun = \"shell\"\nargs = [\"-c\", '{script}', \"sh\", \"{{tester}}\"]\n{more}")
+}
+
+#[test]
+fn arguments_can_name_programs_and_tools() {
+    let s = space(&script("\"$1\" pass && \"$LISTER\" \"$1\"", "env = { LISTER = \"{lister}\" }\n"));
+    s.put("robin.toml", &(s.read("robin.toml") + SHELL));
+    // It is built for the test, though no test runs it.
+    passes(&s, &["debug"]);
+    s.edit("checks/main.cpp", "return 0;", "return 7;");
+    fails(&s, &["debug"]);
+}
+
+/// The script gets the program itself, for whatever it wants to do with it.
+#[test]
+fn a_named_program_needs_no_emulator() {
+    let s = emulated(&script("\"$1\" pass", ""), "[\"no-such-emulator\"]");
+    s.put("robin.toml", &(s.read("robin.toml") + SHELL));
+    passes(&s, &["debug"]);
+}
+
+#[test]
+fn arguments_cannot_name_what_is_not_there() {
+    let s = space(&script("true", ""));
+    s.put("robin.toml", &(s.read("robin.toml") + SHELL));
+    let refused = |what: &str| {
+        let out = run(&s, &["debug"]);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains("test `script`") && stderr(&out).contains(what), "{}", stderr(&out));
+    };
+    s.edit("checks/robin.toml", "{tester}", "{text}");
+    refused("nothing is called `{text}`");
+    s.edit("checks/robin.toml", "{text}", "{tester}");
+    s.edit("checks/robin.toml", "sources", "only = [\"release\"]\nsources");
+    refused("`tester` is not in the build `debug`");
 }

@@ -1,5 +1,5 @@
 [library.synth]
-use = ["deluge_library"]
+use = ["deluge_library", "dsp_code"]
 sources = ["**/*.cpp"]
 public.include_dirs = [".."]
 include_dirs = ["../deluge"]

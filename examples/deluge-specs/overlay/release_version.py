@@ -1,17 +1,18 @@
-"""Writes the release version header of a build without a version. Usage: release_version.py <template> <header>"""
+"""Writes the header with the release version. Usage: release_version.py <template> <header> <major>.<minor>.<patch>"""
 
 import sys
 from pathlib import Path
 
+template, header = map(Path, sys.argv[1:3])
+major, minor, patch = sys.argv[3].split(".")
 VALUES = {
-    "@RELEASE_VERSION_MAJOR@": "0",
-    "@RELEASE_VERSION_MINOR@": "0",
-    "@RELEASE_VERSION_PATCH@": "0",
+    "@RELEASE_VERSION_MAJOR@": major,
+    "@RELEASE_VERSION_MINOR@": minor,
+    "@RELEASE_VERSION_PATCH@": patch,
     "@RELEASE_PRERELEASE@": "",
     "@RELEASE_IS_RELEASE@": "false",
 }
 
-template, header = map(Path, sys.argv[1:])
 text = template.read_text(encoding="utf-8")
 for name, value in VALUES.items():
     text = text.replace(name, value)

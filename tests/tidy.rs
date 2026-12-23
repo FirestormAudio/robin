@@ -86,3 +86,13 @@ fn a_program_from_the_cache_can_be_debugged() {
     let found = tool(&["dwarfdump", "--name", "main", "prog.dSYM"]);
     assert!(found.contains("DW_TAG_subprogram"), "{found}");
 }
+
+#[test]
+fn a_target_may_be_named_like_a_test() {
+    let s = Space::small();
+    s.put("extra/robin.toml", "[library.\"test foo\"]\nsources = [\"a.cpp\"]\n");
+    s.put("extra/a.cpp", "int a;\n");
+    s.build(&["debug"]);
+    s.build(&["debug"]);
+    assert!(s.root.join(".robin/out/debug/libtest foo.a").exists());
+}

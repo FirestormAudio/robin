@@ -1,0 +1,167 @@
+//! Lists of what another linker has to link.
+mod common;
+use common::{Space, stderr};
+use serde_json::Value;
+#[cfg(target_os = "linux")]
+use std::process::Command;
+
+/// `bundle` needs `two`, which needs `one`. `extra` is nobody's.
+fn space() -> Space {
+    let s = Space::small();
+    s.put("one/robin.toml", "[library.one]\nsources = [\"one.cpp\"]\n[library.extra]\nsources = [\"extra.cpp\"]\n");
+    s.put("one/one.cpp", "int one() { return 1; }\n");
+    s.put("one/extra.cpp", "int extra() { return 1; }\n");
+    let two = "[library.two]\nsources = [\"two.cpp\"]\nprivate_deps = [\"one\"]\nlink_flags = [\"-Wl,-z,now\"]\nsystem_libs = [\"m\"]\n";
+    s.put("two/robin.toml", two);
+    s.put("two/two.cpp", "int one();\nextern \"C\" int two() { return one() + 1; }\n");
+    s.put("list/robin.toml", "[link_list.bundle]\ndeps = [\"two\"]\nlink_whole = [\"one\"]\n");
+    s
+}
+
+fn list(s: &Space, build: &str) -> Value {
+    serde_json::from_str(&s.read(&format!(".robin/out/{build}/bundle.link.json"))).unwrap()
+}
+
+fn texts(value: &Value, key: &str) -> Vec<String> {
+    let all = value.as_array().unwrap().iter();
+    all.map(|v| if key.is_empty() { v } else { &v[key] }.as_str().unwrap().to_string()).collect()
+}
+
+fn refused(s: &Space, what: &str) {
+    let out = s.try_build(&["debug"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains(what), "{}", stderr(&out));
+}
+
+#[test]
+fn lists_what_a_program_would_be_linked_with() {
+    let s = space();
+    let made = s.build(&["debug:bundle"]).list();
+    assert!(!made.iter().any(|a| a.contains("extra")), "{made:?}");
+    let list = list(&s, "debug");
+    assert_eq!((&list["version"], &list["name"], &list["build"]), (&1.into(), &"bundle".into(), &"debug".into()));
+    let archives = &list["archives"];
+    // Each before those it needs.
+    assert_eq!(texts(archives, "target"), ["two", "one"]);
+    assert_eq!(texts(archives, "path"), [".robin/out/debug/libtwo.a", ".robin/out/debug/libone.a"]);
+    assert_eq!(texts(archives, "kind"), ["library", "library"]);
+    assert_eq!((&archives[0]["whole"], &archives[1]["whole"]), (&false.into(), &true.into()));
+    assert!(texts(archives, "path").iter().all(|path| s.root.join(path).is_file()));
+    assert_eq!(
+        (texts(&list["link_flags"], ""), texts(&list["system_libs"], "")),
+        (vec!["-Wl,-z,now".into()], vec!["m".into()])
+    );
+    assert_eq!(list["objects"], Value::Array(vec![]));
+}
+
+#[test]
+fn changes_only_if_an_archive_does() {
+    let s = space();
+    s.build(&["release:bundle"]);
+    let path = s.root.join(".robin/out/release/bundle.link.json");
+    let time = || std::fs::metadata(&path).unwrap().modified().unwrap();
+    let (first, hashes) = (time(), texts(&list(&s, "release")["archives"], "hash"));
+    s.put("two/two.cpp", &(s.read("two/two.cpp") + "// more, which debug information would show\n"));
+    s.build(&["release:bundle"]);
+    assert_eq!(time(), first);
+    s.edit("one/one.cpp", "return 1", "return 2");
+    s.build(&["release:bundle"]);
+    let now = texts(&list(&s, "release")["archives"], "hash");
+    assert!(time() != first && now[0] == hashes[0] && now[1] != hashes[1]);
+    // It is there again if somebody has removed it.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(s.root.join(".robin/out/release/libone.a")).unwrap();
+    s.build(&["release:bundle"]);
+    assert!(path.is_file() && s.root.join(".robin/out/release/libone.a").is_file());
+}
+
+#[test]
+fn has_the_objects_of_std() {
+    let s = space();
+    s.put("two/two.cpp", "import std;\nint one();\nextern \"C\" int two() { return std::max(one(), 2); }\n");
+    s.build(&["debug:bundle"]);
+    let list = list(&s, "debug");
+    let paths = texts(&list["objects"], "path");
+    assert!(!paths.is_empty() && paths.iter().all(|p| s.root.join(p).is_file()), "{paths:?}");
+}
+
+#[test]
+fn is_no_library_or_program() {
+    let s = space();
+    s.edit("list/robin.toml", "deps", "flags = [\"-g\"]\ndeps");
+    refused(&s, "link list `bundle`: `flags` means nothing here");
+    s.edit("list/robin.toml", "flags = [\"-g\"]\n", "");
+    s.edit("one/robin.toml", "[library.extra]", "[library.extra]\ndeps = [\"bundle\"]");
+    refused(&s, "`bundle` is a link list, which nothing can depend on");
+}
+
+#[test]
+fn query_describes_it() {
+    let s = space();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_robin"));
+    let out =
+        command.args(["query", "debug", "bundle", "-C"]).arg(&s.root).env("ROBIN_CACHE", &s.cache).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let bundle = &serde_json::from_slice::<Value>(&out.stdout).unwrap()["targets"]["bundle"];
+    assert_eq!(
+        (bundle["kind"].as_str(), texts(&bundle["links"], "")),
+        (Some("link list"), vec!["two".into(), "one".into()])
+    );
+    assert_eq!(texts(&bundle["outputs"], ""), [".robin/out/debug/bundle.link.json"]);
+}
+
+/// Reads what it needs and nothing else, so that new keys do no harm.
+#[cfg(target_os = "linux")]
+const BUILD_SCRIPT: &str = r#"
+fn main() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let list = root.join(".robin/out/debug/bundle.link.json");
+    println!("cargo:rerun-if-changed={}", list.display());
+    let text = std::fs::read_to_string(&list).unwrap();
+    for part in text.split("\"path\":\"").skip(1) {
+        let path = root.join(part.split('"').next().unwrap());
+        println!("cargo:rustc-link-arg={}", path.display());
+    }
+}
+"#;
+
+/// Cargo builds the program again only if what it links has changed.
+#[cfg(target_os = "linux")]
+#[test]
+fn cargo_can_link_by_it() {
+    let s = space();
+    s.put("rust/Cargo.toml", "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n");
+    s.put("rust/build.rs", BUILD_SCRIPT);
+    let main = "unsafe extern \"C\" { fn two() -> i32; }\nfn main() { std::process::exit(unsafe { two() }) }\n";
+    s.put("rust/src/main.rs", main);
+    let build = || {
+        s.build(&["debug:bundle"]);
+        let out = Command::new("cargo")
+            .args(["build", "--offline"])
+            .current_dir(s.root.join("rust"))
+            .env("CARGO_TARGET_DIR", s.root.join("rust/target"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let code = Command::new(s.root.join("rust/target/debug/user")).status().unwrap().code();
+        (stderr(&out).contains("Compiling"), code)
+    };
+    assert_eq!(build(), (true, Some(2)));
+    assert_eq!(build(), (false, Some(2)));
+    s.edit("one/one.cpp", "return 1", "return 4");
+    assert_eq!(build(), (true, Some(5)));
+    s.edit("one/extra.cpp", "return 1", "return 4");
+    assert_eq!(build(), (false, Some(5)));
+}
+
+/// What only a link list needs is fetched for it.
+#[test]
+fn its_dependencies_are_fetched() {
+    let s = space();
+    let fetch = "\n[fetch.far]\ngit = \"/no/such/repository\"\ncommit = \"0123456789012345678901234567890123456789\"\nmanifest = \"far.toml\"\n";
+    s.put("robin.toml", &(s.read("robin.toml") + fetch));
+    s.put("far.toml", "[library.far]\npublic.include_dirs = [\".\"]\n");
+    s.edit("list/robin.toml", "[\"two\"]", "[\"two\", \"far\"]");
+    let out = s.try_build(&["debug:bundle"]);
+    assert!(!out.status.success() && stderr(&out).contains("no/such/repository"), "{}", stderr(&out));
+}

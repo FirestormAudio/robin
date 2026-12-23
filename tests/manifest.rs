@@ -101,13 +101,6 @@ fn duplicate_target_names_both_files() {
 }
 
 #[test]
-fn unsupported_kinds_say_so() {
-    let dir = workspace(&[("a/robin.toml", "[plugin.x]\nsources = [\"x.cpp\"]\n")]);
-    let e = error(&dir);
-    assert!(e.contains("`plugin` targets are not supported"), "{e}");
-}
-
-#[test]
 fn when_takes_declared_names() {
     let lib =
         "[library.a]\nsources = [\"x.cpp\"]\nwhen.device.flags = [\"-marm\"]\nwhen.sink.host.sources = [\"h.cpp\"]\n";

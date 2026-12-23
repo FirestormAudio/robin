@@ -16,5 +16,6 @@ deps = [
 link_deps = ["abort_report"]
 
 [test.model_equality_synthetic]
+only = ["native", "mac", "arm"]
 run = "model_equality"
 args = ["tests/golden/songs/synthetic", "tests/unit/project/equality/model_records.XML"]

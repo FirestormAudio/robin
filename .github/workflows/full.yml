@@ -12,7 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: full-${{ github.ref }}
+  # Those of every night take hours, and pushes do not wait for them.
+  group: full-${{ github.event_name }}-${{ github.ref }}
 
 jobs:
   macos:
@@ -34,3 +35,68 @@ jobs:
       runner: macos-26 # the specs read a double with std::from_chars, which needs it
       toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
       deluge: true
+  # The rest of what Deluge builds for a computer. It takes hours, so not for every push.
+  deluge-builds:
+    if: github.event_name != 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tests for the device's processor
+            check: check.py --arm --flags-only
+            tree: tests/trees/arm
+            build: test-arm
+          - name: app
+            check: check_app.py
+            tree: src/platform/host
+            build: host-app
+          - name: app for the device's processor
+            check: check_app.py --build host-app-arm
+            tree: src/platform/host
+            build: host-app-arm
+            settings: -DCMAKE_TOOLCHAIN_FILE=$PWD/src/platform/host/arm-linux-toolchain.cmake
+          - name: app with sanitizers
+            check: check_app.py --build host-app-asan
+            tree: src/platform/host
+            build: host-app-asan
+            settings: -DDELUGE_SIM_SANITIZE=ON
+          - name: sanitizers
+            check: check_sanitized.py
+          - name: plugins
+            check: check_clap.py
+    name: Deluge's ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      DELUGE_HOST_LLVM: /usr/lib/llvm-23
+      DELUGE_LLVM_ROOT: /usr/lib/llvm-23
+    steps:
+      - name: Install git
+        run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates git
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SynthstromAudible/DelugeFirmware
+          ref: ac62ec254ac142576874add4b74398eda6f350ce
+          path: target/deluge
+      - run: |
+          .github/ubuntu.sh
+          echo "$DELUGE_LLVM_ROOT/bin" >> "$GITHUB_PATH" # some tests run its tools
+      - run: .github/deluge-toolchain.sh dbt-toolchain-30-linux-x86_64.tar.gz
+      # Robin's flags are compared with those of CMake's build, which only has to be configured for that.
+      - name: Configure Deluge's own build
+        if: matrix.tree
+        run: |
+          cd target/deluge
+          cmake -S ${{ matrix.tree }} -B build/${{ matrix.build }} -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_C_COMPILER=$DELUGE_LLVM_ROOT/bin/clang -DCMAKE_CXX_COMPILER=$DELUGE_LLVM_ROOT/bin/clang++ \
+            ${{ matrix.settings }}
+      - name: Build and check
+        run: |
+          cargo build --release
+          set -- ${{ matrix.check }}
+          python3 "examples/deluge-specs/$1" target/deluge target "${@:2}" --toolchain "$DBT" --plain-clang

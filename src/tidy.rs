@@ -1,5 +1,6 @@
 //! Removes Robin's own files that nobody needs any more.
 use crate::cache::{Cache, write_whole};
+use crate::manifest::{Kind, Workspace};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, FileTimes};
 use std::path::Path;
@@ -15,8 +16,15 @@ const UNUSED: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// For each build, what Robin has put in its folder of outputs, each with its target.
 const PLACED: &str = ".robin/placed";
 
-/// The files of a build's outputs, each with the target that made it.
+/// The files of a build's outputs, each with the target that made it, or `of_test`.
 pub type Placed = BTreeMap<String, String>;
+
+const TEST: &str = "\0test ";
+
+/// How the record names the test `name`, which may have the name of a target too.
+pub fn of_test(name: &str) -> String {
+    format!("{TEST}{name}")
+}
 
 /// How long ago `time` was; no time at all, if it is yet to come.
 fn since(time: std::io::Result<SystemTime>) -> Duration {
@@ -64,18 +72,26 @@ fn sweep_folder(folder: &Path) -> bool {
 /// Adds to the record of what is in a build's folder of outputs.
 pub fn placed(root: &Path, cache: &Cache, build: &str, new: Placed) {
     if !new.is_empty() {
-        outputs(root, cache, BTreeMap::from([(build.to_string(), new)]), |_| true, |_| true);
+        outputs(root, cache, BTreeMap::from([(build.to_string(), new)]), |_| true, |_, _| true);
     }
 }
 
-/// Adds to the record of what is in the builds' folders of outputs, and removes what came from targets and builds
-/// that the workspace no longer has.
+/// Whether the workspace still has the file `path` from `owner`, as the record names it.
+pub fn is_wanted(ws: &Workspace, path: &str, owner: &str) -> bool {
+    match owner.strip_prefix(TEST) {
+        Some(test) => ws.tests.get(test).is_some_and(|test| test.output.as_deref() == Some(path)),
+        None => ws.libraries.get(owner).is_some_and(|l| l.kind != Kind::Plugin || l.plugin_file(owner) == path),
+    }
+}
+
+/// Adds to the record of what is in the builds' folders of outputs, and removes what the workspace no longer has.
+/// `is_wanted` gets a file and its owner.
 pub fn outputs(
     root: &Path,
     cache: &Cache,
     mut new: BTreeMap<String, Placed>,
     has_build: impl Fn(&str) -> bool,
-    has_target: impl Fn(&str) -> bool,
+    is_wanted: impl Fn(&str, &str) -> bool,
 ) {
     let records = root.join(PLACED);
     let mut builds: BTreeSet<String> = new.keys().cloned().collect();
@@ -87,8 +103,8 @@ pub fn outputs(
         let before = std::fs::read(&record).ok().and_then(read).unwrap_or_default();
         let mut now = before.clone();
         now.extend(new.remove(&build).unwrap_or_default());
-        now.retain(|file, target| {
-            if has_build(&build) && has_target(target) {
+        now.retain(|file, owner| {
+            if has_build(&build) && is_wanted(file, owner) {
                 return true;
             }
             let path = folder.join(file);

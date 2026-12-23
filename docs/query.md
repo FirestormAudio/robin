@@ -18,6 +18,7 @@ robin query debug | jq '.targets[].sources[] | select(.reads | index("src/config
 | `version` | `1`. It changes only if programs that read the document would have to change. New keys may appear without that |
 | `build` | The build's name |
 | `options` | The value of each option, with those of `--option` |
+| `emulator` | The words to put before a program to run it, if the platform has an emulator |
 | `targets` | An object with each target by its name |
 | `tests` | An object with each test by its name. With targets on the command line, only the tests that run one of those in the document |
 
@@ -28,11 +29,11 @@ runs in the workspace's folder.
 
 | Key | Value |
 |---|---|
-| `kind` | `library`, `executable` or `cargo` |
+| `kind` | `library`, `executable`, `plugin`, `cargo target` or `link list` |
 | `folder` | The folder of its `robin.toml` |
 | `deps` | The targets it lists |
 | `variant_of` | For a variant, its original |
-| `links` | For an executable, all the libraries in it, each before those it needs |
+| `links` | For an executable, a plugin or a link list, all the libraries in it, each before those it needs |
 | `outputs` | The files that `robin build` makes of it. A library without sources has none |
 | `sources` | A list of its sources, without headers |
 

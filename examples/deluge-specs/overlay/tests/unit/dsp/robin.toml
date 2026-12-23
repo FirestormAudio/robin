@@ -1,5 +1,6 @@
 # Like CMake, only for Linux.
 [specs.dsp_specs]
+only = ["native", "arm"]
 sources = ["**/*_spec.cpp"]
 support = [
     "alloc_seams.cpp",
@@ -10,19 +11,28 @@ support = [
 ]
 include_dirs = ["../../../src/deluge", "../../../src", "../../../include"]
 deps = ["synth", "dsp_float", "dsp_closure", "gfx_oled", "argon", "neon"]
-labels = ["linux"]
+host_sources = [
+    "triangle_distribution_spec.cpp",
+    "reference_mi_drums_spec.cpp",
+    "reference_mi_macro_spec.cpp",
+    "mi_physical_reference_spec.cpp",
+    "analog_drums_reference_spec.cpp",
+]
+arm_support = ["reference_neon_fm_kernel.s"]
+arm_defines = ["DSP_SPEC_ON_QEMU", "DELUGE_DX7_ASM_PIN=1"]
 
 # The one of them that CMake also builds elsewhere.
 [specs.dsp_portable_specs]
+only = ["mac"]
 sources = ["triangle_distribution_spec.cpp"]
 include_dirs = ["../../../src/deluge", "../../../src"]
 shared_names = ["triangle_distribution_spec"]
-labels = ["mac"]
 
 # The synth library's core needs nothing of the app.
 deps = ["dsp_core"]
 
 [executable.synth_link_test]
+only = ["native"]
 sources = [
     "synth_link_main.cpp",
     "../../../src/synth/matrix/compiler.cpp",
@@ -42,4 +52,3 @@ link_flags = ["-Wl,--no-undefined"]
 
 [test.synth_link_test]
 run = "synth_link_test"
-labels = ["linux"]

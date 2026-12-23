@@ -72,7 +72,6 @@ defines = ["_GNU_SOURCE"]
 
 [platform.native]
 toolchain = "host"
-flags = ["-Wno-unknown-warning-option", "-ggdb3"]
 cxx_flags = ["-std=gnu++26"]
 c_flags = ["-std=gnu23"]
 
@@ -86,6 +85,7 @@ defines = ["NDEBUG"]
 lto = "thin"
 
 [profile.spec]
+flags = ["-Wno-unknown-warning-option", "-ggdb3"]
 speed = ["-Og"]
 size = ["-Og"]
 defines = ["_GLIBCXX_ASSERTIONS"]
@@ -110,6 +110,27 @@ default = "off"
 values = ["off", "on"]
 default = "off"
 
+# Whether the contracts' audits run. The device has no room for them in a release.
+[option.audit]
+values = ["off", "on"]
+default = "on"
+
+# For tests in an emulator.
+[profile.plain]
+flags = ["-fno-pie", "-Wno-psabi"]
+link_flags = ["-no-pie"]
+defines = ["_GLIBCXX_ASSERTIONS"]
+
+# The app on a computer, as src/platform/host/CMakeLists.txt builds it.
+[profile.app]
+flags = ["-fsigned-char", "-g", "-fconstexpr-steps=100000000", "-ffunction-sections", "-fdata-sections"]
+defines = [
+    "_GLIBCXX_USE_TBB_PAR_BACKEND=0", # libstdc++'s parallel algorithms would need TBB
+    "DELUGE_DETERMINISTIC_ALLOC",
+    "DELUGE_HOST",
+    "DELUGE_PARAM_DUMP",
+]
+
 [build.device-debug]
 platform = "device"
 profile = "debug"
@@ -117,7 +138,7 @@ profile = "debug"
 [build.device-release]
 platform = "device"
 profile = "release"
-options = { log_floor = "off" }
+options = { log_floor = "off", audit = "off" }
 
 [build.host]
 platform = "native"

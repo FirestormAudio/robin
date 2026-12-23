@@ -1,5 +1,8 @@
 //! Turns the manifests and a build name into compile units with their flags.
-use crate::manifest::{Command, Intent, Kind, Lto, Public, Settings, Std, Test, When, Workspace, glob};
+use crate::graph::TAKES_VALUE;
+use crate::manifest::{
+    Command, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, When, Workspace, glob,
+};
 use crate::{Error, Result, fail, fetch, files};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,7 +41,7 @@ pub struct Unit {
     pub language: Language,
     /// Flags a module this unit imports must also be built with.
     pub context_flags: Vec<String>,
-    /// Defines and include folders: they stay with the source, whoever it is compiled for.
+    /// Defines, include folders and included files: they stay with the source, whoever it is compiled for.
     pub local_flags: Vec<String>,
     /// Whether it has settings of its own, which keep it out of batches.
     pub special: bool,
@@ -70,6 +73,8 @@ pub struct Library {
     pub unity: Option<usize>,
     /// How Cargo builds it, if it does.
     pub cargo: Option<Cargo>,
+    /// What its file is called, if it is a program or a plugin.
+    pub output: String,
 }
 
 #[derive(Debug, Clone)]
@@ -91,12 +96,17 @@ pub struct Resolved {
     pub options: BTreeMap<String, String>,
     /// Dependencies come before the libraries that use them.
     pub libraries: Vec<Library>,
+    /// The targets that this build does not have, and which names do.
+    pub elsewhere: BTreeMap<String, Vec<String>>,
     pub commands: BTreeMap<String, Command>,
     pub std: Option<Std>,
     /// The platform's and profile's flags for C++, which `import std` starts from.
     pub platform_flags: Vec<String>,
     /// What the objects of the `std` modules are compiled with.
     pub std_flags: Vec<String>,
+    /// The platform, for messages, and what its programs run with: a program and its first arguments, or nothing.
+    pub platform: String,
+    pub emulator: Vec<String>,
     /// The platform's and profile's flags for linking.
     pub link_flags: Vec<String>,
     pub tests: BTreeMap<String, Test>,
@@ -105,6 +115,14 @@ pub struct Resolved {
 impl Resolved {
     pub fn library(&self, name: &str) -> &Library {
         self.libraries.iter().find(|l| l.name == name).expect("dependencies are checked on loading")
+    }
+
+    /// Fails if `name` is a target of other builds only.
+    pub fn check_has(&self, name: &str) -> Result<()> {
+        match self.elsewhere.get(name) {
+            Some(only) => Err(not_here(name, &self.build, only)),
+            None => Ok(()),
+        }
     }
 
     /// The libraries that `name` is linked with, each before those it needs itself. A variant is in the place of its
@@ -125,15 +143,16 @@ impl Resolved {
         if self.libraries.iter().all(|l| l.variant_of.is_none()) {
             return Ok(());
         }
-        for program in self.libraries.iter().filter(|l| l.kind == Kind::Executable) {
+        for program in self.libraries.iter().filter(|l| l.kind.is_linked()) {
             let mut variants: BTreeMap<&str, &str> = BTreeMap::new();
             for name in self.needed(&program.name) {
                 if let Some(original) = &self.library(name).variant_of
                     && let Some(other) = variants.insert(original, name)
                 {
                     fail!(
-                        "{}: executable `{}` gets two variants of `{original}`, `{other}` and `{name}`",
+                        "{}: {} `{}` gets two variants of `{original}`, `{other}` and `{name}`",
                         program.file,
+                        program.kind,
                         program.name
                     );
                 }
@@ -178,25 +197,21 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     };
 
     let profile = &ws.profiles[&chosen.profile];
-    let mut platform_flags = BTreeMap::new();
-    for language in Language::ALL {
-        let mut flags = platform.flags.clone();
-        flags.extend_from_slice(only(language, &platform.cxx_flags, &platform.c_flags));
-        flags.extend(platform.defines.iter().map(|d| format!("-D{d}")));
-        flags.extend(profile.flags.iter().cloned());
-        flags.extend_from_slice(only(language, &profile.cxx_flags, &profile.c_flags));
-        flags.extend(profile.defines.iter().map(|d| format!("-D{d}")));
-        flags.extend(profile.lto.map(|lto| match lto {
-            Lto::Thin => "-flto=thin".to_string(),
-            Lto::Full => "-flto=full".to_string(),
-        }));
-        let flags = active.expand_all(&flags).map_err(|e| in_file("robin.toml", &format!("build `{build}`"), e))?;
-        platform_flags.insert(language, flags);
-    }
+    let flags_for = |sanitized: bool| -> Result<PlatformFlags> {
+        let of = |language| {
+            let flags = active.expand_all(&common_flags(platform, profile, language, sanitized));
+            Ok((language, flags.map_err(|e| in_file("robin.toml", &format!("build `{build}`"), e))?))
+        };
+        Language::ALL.into_iter().map(of).collect()
+    };
+    let own_flags = flags_for(true)?;
+    // For fetched code and `std`.
+    let mut platform_flags = flags_for(profile.sanitize_all)?;
 
     let mut libraries = Vec::new();
     for name in ordered(ws, &active)? {
-        libraries.push(active.library(name, &platform_flags)?);
+        let flags = if ws.libraries[name].fetched { &platform_flags } else { &own_flags };
+        libraries.push(active.library(name, flags)?);
     }
     let mut commands = BTreeMap::new();
     for (name, command) in &ws.commands {
@@ -213,7 +228,10 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     let in_build = |e| in_file("robin.toml", &format!("build `{build}`"), e);
     let mut std_flags = platform_flags[&Language::Cxx].clone();
     std_flags.extend(active.expand_all(&profile.speed).map_err(in_build)?);
+    take_included(&mut std_flags);
     let mut link_flags = active.expand_all(&platform.link_flags).map_err(in_build)?;
+    // For the sanitizer's own library.
+    link_flags.extend(sanitizers(profile));
     link_flags.extend(active.expand_all(&profile.link_flags).map_err(in_build)?);
     let std = match &ws.toolchains[&platform.toolchain].std {
         None => None,
@@ -226,9 +244,25 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         }),
     };
     let mut tests = BTreeMap::new();
-    for (name, test) in &ws.tests {
-        // What is only known during a build is of no use to a test.
-        let fill = |text: &String| expand(&active.expand(text)?, |_| None);
+    let has_program = |test: &Test| ws.libraries.get(&test.run).is_none_or(|l| active.has(&l.settings.only));
+    for (name, test) in ws.tests.iter().filter(|(_, test)| active.has(&test.only) && has_program(test)) {
+        // The programs and tools it names stay in, and `robin test` fills them in. Nothing else that is only known
+        // during a build is of use to it.
+        let is_program = |name: &str| {
+            ws.tools.contains_key(name)
+                || ws.libraries.get(name).is_some_and(|l| matches!(l.kind, Kind::Executable | Kind::Plugin))
+        };
+        let kept = |name: &str| is_program(name).then(|| format!("{{{name}}}"));
+        let fill = |text: &String| {
+            let text = expand(text, |name| kept(name).or_else(|| active.expand(&format!("{{{name}}}")).ok()))?;
+            let text = expand(&text, kept)?;
+            for name in names(&text) {
+                if let Some(library) = ws.libraries.get(&name).filter(|l| !active.has(&l.settings.only)) {
+                    return Err(not_here(&name, build, &library.settings.only));
+                }
+            }
+            Ok(text)
+        };
         let expanded = || -> Result<Test> {
             Ok(Test {
                 args: test.args.iter().map(fill).collect::<Result<_>>()?,
@@ -244,14 +278,62 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         toolchain: platform.toolchain.clone(),
         options: active.options.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(),
         libraries,
+        elsewhere: ws
+            .libraries
+            .iter()
+            .filter(|(_, l)| !active.has(&l.settings.only))
+            .map(|(name, l)| (name.clone(), l.settings.only.clone()))
+            .collect(),
         commands,
         std,
         std_flags,
         link_flags,
+        platform: chosen.platform.clone(),
+        emulator: active.expand_all(&platform.emulator).map_err(in_build)?,
         platform_flags: platform_flags.remove(&Language::Cxx).expect("every language has some"),
     };
     resolved.check_variants()?;
     Ok(resolved)
+}
+
+/// The flags that all sources of a language get, or all but fetched ones if `sanitized`.
+fn common_flags(platform: &Platform, profile: &Profile, language: Language, sanitized: bool) -> Vec<String> {
+    let mut flags = platform.flags.clone();
+    flags.extend_from_slice(only(language, &platform.cxx_flags, &platform.c_flags));
+    flags.extend(platform.defines.iter().map(|d| format!("-D{d}")));
+    if sanitized {
+        // Before the profile's own flags, which may take single checks out again.
+        flags.extend(sanitizers(profile));
+        flags.extend(profile.sanitize_ignore.iter().map(|file| format!("-fsanitize-ignorelist={file}")));
+    }
+    flags.extend(profile.flags.iter().cloned());
+    flags.extend_from_slice(only(language, &profile.cxx_flags, &profile.c_flags));
+    flags.extend(profile.defines.iter().map(|d| format!("-D{d}")));
+    flags.extend(profile.lto.map(|lto| match lto {
+        Lto::Thin => "-flto=thin".to_string(),
+        Lto::Full => "-flto=full".to_string(),
+    }));
+    flags
+}
+
+/// Takes the files that are included before a source out of `flags`. Clang lets nothing come before a module, and none
+/// of what it says changes with the files of those who import it.
+fn take_included(flags: &mut Vec<String>) -> Vec<String> {
+    let mut included = Vec::new();
+    let mut kept = Vec::new();
+    let mut rest = std::mem::take(flags).into_iter();
+    while let Some(flag) = rest.next() {
+        let value = if TAKES_VALUE.contains(&flag.as_str()) { rest.next() } else { None };
+        let to = if ["-include", "-imacros"].contains(&flag.as_str()) { &mut included } else { &mut kept };
+        to.push(flag);
+        to.extend(value);
+    }
+    *flags = kept;
+    included
+}
+
+fn sanitizers(profile: &Profile) -> Option<String> {
+    (!profile.sanitize.is_empty()).then(|| format!("-fsanitize={}", profile.sanitize.join(",")))
 }
 
 /// Those of the two lists that `language` gets.
@@ -264,6 +346,10 @@ fn only<'a>(language: Language, cxx: &'a [String], c: &'a [String]) -> &'a [Stri
 }
 
 type PlatformFlags = BTreeMap<Language, Vec<String>>;
+
+fn not_here(name: &str, build: &str, only: &[String]) -> Error {
+    Error(format!("`{name}` is not in the build `{build}`, only in {}", only.join(", ")))
+}
 
 fn in_file(file: &str, what: &str, e: Error) -> Error {
     Error(format!("{file}: {what}: {e}"))
@@ -285,6 +371,11 @@ impl<'a> Active<'a> {
             When::Name(name) => [self.build, self.platform, self.profile].contains(&name.as_str()),
             When::Option { name, value } => self.options.get(name.as_str()) == Some(&value.as_str()),
         }
+    }
+
+    /// Whether this build has a target or test with such an `only`.
+    fn has(&self, only: &[String]) -> bool {
+        only.is_empty() || only.iter().any(|name| [self.build, self.platform, self.profile].contains(&name.as_str()))
     }
 
     /// `settings`, then each of its `when` blocks that applies.
@@ -319,7 +410,12 @@ impl<'a> Active<'a> {
         let library = &self.ws.libraries[name];
         let blocks = self.target_blocks(name)?;
         let intent = blocks.iter().filter_map(|b| b.optimize).next_back().unwrap_or(Intent::Speed);
-        let flags = |language| -> Vec<String> {
+        // A variant's come after its original's.
+        let from_original = match &library.settings.variant_of {
+            Some(original) => self.all_blocks(&self.ws.libraries[original].settings)?.len(),
+            None => blocks.len(),
+        };
+        let flags = |blocks: &[&Settings], language| -> Vec<String> {
             blocks
                 .iter()
                 .flat_map(|b| b.flags.iter().chain(only(language, &b.cxx_flags, &b.c_flags)))
@@ -358,16 +454,25 @@ impl<'a> Active<'a> {
             let language = Language::of(&source).unwrap_or_default();
             let mut context = platform_flags[&language].clone();
             context.extend(self.expand_all(self.intent(intent))?);
-            context.extend(self.expand_all(&flags(language))?);
-            context.extend(self.expand_all(&file_flags)?);
+            let (original, variant) = blocks.split_at(from_original);
+            context.extend(self.expand_all(&flags(original, language))?);
+            let mut file_flags = self.expand_all(&file_flags)?;
+            let mut local_flags = take_included(&mut context);
+            // The sources of a variant import its own modules, which need the variant's files as well.
+            if variant.is_empty() {
+                local_flags.extend(take_included(&mut file_flags));
+            }
+            context.extend(self.expand_all(&flags(variant, language))?);
+            context.extend(file_flags);
             let mut own = local.clone();
             own.add(&file_defines, &[], &[]);
+            local_flags.extend(self.expand_all(&own.flags())?);
             units.push(Unit {
                 library: name.into(),
                 source: self.expand(&source)?,
                 language,
                 context_flags: context,
-                local_flags: self.expand_all(&own.flags())?,
+                local_flags,
                 special,
             });
         }
@@ -405,6 +510,7 @@ impl<'a> Active<'a> {
         };
         Ok(Library {
             cargo,
+            output: if library.kind == Kind::Plugin { library.plugin_file(name) } else { name.into() },
             name: name.into(),
             kind: library.kind,
             units,
@@ -563,6 +669,16 @@ pub fn expand(text: &str, value: impl Fn(&str) -> Option<String>) -> Result<Stri
     Ok(out)
 }
 
+/// The names of `text`'s placeholders.
+pub fn names(text: &str) -> Vec<String> {
+    let found = std::cell::RefCell::new(Vec::new());
+    let _ = expand(text, |name| {
+        found.borrow_mut().push(name.to_string());
+        Some(String::new())
+    });
+    found.into_inner()
+}
+
 #[derive(Default, Clone)]
 struct Local {
     defines: Vec<String>,
@@ -602,8 +718,14 @@ fn ordered<'a>(ws: &'a Workspace, active: &Active<'a>) -> Result<Vec<&'a str>> {
         if let Some(at) = path.iter().position(|p| *p == name) {
             fail!("libraries depend on each other: {} -> {name}", path[at..].join(" -> "));
         }
+        let library = &active.ws.libraries[name];
+        if !active.has(&library.settings.only) {
+            let user = &active.ws.libraries[*path.last().expect("one that is asked for is there")];
+            let what = format!("{} `{}`", user.kind, path[path.len() - 1]);
+            return Err(in_file(&user.file, &what, not_here(name, active.build, &library.settings.only)));
+        }
         path.push(name);
-        if let Some(original) = &active.ws.libraries[name].settings.variant_of {
+        if let Some(original) = &library.settings.variant_of {
             visit(active, original, done, path)?;
         }
         let compiled = active.dependencies(name)?.into_iter().map(|(dep, _)| dep);
@@ -615,7 +737,7 @@ fn ordered<'a>(ws: &'a Workspace, active: &Active<'a>) -> Result<Vec<&'a str>> {
         Ok(())
     }
     let mut done = Vec::new();
-    for name in ws.libraries.keys() {
+    for (name, _) in ws.libraries.iter().filter(|(_, l)| active.has(&l.settings.only)) {
         visit(active, name, &mut done, &mut Vec::new())?;
     }
     Ok(done)

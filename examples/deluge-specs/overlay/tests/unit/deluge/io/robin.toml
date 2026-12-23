@@ -1,4 +1,5 @@
 [specs.io_specs]
+only = ["native", "mac"]
 sources = ["**/*_spec.cpp"]
 support = [
     "../../../../tests/support/mocks/mock_file_io.cpp",

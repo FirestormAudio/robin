@@ -113,8 +113,19 @@ output = "greet.txt"             # keep what it prints in .robin/out/<build>/gre
 ```
 
 `output` is optional. The file gets the standard output, without error messages, and is there only if the test has
-passed. `run` can also name a tool, for a test that is a
-script:
+passed.
+
+If this computer cannot run the programs of a platform itself, the platform names an emulator that can. `robin test`
+puts these words before each program. The first is a program on `PATH`, or a path in the workspace if it has a slash:
+
+```toml
+[platform.arm]
+toolchain = "clang"
+flags = ["--target=arm-linux-gnueabihf", "-std=c++23"]
+emulator = ["qemu-arm", "-L", "/usr/arm-linux-gnueabihf"]
+```
+
+`run` can also name a tool, for a test that is a script. It runs without the emulator:
 
 ```toml
 # robin.toml
@@ -124,6 +135,14 @@ find = ["python3", "python"]     # the first of these on PATH
 [test.style]
 run = "python"
 args = ["scripts/check_style.py"]
+```
+
+`{name}` in `args` and `env` is the path of an executable or tool of that name. An executable is built first:
+
+```toml
+[test.size]
+run = "python"
+args = ["scripts/check_size.py", "{hello}"]
 ```
 
 ```sh
@@ -155,9 +174,65 @@ The variant's settings are only for its own sources. Whoever imports a module of
 interface, even in a program with the variant. So use `defines` only for what is inside source files, not for anything
 that changes an exported declaration or an inline function.
 
+## Targets for some builds only
+
+A target can name the platforms, profiles and builds that have it. All others leave it out:
+
+```toml
+[library.neon_kernels]
+only = ["arm"]
+sources = ["neon/*.cpp"]
+```
+
+A test is there wherever its program is, and can have an `only` of its own. Nothing that a build has may depend on a
+target that it does not have.
+
+## Sanitizers
+
+A profile can build with Clang's sanitizers:
+
+```toml
+[profile.checked]
+sanitize = ["address", "undefined"]
+sanitize_ignore = "sanitize.txt"              # optional: what they leave out, in Clang's format
+flags = ["-g", "-fno-sanitize-recover=all"]   # stop at the first fault, so that its test fails
+```
+
+This checks your own code, and links the sanitizer's library into every program. Fetched code and the standard library's
+modules are left out, since a fault there is seldom yours. For a sanitizer that needs to see everything, as `thread` does,
+set `sanitize_all = true`. The profile's `flags` come later on the command line, so `-fno-sanitize=vptr` takes a single
+check out again.
+
+## Linking with another linker
+
+If Robin builds the C++ code of a program that Cargo or another tool links, a link list says what that has to link:
+
+```toml
+[link_list.app]
+deps = ["engine", "ui"]
+```
+
+`robin build release:app` builds these libraries and all they need, and writes `.robin/out/release/app.link.json`, with
+the archives in their order. The file changes only if one of them does. [Link lists](docs/link-lists.md) describes it and
+has an example for Cargo.
+
+## Plugins
+
+A plugin is a module that a program loads while it runs, on Linux and macOS:
+
+```toml
+[plugin.reverb]
+file = "reverb.clap"        # `reverb.so` if this is left out
+sources = ["entry.cpp"]
+deps = ["effects"]
+```
+
+On Linux, everything in it has to be compiled with `-fPIC`, for example by the platform's `flags`. A test gets its path
+from `{reverb}` in `args` or `env`.
+
 ## Linking a library whole
 
-A program gets only those objects of a library that something in it calls. `link_whole` gives it every object, for
+A program or plugin gets only those objects of a library that something in it calls. `link_whole` gives it every object, for
 libraries whose parts register themselves when the program starts:
 
 ```toml

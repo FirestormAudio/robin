@@ -1,6 +1,6 @@
 //! Describes a build to other programs. `docs/query.md` has the format.
 use super::*;
-use crate::manifest::{Kind as TargetKind, Test};
+use crate::manifest::Test;
 
 /// Changes when a program that reads the document would have to.
 const VERSION: u32 = 1;
@@ -10,6 +10,8 @@ pub struct Document {
     version: u32,
     build: String,
     options: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    emulator: Vec<String>,
     targets: BTreeMap<String, Target>,
     tests: BTreeMap<String, TestInfo>,
 }
@@ -80,7 +82,7 @@ impl Runner<'_> {
         let is_wanted = |name: &str| request.targets.is_empty() || request.targets.iter().any(|t| t == name);
         let mut targets = BTreeMap::new();
         for library in resolved.libraries.iter().filter(|l| is_wanted(&l.name)) {
-            let is_program = library.kind == TargetKind::Executable;
+            let is_program = library.kind.is_linked();
             let linked = || resolved.linked(&library.name).into_iter().map(|l| l.name.clone()).collect();
             let target = Target {
                 kind: library.kind.to_string(),
@@ -104,14 +106,18 @@ impl Runner<'_> {
                 Action::Archive | Action::Cargo => {
                     target.outputs.push(output_path(&plan.build, &archive_file(&node.subject)));
                 }
-                Action::Link => target.outputs.push(output_path(&plan.build, &node.subject)),
+                Action::Link => {
+                    target.outputs.push(output_path(&plan.build, &resolved.library(&node.subject).output));
+                }
+                Action::List => target.outputs.push(output_path(&plan.build, &list_file(&node.subject))),
             }
         }
         targets.values_mut().for_each(|t| t.sources.sort_by(|a, b| a.path.cmp(&b.path)));
         let runs = |test: &Test| all_tests || is_wanted(&test.run);
         let tests = resolved.tests.iter().filter(|(_, test)| runs(test));
         let tests = tests.map(|(name, test)| (name.clone(), about(test, &plan.build))).collect();
-        Ok(Document { version: VERSION, build: plan.build.clone(), options: resolved.options.clone(), targets, tests })
+        let (options, emulator) = (resolved.options.clone(), resolved.emulator.clone());
+        Ok(Document { version: VERSION, build: plan.build.clone(), options, emulator, targets, tests })
     }
 
     fn source(&self, plan: &Planned, node: &Node, modules: &HashMap<String, String>) -> Result<Source> {
