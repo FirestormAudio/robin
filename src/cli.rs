@@ -1,6 +1,6 @@
 //! The command line.
 use crate::cache::Cache;
-use crate::exec::{self, Options, Request};
+use crate::exec::{self, Options, Request, compdb};
 use crate::fetch::Fetcher;
 use crate::{Error, Result, budget, fail, manifest, resolve, test, trim};
 use clap::{Parser, Subcommand};
@@ -24,6 +24,8 @@ enum Command {
     Test(TestArgs),
     /// Print what a build consists of, as JSON
     Query(QueryArgs),
+    /// Write compile_commands.json, for editors and other tools, and build the modules it needs
+    Compdb(CompdbArgs),
 }
 
 #[derive(clap::Args)]
@@ -68,6 +70,19 @@ struct QueryArgs {
 }
 
 #[derive(clap::Args)]
+struct CompdbArgs {
+    /// The build whose commands to write
+    build: String,
+    /// Replace only the commands of these sources, whose paths are absolute or relative to the workspace
+    files: Vec<String>,
+    /// The file to write [default: compile_commands.json in the workspace]
+    #[arg(long, value_name = "FILE")]
+    output: Option<PathBuf>,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(clap::Args)]
 struct CommonArgs {
     /// The workspace folder
     #[arg(short = 'C', value_name = "DIR", default_value = ".")]
@@ -107,6 +122,7 @@ pub fn main() -> ExitCode {
         Command::Build(args) => build(args),
         Command::Test(args) => test(args),
         Command::Query(args) => query(args),
+        Command::Compdb(args) => compdb(args),
     };
     match done {
         Ok(true) => ExitCode::SUCCESS,
@@ -115,7 +131,8 @@ pub fn main() -> ExitCode {
             eprintln!("error: {e}");
             let (Command::Build(BuildArgs { common, .. })
             | Command::Test(TestArgs { common, .. })
-            | Command::Query(QueryArgs { common, .. })) = &command;
+            | Command::Query(QueryArgs { common, .. })
+            | Command::Compdb(CompdbArgs { common, .. })) = &command;
             if let Some(root) = manifest::around(&common.directory).filter(|_| code == 2) {
                 eprintln!("{} looks like the workspace; run robin there, or with -C", root.display());
             }
@@ -194,6 +211,34 @@ fn query(args: &QueryArgs) -> Outcome<bool> {
         Err(e) => Err(failure(Error(format!("cannot print the result: {e}")))),
         Ok(()) => Ok(true),
     }
+}
+
+fn compdb(args: &CompdbArgs) -> Outcome<bool> {
+    let ws = load(&args.common, None)?;
+    let resolved = resolve::resolve(&ws, &args.build, &overrides(&args.common).map_err(mistake)?).map_err(mistake)?;
+    let files = args.files.iter().map(|f| compdb::source(&ws.root, f)).collect::<Result<Vec<_>>>().map_err(mistake)?;
+    let mut targets = if files.is_empty() { everything(&ws) } else { vec![] };
+    for file in &files {
+        let has_it = |l: &&resolve::Library| l.units.iter().any(|u| u.source == *file);
+        let users: Vec<String> = resolved.libraries.iter().filter(has_it).map(|l| l.name.clone()).collect();
+        if users.is_empty() {
+            return Err(mistake(Error(format!("no target has the source {file}"))));
+        }
+        targets.extend(users);
+    }
+    let options = options(&args.common, true).map_err(mistake)?;
+    let output = args.output.clone().unwrap_or(ws.root.join("compile_commands.json"));
+    let request = Request { resolved, targets };
+    let (count, report) = compdb::write(&ws, &request, &files, &output, &options).map_err(failure)?;
+    report.failures.iter().for_each(|failure| eprintln!("{failure}\n"));
+    write_report(&args.common, &report).map_err(failure)?;
+    let seconds = report.ms as f64 / 1000.0;
+    eprint!("wrote {count} commands to {} in {seconds:.2} s", output.display());
+    match report.failures.len() {
+        0 => eprintln!(),
+        errors => eprintln!(", with {errors} errors"),
+    }
+    Ok(report.failures.is_empty())
 }
 
 fn check_targets<'t>(ws: &manifest::Workspace, mut targets: impl Iterator<Item = &'t String>) -> Result<()> {

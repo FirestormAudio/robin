@@ -5,6 +5,7 @@ use crate::resolve::{Language, Library, Resolved, Unit};
 use crate::scan::Scan;
 use crate::{Result, fail};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 
 /// Where `import std` comes from, once found.
 #[derive(Debug, Default)]
@@ -84,13 +85,15 @@ pub fn context(toolchain: Hash, flags: &[String]) -> Hash {
     Hash::of(&parts)
 }
 
-/// The nodes that build `wanted`'s libraries (all, if it is empty), each after those it depends on.
+/// The nodes that build `wanted`'s libraries (all, if it is empty), each after those it depends on. With `problems`,
+/// which has those of the scans, imports that cannot be found are added to it and left out.
 pub fn plan(
     toolchain: Hash,
     resolved: &Resolved,
     wanted: &[String],
     std: &StdModules,
     scan: &mut ScanAll,
+    problems: Option<&Mutex<Vec<String>>>,
 ) -> Result<Vec<Node>> {
     let mut is_wanted: BTreeSet<&str> = resolved.libraries.iter().map(|l| l.name.as_str()).collect();
     if !wanted.is_empty() {
@@ -104,6 +107,9 @@ pub fn plan(
     let units: Vec<&Unit> = resolved.libraries.iter().filter(in_pool).flat_map(|l| &l.units).collect();
     let own: Vec<Scan> =
         scan(&units.iter().map(|u| Wanted { unit: u, context_flags: &u.context_flags }).collect::<Vec<_>>())?;
+
+    // An import that is not found is then no wonder.
+    let scans_failed = problems.is_some_and(|p| !p.lock().unwrap().is_empty());
 
     let mut planner =
         Planner { toolchain, resolved, providers: HashMap::new(), jobs: Vec::new(), index: HashMap::new() };
@@ -147,11 +153,27 @@ pub fn plan(
         let mut foreign: Vec<(usize, &Unit)> = Vec::new();
         for job in round {
             for module in planner.jobs[job].scan.as_ref().map(|s| s.requires.clone()).unwrap_or_default() {
-                let Some(provider) = planner.providers.get(&module) else {
-                    return Err(planner.unknown(&planner.jobs[job], &module, &pool, scan));
+                let known = match planner.providers.get(&module) {
+                    None if scans_failed => continue,
+                    None => {
+                        let so_far = problems.map_or(0, |p| p.lock().unwrap().len());
+                        let error = planner.unknown(&planner.jobs[job], &module, &pool, scan);
+                        // Those of other libraries' scans are not asked for.
+                        problems.inspect(|p| p.lock().unwrap().truncate(so_far));
+                        Err(error)
+                    }
+                    Some(provider) => planner
+                        .check_listed(&planner.jobs[job], provider.unit, &module, std)
+                        .map(|()| (provider.unit, provider.own)),
                 };
-                let (unit, own_context) = (provider.unit, provider.own);
-                planner.check_listed(&planner.jobs[job], unit, &module, std)?;
+                let (unit, own_context) = match (known, problems) {
+                    (Ok(known), _) => known,
+                    (Err(e), Some(problems)) => {
+                        problems.lock().unwrap().push(e.0);
+                        continue;
+                    }
+                    (Err(e), None) => return Err(e),
+                };
                 let context = planner.jobs[job].context;
                 let key = (unit.library.as_str(), unit.source.as_str(), Some(context));
                 let own_key = (unit.library.as_str(), unit.source.as_str(), None);
@@ -483,9 +505,14 @@ mod tests {
         scans.insert("std.cppm".into(), scan("std", ""));
         scans.insert("compat.cppm".into(), scan("std.compat", "std"));
         let wanted: Vec<String> = wanted.iter().map(|w| w.to_string()).collect();
-        plan(Hash::of(&[]), &resolved, &wanted, &std_modules(), &mut |all| {
-            Ok(all.iter().map(|w| scans[&w.unit.source].clone()).collect())
-        })
+        plan(
+            Hash::of(&[]),
+            &resolved,
+            &wanted,
+            &std_modules(),
+            &mut |all| Ok(all.iter().map(|w| scans[&w.unit.source].clone()).collect()),
+            None,
+        )
     }
 
     /// Each node as `kind subject[flags]`, checking that dependencies come first.
@@ -565,15 +592,22 @@ mod tests {
         let (resolved, _) = build("a: a.cppm=a; x: x.cppm=x; b!-marm>a: b.cpp<a");
         let mut resolved = resolved;
         resolved.libraries[0].visible.insert("x".into());
-        let nodes = plan(Hash::of(&[]), &resolved, &["b".into()], &StdModules::default(), &mut |all| {
-            let answer = |w: &Wanted| match w.unit.source.as_str() {
-                "a.cppm" if w.context_flags.contains(&"-marm".to_string()) => scan("a", "x"), // #ifdef __arm__
-                "a.cppm" => scan("a", ""),
-                "x.cppm" => scan("x", ""),
-                _ => scan("", "a"),
-            };
-            Ok(all.iter().map(answer).collect())
-        });
+        let nodes = plan(
+            Hash::of(&[]),
+            &resolved,
+            &["b".into()],
+            &StdModules::default(),
+            &mut |all| {
+                let answer = |w: &Wanted| match w.unit.source.as_str() {
+                    "a.cppm" if w.context_flags.contains(&"-marm".to_string()) => scan("a", "x"), // #ifdef __arm__
+                    "a.cppm" => scan("a", ""),
+                    "x.cppm" => scan("x", ""),
+                    _ => scan("", "a"),
+                };
+                Ok(all.iter().map(answer).collect())
+            },
+            None,
+        );
         assert!(show(&nodes.unwrap()).contains(&"bmi x.cppm -O2 -marm -Dx".to_string()));
     }
 

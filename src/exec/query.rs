@@ -58,14 +58,18 @@ pub fn query(ws: &Workspace, request: &Request, options: &Options) -> Result<(Do
     if !request.targets.is_empty() {
         request.targets = graph::reachable(&request.resolved, &request.targets).into_iter().map(String::from).collect();
     }
-    for library in &mut request.resolved.libraries {
-        // Each source is described by itself, and nothing is linked.
+    singly(&mut request.resolved);
+    let cache = Cache::open(&options.cache)?;
+    let (document, report, _) = session(ws, options, &cache, false, |runner| runner.describe(&request))?;
+    Ok((document, report))
+}
+
+/// Leaves out what only a build needs: each source is taken by itself, and nothing is linked.
+pub(super) fn singly(resolved: &mut Resolved) {
+    for library in &mut resolved.libraries {
         library.unity = None;
         library.link_flags.clear();
     }
-    let cache = Cache::open(&options.cache)?;
-    let (document, report, _) = session(ws, options, &cache, |runner| runner.describe(&request))?;
-    Ok((document, report))
 }
 
 impl Runner<'_> {

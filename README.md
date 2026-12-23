@@ -215,6 +215,18 @@ robin build debug --option log=trace   # set an option that robin.toml declares,
 
 `robin build --help` lists all the options.
 
+### Editors
+
+```sh
+robin compdb debug                     # write compile_commands.json for every source in the build `debug`
+robin compdb debug greet/greet.cppm    # replace only the commands of these sources
+```
+
+clangd, clang-tidy and similar tools read this file. Robin also builds the modules that the commands need, so that
+`import` works, but links nothing. Run it again after you change a module's interface, to see the change in the sources
+that import it. If some code does not compile, Robin says so and still writes the commands. clangd and clang-tidy have
+to be of the same version as the Clang of the build, or they cannot read its modules.
+
 ### For scripts
 
 `robin query debug` prints the targets, sources, flags, included files, imports and tests of a build as JSON, without

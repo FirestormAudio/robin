@@ -18,6 +18,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 mod cargo;
+pub mod compdb;
 mod link;
 pub mod query;
 
@@ -60,7 +61,8 @@ pub struct Ran {
 
 pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Result<Report> {
     let cache = Cache::open(&options.cache)?;
-    let ((units, failures), mut report, placed) = session(ws, options, &cache, |runner| runner.build(&requests))?;
+    let ((units, failures), mut report, placed) =
+        session(ws, options, &cache, false, |runner| runner.build(&requests))?;
     if failures.is_empty() {
         let has_target = |name: &str| !ws.whole || ws.libraries.contains_key(name) || ws.tests.contains_key(name);
         tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), has_target);
@@ -73,11 +75,13 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
 /// What a run put in each build's folder of outputs, or found there.
 type AllPlaced = BTreeMap<String, tidy::Placed>;
 
-/// Does `work`, and tidies up after it. The report still lacks the units and the failures.
+/// Does `work`, and tidies up after it. If `lenient`, sources that cannot be scanned and imports that cannot be found
+/// are only noted. The report still lacks the units and the failures.
 fn session<T>(
     ws: &Workspace,
     options: &Options,
     cache: &Cache,
+    lenient: bool,
     work: impl Fn(&Runner) -> Result<T>,
 ) -> Result<(T, Report, AllPlaced)> {
     let begun = Instant::now();
@@ -103,6 +107,7 @@ fn session<T>(
         scratch,
         scans: AtomicUsize::new(0),
         ran: Mutex::default(),
+        problems: lenient.then(Mutex::default),
         module_units: Mutex::default(),
         distrusted: Mutex::default(),
         shown: Mutex::default(),
@@ -148,6 +153,8 @@ struct Runner<'a> {
     scratch: String,
     scans: AtomicUsize,
     ran: Mutex<Vec<Ran>>,
+    /// If the work goes on without what is wrong, what that was.
+    problems: Option<Mutex<Vec<String>>>,
     module_units: Mutex<HashMap<String, bool>>,
     /// Sources whose stored scans missed a file that the compiler read.
     distrusted: Mutex<HashSet<String>>,
@@ -409,13 +416,21 @@ impl Runner<'_> {
                     Turn::Full => Turn::Full,
                 })
             };
+            let one = |i: usize| match (one(i), &self.problems) {
+                (Err(e), Some(problems)) => {
+                    problems.lock().unwrap().push(e.0);
+                    *found[i].lock().unwrap() = Some(Scan::default());
+                    Ok(Turn::Done(()))
+                }
+                (done, _) => done,
+            };
             let failures = schedule(&vec![vec![]; wanted.len()], self.options.jobs, false, one);
             match failures.into_iter().next() {
                 Some(e) => Err(e),
                 None => Ok(found.into_iter().map(|scan| scan.into_inner().unwrap().expect("it was scanned")).collect()),
             }
         };
-        let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all)
+        let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all, self.problems.as_ref())
             .map_err(|e| self.name_importer(e))?;
         let build = resolved.build.clone();
         Ok(Planned { build, toolchain, common, nodes, linker: None, resolved, wanted: request.targets.clone() })
@@ -583,13 +598,14 @@ impl Runner<'_> {
         bmi_only: bool,
     ) -> Result<(Compiled, u64)> {
         for (name, bmi) in modules {
-            args.push(format!("-fmodule-file={name}={}", self.place_bmi(*bmi)?));
+            self.place(*bmi, &bmi_path(*bmi))?;
+            args.push(module_file(name, *bmi));
         }
         let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
         let (object, bmi, depfile) = (format!("{aside}.o"), format!("{aside}.pcm"), format!("{aside}.d"));
         let has_bmi = scan.provides.is_some();
         if has_bmi {
-            args.extend(["-x", "c++-module"].map(String::from));
+            args.extend(MODULE.map(String::from));
         }
         if bmi_only {
             args.extend(["--precompile-reduced-bmi", &node.subject, "-o", &bmi].map(String::from));
@@ -715,13 +731,6 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Puts a BMI where clang can read it. The path names its contents, so no other build ever changes it.
-    fn place_bmi(&self, bmi: Hash) -> Result<String> {
-        let path = format!(".robin/bmi/{bmi}.pcm");
-        self.place(bmi, &path)?;
-        Ok(path)
-    }
-
     fn place(&self, blob: Hash, path: &str) -> Result<()> {
         if self.files.hash(path).is_ok_and(|there| there == blob) {
             tidy::used(&self.ws.root.join(path));
@@ -819,6 +828,18 @@ impl Runner<'_> {
     fn note(&self, kind: &'static str, node: &Node) {
         self.ran.lock().unwrap().push(Ran { kind, subject: node.subject.clone(), context: node.context });
     }
+}
+
+/// What makes clang take any file for a module's interface.
+const MODULE: [&str; 2] = ["-x", "c++-module"];
+
+/// Where clang can read a BMI. The path names its contents, so no other build ever changes it.
+fn bmi_path(bmi: Hash) -> String {
+    format!(".robin/bmi/{bmi}.pcm")
+}
+
+fn module_file(name: &str, bmi: Hash) -> String {
+    format!("-fmodule-file={name}={}", bmi_path(bmi))
 }
 
 /// Where a file in a build's folder of outputs is.
