@@ -1,14 +1,13 @@
-# Deluge's specs, built and run with Robin
+# Deluge's host tests, built and run with Robin
 
-This builds five folders of specs from
-[DelugeFirmware](https://github.com/SynthstromAudible/DelugeFirmware) with the libraries they test, and runs them:
-`effects`, `music`, `serialization`, `base/numeric/unsafe_math` and `base/alloc`. That is 69 specs. The last two folders
-are only for Linux, as in Deluge's own build, so there are 67 on a Mac.
+This builds the host tests of [DelugeFirmware](https://github.com/SynthstromAudible/DelugeFirmware), which are its unit
+specs and a few other programs, with all the libraries they test. On Linux that is 863 tests. Deluge's own build leaves
+some folders out on a Mac, and so does this, which makes 562.
 
 ```sh
 python3 stage.py <deluge checkout> /tmp/specs    # copies the sources and adds the Robin files
 cd /tmp/specs
-robin test specs                                 # on Linux
+robin test specs --exclude-label mac             # on Linux
 robin test specs-mac --exclude-label linux       # on a Mac with an ARM processor and macOS 26 or newer
 ```
 
@@ -18,8 +17,10 @@ argparse, cxx-prettyprint, ETL, argon and SIMDe at fixed versions. Deluge's Rust
 rustup installs by itself.
 
 - `overlay/` and `additions.toml` hold the manifests, besides those of [deluge-base](../deluge-base).
-- `overlay/cppspec.star` is a rule that makes one program from a folder of specs, and one test for each spec.
-- `check.py <deluge checkout> <scratch folder>` builds and runs everything, and compares the specs' names, what they say
+- `overlay/cppspec.star` is a rule that makes one program from a folder of specs, and one test for each spec. If two
+  programs have a spec of the same name, one of the two tests is called `<program>.<spec>`.
+- `overlay/l10n.star` is a rule for the UI's strings, which a script of Deluge's generates.
+- `check.py <deluge checkout> <scratch folder>` builds and runs everything, and compares the tests' names, what they say
   and all compile flags with CMake's. It needs CMake's build of the same commit, in `build/test-host` or where
   `--cmake` says, made with the same compiler. With `--flags-only`, that build only has to be configured, and what
   the specs say is not compared.
@@ -39,8 +40,11 @@ makes that function `constexpr` in the copied sources, which gives the same prog
 
 ## Differences from CMake's build
 
-CMake links the base and fixed DSP libraries into every spec program. Here a folder names those it uses. CMake also
-precompiles CppSpec's headers.
+One of CMake's tests is left out: `layer_rules` checks the CMake files themselves. The specs that Deluge builds only for
+its device are not built here either.
+
+CMake precompiles CppSpec's headers. It also gives some headers to every target, where Robin's manifests list them for
+those that use them.
 
 `check.py` reads this table, and fails for any other difference in the flags.
 
@@ -57,22 +61,17 @@ precompiles CppSpec's headers.
 | `-x c++-module` | Robin | As above |
 | `-fmodules-reduced-bmi` | Robin | Clang's default, spelled out |
 | `-I .` | Robin | A batch names its sources from the root |
+| `-x c` | Robin | CMake runs `clang` for C, and Robin `clang++` |
 | `-DIN_HARDWARE_DEBUG=1` | Robin | `effects` gets it from `dsp_fixed`, which CMake only links; `effects` does not read it |
+| `-I generated` | CMake | `synth` and `dsp_float` get it from a library they only link, and do not use it |
+| `-isystem fetch/etl/include` | CMake | It gives this to everything. Here, those that use it list `etl` |
+| `-isystem third_party` | CMake | As above, for `third_party` |
+| `-isystem third_party/clap` | CMake | As above |
 | `@*.modmap` | CMake | The response file with the modules |
 | `-Xclang -include` | CMake | The precompiled header of CppSpec |
 | `-Xclang -include-pch` | CMake | As above |
 | `-Xclang *cmake_pch.hxx*` | CMake | As above |
 | `-Winvalid-pch` | CMake | As above |
-| `-DIN_HARDWARE_DEBUG=1` | CMake | From the DSP library in every program, whose specs do not read it |
-| `-DDELUGE_CONTRACT_AUDIT=1` | CMake | From the base libraries in every program; `alloc` uses none |
-| `-DDELUGE_CONTRACT_HOST=1` | CMake | As above |
-| `-DDELUGE_SITE_DEVICE_RECORDS=0` | CMake | As above |
-| `-DDELUGE_LOG_FLOOR=0` | CMake | As above, for `alloc` and `unsafe_math` |
-| `-I src` | CMake | As above, for `alloc` |
-| `-isystem fetch/argon/include` | CMake | From the DSP library in every program |
-| `-isystem fetch/etl/include` | CMake | No source of these includes ETL |
-| `-isystem third_party` | CMake | No source of these includes anything from it |
-| `-isystem third_party/clap` | CMake | `plugin` gives it to those that use it |
 | `-DCMAKE_INTDIR=*` | CMake | Nothing reads it |
 | `-fcolor-diagnostics` | CMake | Changes messages only |
 | `-g` | CMake | The later `-ggdb3` replaces it |

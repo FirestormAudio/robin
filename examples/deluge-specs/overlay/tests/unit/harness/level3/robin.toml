@@ -1,0 +1,3 @@
+[specs.level3_runner_specs]
+sources = ["**/*_spec.cpp"]
+deps = ["level3"]

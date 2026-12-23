@@ -1,0 +1,4 @@
+[specs.base_specs]
+sources = ["**/*_spec.cpp"]
+include_dirs = ["../../../src"]
+deps = ["app_for_specs", "midi", "base"]

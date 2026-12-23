@@ -72,7 +72,9 @@ defines = ["_GNU_SOURCE"]
 
 [platform.native]
 toolchain = "host"
-flags = ["-std=gnu++26", "-Wno-unknown-warning-option", "-ggdb3"]
+flags = ["-Wno-unknown-warning-option", "-ggdb3"]
+cxx_flags = ["-std=gnu++26"]
+c_flags = ["-std=gnu23"]
 
 [profile.debug]
 speed = ["-Og"]
@@ -85,6 +87,7 @@ lto = "thin"
 
 [profile.spec]
 speed = ["-Og"]
+size = ["-Og"]
 defines = ["_GLIBCXX_ASSERTIONS"]
 
 # Where events and contract violations go. CMake's DELUGE_LOG_HOST_SINK and DELUGE_SITE_RECORDS.

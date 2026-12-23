@@ -1,0 +1,11 @@
+[specs.project_specs]
+use = ["app_warnings"]
+sources = ["**/*_spec.cpp"]
+support = ["../../../tests/support/mocks/model_hooks_for_tests.cpp", "equality/equality.cpp", "clean/clean_check.cpp"]
+include_dirs = ["../../../tests/support/mocks"]
+defines = [
+    'DELUGE_MODEL_RECORDS="tests/unit/project/equality/model_records.XML"',
+    'DELUGE_UPSTREAM_5425_FIXTURES="tests/fixtures/upstream_5425"',
+    'DELUGE_LAYERED_SAVES="tests/fixtures/layered_saves"',
+]
+deps = ["project", "instruments_classic", "host_chains", "effects", "music"]

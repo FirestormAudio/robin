@@ -1,0 +1,4 @@
+[specs.scenario_support_specs]
+sources = ["**/*_spec.cpp"]
+support = ["../../../../../tests/integration/scenarios/support/scenario_report.cpp"]
+include_dirs = ["../../../../../tests/integration"]

@@ -1,0 +1,3 @@
+[specs.shell_specs]
+sources = ["**/*_spec.cpp"]
+deps = ["app_for_specs", "midi", "gfx_grid", "gfx_oled"]

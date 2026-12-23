@@ -23,6 +23,16 @@ jobs:
             runner: macos-26 # the specs read a double with std::from_chars, which needs it
             toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
             builds: device-debug device-release host
+          # Deluge's host tests take as long as all the rest.
+          - name: linux-deluge
+            runner: ubuntu-latest
+            container: archlinux:latest
+            toolchain: dbt-toolchain-30-linux-x86_64.tar.gz
+            deluge: true
+          - name: macos-deluge
+            runner: macos-26
+            toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
+            deluge: true
           # On Windows, Robin only cross-compiles.
           - name: windows
             runner: windows-latest
@@ -37,13 +47,13 @@ jobs:
         shell: bash
     steps:
       - name: Install clang (Linux)
-        if: matrix.name == 'linux'
+        if: runner.os == 'Linux'
         run: |
           pacman -Syu --noconfirm --needed base-devel clang cmake git lld llvm ninja openssl python rustup
           git config --global --add safe.directory '*'
           echo ROBIN_TEST_LLVM=/usr >> "$GITHUB_ENV"
       - name: Install clang (macOS)
-        if: matrix.name == 'macos'
+        if: runner.os == 'macOS'
         run: |
           brew install llvm
           echo "ROBIN_TEST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
@@ -74,15 +84,18 @@ jobs:
           fi
           echo "DBT=$folder" >> "$GITHUB_ENV"
       - run: cargo fmt --check
+        if: ${{ !matrix.deluge }}
       - run: cargo clippy --all-targets -- -D warnings
+        if: ${{ !matrix.deluge }}
       - run: cargo test --no-fail-fast
+        if: ${{ !matrix.deluge }}
         timeout-minutes: 35 # a Mac needs about 20
       - name: A build with nothing to do
-        if: ${{ !cancelled() && env.DBT }} # also after a failed test
+        if: ${{ !cancelled() && env.DBT && !matrix.deluge }} # also after a failed test
         run: cargo test --release --test noop -- --ignored --nocapture
       # The examples compare their flags with those of CMake's build, which only has to be configured for that.
       - name: Configure Deluge's own build
-        if: ${{ !cancelled() && env.DBT && matrix.name == 'linux' }}
+        if: ${{ !cancelled() && env.DBT && runner.os == 'Linux' }}
         run: |
           deluge="$PWD/target/deluge"
           mkdir -p "$deluge/toolchain/v30"
@@ -94,7 +107,7 @@ jobs:
           cmake -S tests/trees/host -B build/test-host -G "Ninja Multi-Config" \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
       - name: Deluge's base libraries
-        if: ${{ !cancelled() && env.DBT }} # also after a failed test
+        if: ${{ !cancelled() && env.DBT && !matrix.deluge }} # also after a failed test
         env:
           BUILDS: ${{ matrix.builds }}
         run: |
@@ -104,8 +117,9 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then robin=$robin.exe; fi
           "$python" examples/deluge-base/check.py target/deluge target --robin "$PWD/$robin" --toolchain "$DBT" \
             ${{ matrix.name != 'linux' && '--no-cmake' || '' }} --builds $BUILDS
-      - name: Deluge's specs
-        if: ${{ !cancelled() && env.DBT && matrix.name != 'windows' }} # also after a failed test
+      - name: Deluge's host tests
+        if: matrix.deluge
         run: |
+          cargo build --release
           python3 examples/deluge-specs/check.py target/deluge target --toolchain "$DBT" \
-            ${{ matrix.name == 'linux' && '--flags-only' || '--no-cmake' }} --plain-clang
+            ${{ runner.os == 'Linux' && '--flags-only' || '--no-cmake' }} --plain-clang

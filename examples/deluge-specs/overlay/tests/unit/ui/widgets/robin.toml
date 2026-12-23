@@ -1,0 +1,13 @@
+[specs.ui_widgets_specs]
+sources = ["**/*_spec.cpp"]
+deps = ["app_for_specs", "midi", "gfx_grid", "gfx_oled"]
+
+[executable.StarfieldPreview]
+sources = ["starfield_preview.cpp"]
+deps = ["app_for_specs"]
+link_deps = ["abort_report"]
+
+[executable.RainfallPreview]
+sources = ["rainfall_preview.cpp"]
+deps = ["app_for_specs"]
+link_deps = ["abort_report"]
