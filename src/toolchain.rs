@@ -248,9 +248,7 @@ fn real(path: &Path) -> Result<PathBuf> {
 
 /// Points `at` to the folder `target`, unless it does already.
 fn make_link(at: &Path, target: &Path) -> Result<()> {
-    if std::fs::canonicalize(at).is_ok_and(|p| crate::manifest::plain(p) == target) {
-        return Ok(());
-    }
+    let is_made = || std::fs::canonicalize(at).is_ok_and(|p| crate::manifest::plain(p) == target);
     let make = || -> std::io::Result<()> {
         std::fs::create_dir_all(at.parent().expect("a link has a folder"))?;
         #[cfg(unix)]
@@ -269,12 +267,38 @@ fn make_link(at: &Path, target: &Path) -> Result<()> {
             junction::create(target, at)
         }
     };
-    make().map_err(|e| Error(format!("cannot link {} to {}: {e}", at.display(), target.display())))
+    let mut tries = 0;
+    // Another build may be making it too, and get in our way.
+    while !is_made() {
+        match make() {
+            Err(e) if tries == 50 => fail!("cannot link {} to {}: {e}", at.display(), target.display()),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(()) => return Ok(()),
+        }
+        tries += 1;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_can_be_made_by_several_at_once() {
+        for _ in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            let target = real(dir.path()).unwrap().join("target");
+            std::fs::create_dir(&target).unwrap();
+            let at = dir.path().join("links/root");
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| make_link(&at, &target).unwrap());
+                }
+            });
+            assert_eq!(real(&at).unwrap(), target);
+        }
+    }
 
     #[test]
     fn only_the_libraries_a_program_loads_count() {
