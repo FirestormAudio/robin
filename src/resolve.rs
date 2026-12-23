@@ -97,6 +97,9 @@ pub struct Resolved {
     pub platform_flags: Vec<String>,
     /// What the objects of the `std` modules are compiled with.
     pub std_flags: Vec<String>,
+    /// The platform, for messages, and what its programs run with: a program and its first arguments, or nothing.
+    pub platform: String,
+    pub emulator: Vec<String>,
     /// The platform's and profile's flags for linking.
     pub link_flags: Vec<String>,
     pub tests: BTreeMap<String, Test>,
@@ -248,6 +251,8 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         std,
         std_flags,
         link_flags,
+        platform: chosen.platform.clone(),
+        emulator: active.expand_all(&platform.emulator).map_err(in_build)?,
         platform_flags: platform_flags.remove(&Language::Cxx).expect("every language has some"),
     };
     resolved.check_variants()?;

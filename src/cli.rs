@@ -2,7 +2,7 @@
 use crate::cache::Cache;
 use crate::exec::{self, Options, Request, compdb};
 use crate::fetch::Fetcher;
-use crate::{Error, Result, budget, fail, manifest, resolve, test, trim};
+use crate::{Error, Result, budget, fail, manifest, process, resolve, test, trim};
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -183,6 +183,19 @@ fn test(args: &TestArgs) -> Outcome<bool> {
             }
         }
     }
+    // Before the build, which may take long.
+    let emulator = match resolved.emulator.split_first().filter(|_| !targets.is_empty()) {
+        None => None,
+        Some((name, args)) => {
+            // As a shell would look for it.
+            let found = if name.contains('/') { Some(ws.root.join(name)) } else { process::find_program(name) };
+            let Some(found) = found.filter(|file| file.is_file()) else {
+                let platform = &resolved.platform;
+                return Err(failure(Error(format!("platform `{platform}`: there is no emulator `{name}`"))));
+            };
+            Some((found, args.to_vec()))
+        }
+    };
     // A request without targets would be one for everything.
     let targets: Vec<String> = targets.into_iter().collect();
     let requests = if targets.is_empty() { vec![] } else { vec![Request { resolved, targets }] };
@@ -191,7 +204,12 @@ fn test(args: &TestArgs) -> Outcome<bool> {
     if !report.failures.is_empty() {
         return Ok(false);
     }
-    programs.extend(report.programs.into_iter().map(|((_, name), path)| (name, PathBuf::from(path))));
+    let programs = programs.into_iter().map(|(name, path)| (name, (path, vec![])));
+    let built = report.programs.into_iter().map(|((_, name), path)| match &emulator {
+        None => (name, (PathBuf::from(path), vec![])),
+        Some((emulator, args)) => (name, (emulator.clone(), [&args[..], &[path]].concat())),
+    });
+    let programs = programs.chain(built).collect();
     test::run(&ws.root, &args.build, &tests, &programs, &options, args.junit.as_deref()).map_err(failure)
 }
 

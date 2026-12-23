@@ -113,8 +113,19 @@ output = "greet.txt"             # keep what it prints in .robin/out/<build>/gre
 ```
 
 `output` is optional. The file gets the standard output, without error messages, and is there only if the test has
-passed. `run` can also name a tool, for a test that is a
-script:
+passed.
+
+If this computer cannot run the programs of a platform itself, the platform names an emulator that can. `robin test`
+puts these words before each program. The first is a program on `PATH`, or a path in the workspace if it has a slash:
+
+```toml
+[platform.arm]
+toolchain = "clang"
+flags = ["--target=arm-linux-gnueabihf", "-std=c++23"]
+emulator = ["qemu-arm", "-L", "/usr/arm-linux-gnueabihf"]
+```
+
+`run` can also name a tool, for a test that is a script. It runs without the emulator:
 
 ```toml
 # robin.toml

@@ -59,12 +59,13 @@ struct Ran {
     seconds: f64,
 }
 
-/// Runs the tests of `build`, whose programs are at the paths in `programs`. True if all of them passed.
+/// Runs the tests of `build`. `programs` has the path of each program that they run, and the arguments that go before a
+/// test's own. True if all of them passed.
 pub fn run(
     root: &Path,
     build: &str,
     tests: &Tests,
-    programs: &BTreeMap<String, PathBuf>,
+    programs: &BTreeMap<String, (PathBuf, Vec<String>)>,
     options: &Options,
     junit: Option<&Path>,
 ) -> Result<bool> {
@@ -98,8 +99,9 @@ pub fn run(
             },
         };
         let stdout = stdout.map_err(failed)?;
-        let program = programs[&test.run].clone();
-        let (args, env) = (test.args.clone(), test.env.clone());
+        let (program, mut args) = programs[&test.run].clone();
+        args.extend_from_slice(&test.args);
+        let env = test.env.clone();
         let cmd = Cmd { program, args, cwd: root.into(), env, long: Long::Direct };
         if options.verbose {
             eprintln!("{} {}", cmd.program.display(), cmd.args.join(" "));

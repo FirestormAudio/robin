@@ -131,3 +131,11 @@ fn an_unknown_target_is_a_mistake() {
     assert!(stderr(&out).contains("there is no target `nothing`"), "{}", stderr(&out));
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn query_names_the_emulator() {
+    let s = Space::small();
+    assert!(read(&s, &["debug"]).get("emulator").is_none());
+    s.edit("robin.toml", "[platform.host]", "[platform.host]\nemulator = [\"no-such-emulator\", \"-L\"]");
+    assert_eq!(read(&s, &["debug"])["emulator"], json!(["no-such-emulator", "-L"]));
+}

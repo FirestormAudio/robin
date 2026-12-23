@@ -467,6 +467,8 @@ mod tests {
         let resolved = Resolved {
             build: "b".into(),
             toolchain: "t".into(),
+            platform: "p".into(),
+            emulator: vec![],
             options: BTreeMap::new(),
             libraries,
             commands: BTreeMap::new(),

@@ -77,6 +77,9 @@ pub struct Platform {
     pub defines: Vec<String>,
     #[serde(default)]
     pub link_flags: Vec<String>,
+    /// What tests run their programs with, if this computer cannot: a program and its first arguments.
+    #[serde(default)]
+    pub emulator: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -813,7 +816,9 @@ impl RootFile {
         }
         for platform in self.platform.values() {
             let flags = [&platform.flags, &platform.cxx_flags, &platform.c_flags, &platform.defines];
-            now.texts.extend(flags.into_iter().chain([&platform.link_flags]).flatten().map(|t| t.as_str()));
+            now.texts.extend(
+                flags.into_iter().chain([&platform.link_flags, &platform.emulator]).flatten().map(|t| t.as_str()),
+            );
         }
         for profile in self.profile.values() {
             let flags = [&profile.flags, &profile.cxx_flags, &profile.c_flags, &profile.defines, &profile.speed];

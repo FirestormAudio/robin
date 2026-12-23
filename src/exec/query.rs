@@ -10,6 +10,8 @@ pub struct Document {
     version: u32,
     build: String,
     options: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    emulator: Vec<String>,
     targets: BTreeMap<String, Target>,
     tests: BTreeMap<String, TestInfo>,
 }
@@ -111,7 +113,8 @@ impl Runner<'_> {
         let runs = |test: &Test| all_tests || is_wanted(&test.run);
         let tests = resolved.tests.iter().filter(|(_, test)| runs(test));
         let tests = tests.map(|(name, test)| (name.clone(), about(test, &plan.build))).collect();
-        Ok(Document { version: VERSION, build: plan.build.clone(), options: resolved.options.clone(), targets, tests })
+        let (options, emulator) = (resolved.options.clone(), resolved.emulator.clone());
+        Ok(Document { version: VERSION, build: plan.build.clone(), options, emulator, targets, tests })
     }
 
     fn source(&self, plan: &Planned, node: &Node, modules: &HashMap<String, String>) -> Result<Source> {
