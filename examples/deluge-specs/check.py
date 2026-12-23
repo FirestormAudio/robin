@@ -227,6 +227,10 @@ def main():
             programs = sorted(runs & about["targets"].keys())
             said += ["", "with --keep-going:"]
             said += readable(robin("build", "--keep-going", *(f"{BUILD}:{name}" for name in programs)).stdout)[-300:]
+        else:
+            # There are sources that cannot be scanned. This goes on after those.
+            said += ["", "robin compdb:"]
+            said += readable(robin("compdb", BUILD).stdout)[-300:]
         need(False, "robin test:\n" + "\n".join(said))
     cases = ElementTree.parse(results).getroot().iter("testcase")
     ours = {case.get("name"): case.find("failure") is None for case in cases}
