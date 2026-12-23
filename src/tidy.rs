@@ -19,7 +19,7 @@ const PLACED: &str = ".robin/placed";
 /// The files of a build's outputs, each with the target that made it, or `of_test`.
 pub type Placed = BTreeMap<String, String>;
 
-const TEST: &str = "test ";
+const TEST: &str = "\0test ";
 
 /// How the record names the test `name`, which may have the name of a target too.
 pub fn of_test(name: &str) -> String {

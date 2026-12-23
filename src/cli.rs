@@ -156,17 +156,24 @@ fn build(args: &BuildArgs) -> Outcome<bool> {
     let targets = args.requests.iter().map(|r| Some(r.split_once(':')?.1.to_string())).collect();
     let ws = load(&args.common, targets)?;
     let requests = requests(args, &ws).map_err(mistake)?;
-    let is_plugin = |r: &Request, name: &str| r.resolved.library(name).kind == manifest::Kind::Plugin;
-    let mut wanted = requests.iter().flat_map(|r| r.targets.iter().map(move |name| (r, name)));
     if cfg!(windows)
-        && let Some((_, name)) = wanted.find(|(r, name)| is_plugin(r, name))
+        && let Some(name) = requests.iter().find_map(plugin)
     {
         let why = "Robin cannot link plugins on Windows, where it only cross-compiles";
-        return Err(mistake(Error(format!("`{name}`: {why}"))));
+        let hint = "to build everything else, name other targets, or keep it out of this build with `only`";
+        return Err(mistake(Error(format!("`{name}`: {why}; {hint}"))));
     }
     let options = options(&args.common, args.keep_going).map_err(mistake)?;
     let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
     Ok(report.failures.is_empty())
+}
+
+/// A plugin that the request builds.
+fn plugin(request: &Request) -> Option<&str> {
+    // An empty list stands for every target.
+    let wanted = |l: &&resolve::Library| request.targets.is_empty() || request.targets.contains(&l.name);
+    let mut wanted = request.resolved.libraries.iter().filter(wanted);
+    wanted.find(|l| l.kind == manifest::Kind::Plugin).map(|l| l.name.as_str())
 }
 
 fn test(args: &TestArgs) -> Outcome<bool> {

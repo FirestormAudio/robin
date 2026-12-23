@@ -124,7 +124,9 @@ fn mistakes_are_named() {
 #[cfg(windows)]
 #[test]
 fn windows_cannot_link_it() {
-    let out = space().try_build(&["debug:effect"]);
-    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
-    assert!(stderr(&out).contains("Robin cannot link plugins on Windows"), "{}", stderr(&out));
+    for request in ["debug:effect", "debug"] {
+        let out = space().try_build(&[request]);
+        assert_eq!(out.status.code(), Some(2), "{request}: {}", stderr(&out));
+        assert!(stderr(&out).contains("Robin cannot link plugins on Windows"), "{}", stderr(&out));
+    }
 }

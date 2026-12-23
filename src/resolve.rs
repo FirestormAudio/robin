@@ -410,7 +410,12 @@ impl<'a> Active<'a> {
         let library = &self.ws.libraries[name];
         let blocks = self.target_blocks(name)?;
         let intent = blocks.iter().filter_map(|b| b.optimize).next_back().unwrap_or(Intent::Speed);
-        let flags = |language| -> Vec<String> {
+        // A variant's come after its original's.
+        let from_original = match &library.settings.variant_of {
+            Some(original) => self.all_blocks(&self.ws.libraries[original].settings)?.len(),
+            None => blocks.len(),
+        };
+        let flags = |blocks: &[&Settings], language| -> Vec<String> {
             blocks
                 .iter()
                 .flat_map(|b| b.flags.iter().chain(only(language, &b.cxx_flags, &b.c_flags)))
@@ -449,11 +454,18 @@ impl<'a> Active<'a> {
             let language = Language::of(&source).unwrap_or_default();
             let mut context = platform_flags[&language].clone();
             context.extend(self.expand_all(self.intent(intent))?);
-            context.extend(self.expand_all(&flags(language))?);
-            context.extend(self.expand_all(&file_flags)?);
+            let (original, variant) = blocks.split_at(from_original);
+            context.extend(self.expand_all(&flags(original, language))?);
+            let mut file_flags = self.expand_all(&file_flags)?;
+            let mut local_flags = take_included(&mut context);
+            // The sources of a variant import its own modules, which need the variant's files as well.
+            if variant.is_empty() {
+                local_flags.extend(take_included(&mut file_flags));
+            }
+            context.extend(self.expand_all(&flags(variant, language))?);
+            context.extend(file_flags);
             let mut own = local.clone();
             own.add(&file_defines, &[], &[]);
-            let mut local_flags = take_included(&mut context);
             local_flags.extend(self.expand_all(&own.flags())?);
             units.push(Unit {
                 library: name.into(),
