@@ -57,6 +57,10 @@ platform = "mac"
 profile = "spec"
 options = { sink = "host", log_floor = "trace", renderer = "on", neon = "native" }
 
+# For code that multiplies and adds with one rounding. ARM processors do that without being told.
+[preset.fused]
+when.neon.simde.flags = ["-mfma"]
+
 # deluge_library_target in cmake/deluge_library.cmake, for the host.
 [preset.deluge_library]
 use = ["library_warnings", "app_warnings"]

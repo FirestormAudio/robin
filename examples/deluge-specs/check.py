@@ -25,7 +25,7 @@ from stage import stage
 HERE = Path(__file__).resolve().parent
 MAC = sys.platform == "darwin"
 BUILD = "specs-mac" if MAC else "specs"
-TESTS = 562 if MAC else 863
+TESTS = 561 if MAC else 863
 # These fail with Clang 23.1.7, as the README says.
 FAIL_WITH_PLAIN_CLANG = {"low_pass_ladder_spec", "send_and_volume_kernel_spec", "shelf_pair_spec"}
 # What CMake compiles besides: its precompiled headers, the modules it compiles again for some of their users, and a

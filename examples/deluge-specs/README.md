@@ -2,7 +2,7 @@
 
 This builds the host tests of [DelugeFirmware](https://github.com/SynthstromAudible/DelugeFirmware), which are its unit
 specs and a few other programs, with all the libraries they test. On Linux that is 863 tests. Deluge's own build leaves
-some folders out on a Mac, and so does this, which makes 562.
+some folders out on a Mac, and so does this, with one more. That makes 561.
 
 ```sh
 python3 stage.py <deluge checkout> /tmp/specs    # copies the sources and adds the Robin files
@@ -40,6 +40,8 @@ them as errors.
 - `src/serialization/value.cpp` reads a `double` with `std::from_chars`, which needs macOS 26.
 - `tests/unit/harness/snapshot_tools_spec.cpp` uses `mkdtemp`, which a Mac has in `<unistd.h>`. The copied source gets
   that include.
+- `slicer_preview_spec` is left out. Its `mock_slicer_env.cpp` defines functions by the names that a compiler gives them
+  on Linux. A Mac puts an underscore before each, and its standard library's types have other names.
 - `third_party/clap/VERSION` is left out: Macs ignore case in file names and take it for the header `<version>`.
 - `specs-mac` has `-ffp-contract=off`. Without it, `reverb_spec` fails: ARM processors multiply and add with one
   rounding, and the recorded results were rounded twice.
