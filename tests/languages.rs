@@ -140,3 +140,13 @@ fn a_file_named_by_a_macro_in_inline_assembly_is_warned_of() {
         assert!(stderr(&out).contains("low/a.cpp") && stderr(&out).contains(".incbin"), "{}", stderr(&out));
     }
 }
+
+#[test]
+fn what_is_embedded_is_not_read_as_assembly() {
+    let s = space(&[
+        ("a.cpp", "asm(\".data\\na_data: .incbin \\\"low/manual.txt\\\"\\n\");\nint a;\n"),
+        ("b.s", ".data\nb_data: .incbin \"low/manual.txt\"\n"),
+    ]);
+    s.put("low/manual.txt", "To embed a file:\n.incbin \\name\n");
+    s.build(&["debug:low"]);
+}

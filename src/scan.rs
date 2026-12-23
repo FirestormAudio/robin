@@ -50,8 +50,8 @@ pub struct Asks {
     names: BTreeSet<String>,
     /// Whether some `__has_include` is of a name only the preprocessor knows.
     any: bool,
-    /// The files its inline assembly reads.
-    embeds: BTreeSet<String>,
+    /// The files its inline assembly reads, and whether each is assembly too.
+    embeds: BTreeSet<(String, bool)>,
     /// A directive in its inline assembly that does not say which file it reads.
     hidden: Option<String>,
 }
@@ -97,7 +97,7 @@ impl Scanner<'_> {
                 // Nobody assembles a system header's files from the workspace.
                 if is_project(path) || path.starts_with(".robin/fetch/") {
                     asks.embeds.extend(one.embeds.iter().cloned());
-                    embedded.extend(one.embeds.iter().map(|name| (path.clone(), name.clone())));
+                    embedded.extend(one.embeds.iter().cloned());
                     if let Some(directive) = &one.hidden {
                         scan.said += &format!(
                             "warning: {path}: `{directive}` does not name its file outright, so Robin will not notice \
@@ -108,7 +108,7 @@ impl Scanner<'_> {
             }
             scan.said.truncate(scan.said.trim_end().len());
             let Some(()) = self.embed(&mut scan.deps, &embedded, args)? else { continue };
-            asks.names.extend(asks.embeds.iter().cloned());
+            asks.names.extend(asks.embeds.iter().map(|(name, _)| name.clone()));
             let (candidates, dirs) = self.candidates(&scan, &asks, &folders);
             // A header added while clang ran may be among the candidates and yet not have been found. The last round's
             // are from before this scan, so if they are the same, nothing that matters was added.
@@ -217,12 +217,22 @@ impl Scanner<'_> {
     fn assembled(&self, deps: &mut Vec<(String, Hash)>, args: &[String]) -> Result<bool> {
         let folders = include_folders(args);
         let mut next = 0;
+        // Those that are only copied. What is in them is no assembly.
+        let mut copied = BTreeSet::new();
         while next < deps.len() {
+            if copied.contains(&deps[next].0) {
+                next += 1;
+                continue;
+            }
             let start = SystemTime::now();
             let from = deps[next].0.clone();
             let text = std::fs::read(self.root.join(&from)).map_err(|e| Error(format!("cannot read {from}: {e}")))?;
-            for name in assembler_files(&String::from_utf8_lossy(&text)).map_err(|e| Error(format!("{from}: {e}")))? {
+            let named = assembler_files(&String::from_utf8_lossy(&text)).map_err(|e| Error(format!("{from}: {e}")))?;
+            for (name, is_source) in named {
                 let Some(path) = self.find(&name, &folders) else { continue };
+                if !is_source && !deps.iter().any(|(known, _)| *known == path) {
+                    copied.insert(path.clone());
+                }
                 if !deps.iter().any(|(known, _)| *known == path) && !self.add(deps, &path, start)? {
                     return Ok(false);
                 }
@@ -232,16 +242,17 @@ impl Scanner<'_> {
         Ok(true)
     }
 
-    /// Adds the files that inline assembly reads, each named in some file, and those they read. None if one changed.
-    fn embed(&self, deps: &mut Vec<(String, Hash)>, names: &[(String, String)], args: &[String]) -> Result<Option<()>> {
+    /// Adds the files that inline assembly reads, and those they read. None if one changed.
+    fn embed(&self, deps: &mut Vec<(String, Hash)>, names: &[(String, bool)], args: &[String]) -> Result<Option<()>> {
         if names.is_empty() {
             return Ok(Some(()));
         }
         let folders = include_folders(args);
-        let mut found = Vec::new();
-        for (_, name) in names {
+        let (mut found, mut copied) = (Vec::new(), Vec::new());
+        for (name, is_source) in names {
+            let to = if *is_source { &mut found } else { &mut copied };
             if let Some(path) = self.find(name, &folders)
-                && !self.add(&mut found, &path, SystemTime::now())?
+                && !self.add(to, &path, SystemTime::now())?
             {
                 return Ok(None);
             }
@@ -249,6 +260,7 @@ impl Scanner<'_> {
         if !self.assembled(&mut found, args)? {
             return Ok(None);
         }
+        deps.extend(copied);
         deps.extend(found);
         deps.sort();
         deps.dedup();
@@ -415,8 +427,8 @@ pub fn imports(text: &str, module: &str) -> bool {
     })
 }
 
-/// The files named by the `.include` and `.incbin` directives in `text`.
-fn assembler_files(text: &str) -> Result<Vec<String>> {
+/// The files named by the `.include` and `.incbin` directives in `text`, and whether each is assembly too.
+fn assembler_files(text: &str) -> Result<Vec<(String, bool)>> {
     let mut found = Vec::new();
     for statement in text.lines().flat_map(|line| line.split(';')) {
         // Labels may come first.
@@ -428,12 +440,13 @@ fn assembler_files(text: &str) -> Result<Vec<String>> {
         let directive = [".include", ".incbin"]
             .into_iter()
             .find(|d| statement.get(..d.len()).is_some_and(|start| start.eq_ignore_ascii_case(d)));
-        let Some(name) = directive.map(|d| &statement[d.len()..]) else { continue };
+        let Some(directive) = directive else { continue };
+        let name = &statement[directive.len()..];
         if !name.starts_with(['"', ' ', '\t']) {
             continue;
         }
         match quoted(name.trim_start()).filter(|n| !n.contains('\\')) {
-            Some(name) => found.push(name.to_string()),
+            Some(name) => found.push((name.to_string(), directive == ".include")),
             None => fail!("`{}`: name the file outright, so that Robin knows it", statement.trim_end()),
         }
     }
