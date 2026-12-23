@@ -150,3 +150,27 @@ fn two_builds_of_one_feature_set_take_turns() {
         assert!(outputs["debug/libcounter.a"] == outputs["release/libcounter.a"]);
     }
 }
+
+/// rustup installs the toolchain that a folder names when it is first used, and fails if it is used again meanwhile.
+#[cfg(unix)]
+#[test]
+fn cargo_targets_wait_for_the_toolchain() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = counter();
+    s.put("again/robin.toml", "[cargo.again]\npackage = \"again\"\n");
+    s.put("again/Cargo.toml", &s.read("rust/Cargo.toml").replace("counter", "again"));
+    s.put("again/src/lib.rs", "");
+    let bin = s.dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let state = s.dir.path().join("state").display().to_string();
+    let script = format!(
+        "#!/bin/sh\nif ! [ -e {state} ]; then\n  mkdir {state}.lock || exit 1\n  sleep 0.5\n  touch {state}\n  \
+         rmdir {state}.lock\nfi\nPATH='{path}' exec cargo \"$@\"\n"
+    );
+    std::fs::write(bin.join("cargo"), script).unwrap();
+    std::fs::set_permissions(bin.join("cargo"), PermissionsExt::from_mode(0o755)).unwrap();
+    let out =
+        s.command(&["debug:counter", "debug:again"]).env("PATH", format!("{}:{path}", bin.display())).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+}

@@ -10,6 +10,19 @@ impl Runner<'_> {
         cargo.features.iter().chain(&cargo.target).for_each(|part| variant.add(part));
         let folder = format!(".robin/cargo/{name}-{}", &variant.finish().to_string()[..8]);
         let root = &self.ws.root;
+        let command = |args| -> Result<Cmd> {
+            // Cargo and rustup need the user's own settings.
+            let own = |(name, value): (std::ffi::OsString, std::ffi::OsString)| {
+                Some((name.into_string().ok()?, value.into_string().ok()?))
+            };
+            Ok(Cmd {
+                program: find_tool("cargo", &["cargo".into()])?,
+                args,
+                cwd: root.join(&cargo.dir),
+                env: std::env::vars_os().filter_map(own).collect(),
+                long: Long::Direct,
+            })
+        };
         // What its largest process took when it last had work to do.
         let stat = Hash::of(&[b"cargo", folder.as_bytes()]);
         let last = self.cache.get::<u64>(Kind::Stats, stat);
@@ -18,6 +31,15 @@ impl Runner<'_> {
         let Some(_claim) = self.claims.try_claim(Hash::of(&[b"cargo", whole.as_bytes()]))? else {
             return Ok(Turn::Claimed);
         };
+        // rustup installs the toolchain that a folder names when it is first used there, and fails if that happens twice
+        // at once.
+        if last.is_none() {
+            let Some(_setup) = self.claims.try_claim(Hash::of(&[b"cargo toolchain"]))? else {
+                return Ok(Turn::Claimed);
+            };
+            // If it fails, so does the build below, which says why.
+            let _ = crate::process::run(&command(vec!["--version".into()])?, &root.join(&self.scratch));
+        }
         let Some(_slot) = self.budget.try_take(last.map_or(LARGE, |peak| peak + peak / 10))? else {
             return Ok(Turn::Full);
         };
@@ -39,18 +61,7 @@ impl Runner<'_> {
             args.extend(["--target", target]);
         }
         let args: Vec<String> = args.into_iter().map(String::from).collect();
-        // Cargo and rustup need the user's own settings.
-        let own = |(name, value): (std::ffi::OsString, std::ffi::OsString)| {
-            Some((name.into_string().ok()?, value.into_string().ok()?))
-        };
-        let env = std::env::vars_os().filter_map(own).collect();
-        let cmd = Cmd {
-            program: find_tool("cargo", &["cargo".into()])?,
-            args,
-            cwd: root.join(&cargo.dir),
-            env,
-            long: Long::Direct,
-        };
+        let cmd = command(args)?;
         let line = format!("{} {}", cmd.program.display(), cmd.args.join(" "));
         if self.options.verbose {
             eprintln!("{line}");
