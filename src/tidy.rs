@@ -1,5 +1,8 @@
 //! Removes Robin's own files that nobody needs any more.
+use crate::budget::Claims;
 use crate::cache::{Cache, write_whole};
+use crate::fetch;
+use crate::files::Hash;
 use crate::manifest::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, FileTimes};
@@ -42,15 +45,73 @@ pub fn used(path: &Path) {
     }
 }
 
-/// Removes the files that no build has used for long. It does so once a day.
-pub fn sweep(root: &Path) {
-    let marker = root.join(SWEPT);
-    if std::fs::metadata(&marker).is_ok_and(|about| since(about.modified()) < DAY) {
+/// The file in a folder of Cargo's that says when it was last used.
+pub const CARGO_USED: &str = "used";
+
+/// What whoever uses or removes that folder has to claim.
+pub fn cargo_claim(folder: &Path) -> Hash {
+    Hash::of(&[b"cargo", folder.display().to_string().as_bytes()])
+}
+
+/// Whether it is time to look for unused files, which is once a day.
+pub fn is_due(root: &Path) -> bool {
+    !std::fs::metadata(root.join(SWEPT)).is_ok_and(|about| since(about.modified()) < DAY)
+}
+
+/// Removes the files that no build has used for long, if it is time for that.
+pub fn sweep(root: &Path, cache: &Cache) {
+    if !is_due(root) || std::fs::write(root.join(SWEPT), "").is_err() {
         return;
     }
-    if std::fs::write(&marker, "").is_ok() {
-        FOLDERS.iter().for_each(|folder| _ = sweep_folder(&root.join(folder)));
+    FOLDERS.iter().for_each(|folder| _ = sweep_folder(&root.join(folder)));
+    // A dependency is made again from the cache.
+    for name in names(&root.join(fetch::RECORDS)) {
+        let record = root.join(fetch::RECORDS).join(&name);
+        if std::fs::metadata(&record).is_ok_and(|about| since(about.accessed()) > UNUSED)
+            && is_removed(&root.join(fetch::folder(&name)))
+        {
+            let _ = std::fs::remove_file(record);
+        }
     }
+    let claims = Claims::new(cache);
+    for name in names(&root.join(".robin/cargo")) {
+        let folder = root.join(".robin/cargo").join(name);
+        let Ok(Some(_claim)) = claims.try_claim(cargo_claim(&folder)) else { continue };
+        let last = std::fs::metadata(folder.join(CARGO_USED)).and_then(|about| about.accessed());
+        if since(last.or_else(|_| std::fs::metadata(&folder)?.modified())) > UNUSED {
+            is_removed(&folder);
+        }
+    }
+}
+
+/// Removes the folders for the outputs of compile commands whose targets or builds the workspace no longer has.
+pub fn compile_commands(ws: &Workspace) {
+    let all = ws.root.join(".robin/compdb");
+    for build in names(&all) {
+        if !has(ws.builds.keys(), &build) {
+            is_removed(&all.join(build));
+            continue;
+        }
+        for target in names(&all.join(&build)).into_iter().filter(|name| !has(ws.libraries.keys(), name)) {
+            is_removed(&all.join(&build).join(target));
+        }
+    }
+}
+
+/// Whether the folder `folder` is that of one of `names`, or has it inside: a name may have a `/`.
+fn has<'n>(mut names: impl Iterator<Item = &'n String>, folder: &str) -> bool {
+    names.any(|name| name.split('/').next() == Some(folder))
+}
+
+/// The names in a folder; none, if it is not there.
+fn names(folder: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.filter_map(|entry| entry.file_name().into_string().ok()).collect()
+}
+
+/// Removes a folder. True if it is gone.
+fn is_removed(folder: &Path) -> bool {
+    std::fs::remove_dir_all(folder).is_ok() || !folder.exists()
 }
 
 /// True if nothing is left.
@@ -96,8 +157,7 @@ pub fn outputs(
 ) {
     let records = root.join(PLACED);
     let mut builds: BTreeSet<String> = new.keys().cloned().collect();
-    let listed = std::fs::read_dir(&records).into_iter().flatten().flatten();
-    builds.extend(listed.filter_map(|entry| entry.file_name().into_string().ok()));
+    builds.extend(names(&records));
     for build in builds {
         let (record, folder) = (records.join(&build), root.join(".robin/out").join(&build));
         let read = |bytes: Vec<u8>| serde_json::from_slice::<Placed>(&bytes).ok();

@@ -45,6 +45,8 @@ pub struct Unit {
     pub local_flags: Vec<String>,
     /// Whether it has settings of its own, which keep it out of batches.
     pub special: bool,
+    /// Whether a command that it needs failed, and the run goes on without it.
+    pub broken: bool,
 }
 
 /// A target made of units: a library or an executable.
@@ -75,6 +77,8 @@ pub struct Library {
     pub cargo: Option<Cargo>,
     /// What its file is called, if it is a program or a plugin.
     pub output: String,
+    /// Whether a command that its link needs failed, and the run goes on without it.
+    pub broken: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -480,6 +484,7 @@ impl<'a> Active<'a> {
                 context_flags: context,
                 local_flags,
                 special,
+                broken: false,
             });
         }
         let mut visible: BTreeSet<String> =
@@ -536,6 +541,7 @@ impl<'a> Active<'a> {
             link_flags: list(|b| &b.link_flags)?,
             system_libs: list(|b| &b.system_libs)?,
             unity: blocks.iter().filter_map(|b| b.unity).next_back().filter(|n| *n > 1),
+            broken: false,
         })
     }
 

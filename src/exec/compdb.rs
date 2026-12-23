@@ -85,17 +85,18 @@ pub fn source(root: &Path, file: &str) -> Result<String> {
 
 impl Runner<'_> {
     fn commands(&self, request: &Request, files: &[String], root: &Path) -> Result<(Vec<Entry>, Vec<String>)> {
-        let problems = self.problems.as_ref().expect("this work goes on without what is wrong");
-        // The first attempt's, if this is the second.
-        problems.lock().unwrap().clear();
+        self.forget_problems();
         let plan = self.plan(request)?;
         let nodes = &plan.nodes;
         let libraries: HashSet<&str> = match request.targets.as_slice() {
             [] => plan.resolved.libraries.iter().map(|l| l.name.as_str()).collect(),
             targets => targets.iter().map(String::as_str).collect(),
         };
+        // Without the outputs of a command that failed, there is no telling.
+        let is_unknown = |text: &String| plan.resolved.commands.keys().any(|c| text.contains(&format!("{{{c}}}")));
         let is_listed = |node: &Node| {
             matches!(node.action, Action::Compile { .. })
+                && !(node.broken && node.flags.iter().chain([&node.subject]).any(is_unknown))
                 && libraries.contains(node.library.as_str())
                 && (files.is_empty() || files.contains(&node.subject))
         };
@@ -108,6 +109,9 @@ impl Runner<'_> {
             if needed[i] {
                 nodes[i].deps.iter().for_each(|dep| needed[*dep] = true);
             }
+        }
+        for i in 0..nodes.len() {
+            needed[i] &= !nodes[i].broken && nodes[i].deps.iter().all(|dep| needed[*dep]);
         }
         let made: Vec<Mutex<Option<Made>>> = nodes.iter().map(|_| Mutex::default()).collect();
         let inputs = |i: usize| -> Vec<Made> {
@@ -158,11 +162,6 @@ impl Runner<'_> {
                 output,
             });
         }
-        let mut said = std::mem::take(&mut *problems.lock().unwrap());
-        said.extend(failures.into_iter().map(|e| e.0));
-        // A source may fail in the same way with several sets of flags.
-        let mut seen = HashSet::new();
-        said.retain(|text| seen.insert(text.clone()));
-        Ok((entries, said))
+        Ok((entries, self.all_problems(failures)))
     }
 }

@@ -509,3 +509,17 @@ fn arguments_cannot_name_what_is_not_there() {
     s.edit("checks/robin.toml", "sources", "only = [\"release\"]\nsources");
     refused("`tester` is not in the build `debug`");
 }
+
+#[test]
+fn keep_going_runs_the_tests_that_were_built() {
+    let s = space(&test("pass"));
+    s.put("bad/robin.toml", "[executable.bad]\nsources = [\"bad.cpp\"]\n\n[test.unbuilt]\nrun = \"bad\"\n");
+    s.put("bad/bad.cpp", "int main() { return nonsense; }\n");
+    let junit = s.dir.path().join("results.xml");
+    let args = ["debug", "--junit", junit.to_str().unwrap()];
+    assert!(!fails(&s, &args).contains("1 of 2 tests failed"));
+    let said = fails(&s, &[&args[..], &["-k"]].concat());
+    assert!(said.contains("nonsense") && said.contains("1 of 2 tests failed: unbuilt"), "{said}");
+    let text = std::fs::read_to_string(junit).unwrap();
+    assert!(text.contains("tests=\"2\" failures=\"1\"") && text.contains("`bad` was not built"), "{text}");
+}

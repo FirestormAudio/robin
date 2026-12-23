@@ -192,3 +192,27 @@ fn a_link_list_can_have_a_cargo_target() {
     assert_eq!((&archive["target"], &archive["kind"]), (&"counter".into(), &"cargo target".into()));
     assert!(s.root.join(archive["path"].as_str().unwrap()).is_file());
 }
+
+#[test]
+fn a_folder_of_cargos_nobody_used_for_long_is_removed() {
+    let s = counter();
+    s.build(&["debug:prog"]);
+    s.build(&["debug:prog", "--option", "more=on"]);
+    let folders = || {
+        let all = std::fs::read_dir(s.root.join(".robin/cargo")).unwrap();
+        all.map(|entry| entry.unwrap().path()).collect::<Vec<_>>()
+    };
+    let all = folders();
+    assert_eq!(all.len(), 2);
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(20 * 24 * 60 * 60);
+    let age = |path: std::path::PathBuf| {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_accessed(then).set_modified(then)).unwrap();
+    };
+    all.iter().for_each(|folder| age(folder.join("used")));
+    age(s.root.join(".robin/swept"));
+    s.build(&["debug:prog"]);
+    assert_eq!(folders().len(), 1);
+    // It is the one in use that is left: Cargo has nothing to do.
+    assert_eq!(s.build(&["debug:prog"]).list(), Vec::<String>::new());
+}

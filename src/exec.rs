@@ -8,7 +8,7 @@ use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
 use crate::toolchain::{self, Toolchain};
-use crate::{Error, Result, fail, std_provider, tidy, trim};
+use crate::{Error, Result, fail, progress, std_provider, tidy, trim};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -65,11 +65,14 @@ pub struct Ran {
 pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Result<Report> {
     let cache = Cache::open(&options.cache)?;
     let ((units, failures), mut report, placed) =
-        session(ws, options, &cache, false, |runner| runner.build(&requests))?;
+        session(ws, options, &cache, options.keep_going, |runner| runner.build(&requests))?;
     if failures.is_empty() {
         let is_wanted = |build: &str, path: &str, owner: &str| !ws.whole || tidy::is_wanted(ws, build, path, owner);
         tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), is_wanted);
-        tidy::sweep(&ws.root);
+        tidy::sweep(&ws.root, &cache);
+        if ws.whole {
+            tidy::compile_commands(ws);
+        }
     }
     (report.units, report.failures) = (units, failures);
     Ok(report)
@@ -92,8 +95,8 @@ fn until_kept<T>(lost: &AtomicBool, verify: &AtomicBool, work: impl Fn() -> T) -
     done
 }
 
-/// Does `work`, and tidies up after it. If `lenient`, sources that cannot be scanned and imports that cannot be found
-/// are only noted. The report still lacks the units and the failures.
+/// Does `work`, and tidies up after it. If `lenient`, commands that fail, sources that cannot be scanned and imports
+/// that cannot be found are only noted. The report still lacks the units and the failures.
 fn session<T>(
     ws: &Workspace,
     options: &Options,
@@ -127,6 +130,7 @@ fn session<T>(
         problems: lenient.then(Mutex::default),
         module_units: Mutex::default(),
         distrusted: Mutex::default(),
+        failed_commands: Mutex::default(),
         shown: Mutex::default(),
         flag_files: Mutex::default(),
         search_folders: Mutex::default(),
@@ -135,7 +139,8 @@ fn session<T>(
         cargo_ready: Mutex::default(),
     };
     let done = until_kept(&runner.lost, &runner.verify, || work(&runner));
-    let saved = runner.files.save(&ws.root.join(&runner.scratch).join("hashes"));
+    progress::begin(0);
+    let saved = runner.files.save(&ws.root.join(&runner.scratch).join("hashes"), tidy::is_due(&ws.root));
     let _ = std::fs::remove_dir_all(ws.root.join(&runner.scratch));
     trim::after_build(cache, options.cache_limit);
     let done = done?;
@@ -171,6 +176,8 @@ struct Runner<'a> {
     module_units: Mutex<HashMap<String, bool>>,
     /// Sources whose stored scans missed a file that the compiler read.
     distrusted: Mutex<HashSet<String>>,
+    /// The commands that failed in this attempt. Several builds may use one.
+    failed_commands: Mutex<HashMap<Hash, Error>>,
     /// The results whose messages this run has shown.
     shown: Mutex<HashSet<Hash>>,
     /// The files each flag names.
@@ -257,14 +264,21 @@ fn extension(path: &str) -> &str {
 
 impl Runner<'_> {
     fn build(&self, requests: &[Request]) -> Result<(usize, Vec<String>)> {
+        self.forget_problems();
         let mut plans = Vec::new();
         for request in requests {
-            let mut plan = self.plan(request)?;
-            if plan.nodes.iter().any(|n| n.action == Action::Link) {
-                let (toolchain, root) = (&plan.resolved.toolchain, &self.ws.root);
-                plan.linker = Some(toolchain::linker(toolchain, root, &self.files, self.cache)?);
+            let ready = || -> Result<Planned> {
+                let mut plan = self.plan(request)?;
+                if plan.nodes.iter().any(|n| n.action == Action::Link) {
+                    let (toolchain, root) = (&plan.resolved.toolchain, &self.ws.root);
+                    plan.linker = Some(toolchain::linker(toolchain, root, &self.files, self.cache)?);
+                }
+                Ok(plan)
+            };
+            match ready() {
+                Ok(plan) => plans.push(plan),
+                Err(e) => self.go_on_without(e)?,
             }
-            plans.push(plan);
         }
         let units = plans.iter().flat_map(|p| &p.nodes).filter(|n| matches!(n.action, Action::Compile { .. })).count();
         // One graph for all builds, each build's nodes after the last one's.
@@ -275,8 +289,16 @@ impl Runner<'_> {
             all.extend(plan.nodes.iter().map(|n| (plan, n)));
             deps.extend(plan.nodes.iter().map(|n| n.deps.iter().map(|d| d + start).collect()));
         }
+        // Each comes after those it depends on.
+        let mut skipped: Vec<bool> = Vec::new();
+        for (i, (_, node)) in all.iter().enumerate() {
+            skipped.push(node.broken || deps[i].iter().any(|dep| skipped[*dep]));
+        }
         let made: Vec<Mutex<Made>> = all.iter().map(|_| Mutex::default()).collect();
         let failures = schedule(&deps, self.options.jobs, self.options.keep_going, |i| {
+            if skipped[i] {
+                return Ok(Turn::Done(()));
+            }
             let (plan, node) = all[i];
             let inputs: Vec<Made> = deps[i].iter().map(|d| made[*d].lock().unwrap().clone()).collect();
             let turn = match node.action {
@@ -295,7 +317,29 @@ impl Runner<'_> {
                 Turn::Full => Turn::Full,
             })
         });
-        Ok((units, failures.into_iter().map(|e| e.0).collect()))
+        Ok((units, self.all_problems(failures)))
+    }
+
+    /// Notes `e`, if this run goes on without what is wrong.
+    fn go_on_without(&self, e: Error) -> Result<()> {
+        let Some(problems) = &self.problems else { return Err(e) };
+        problems.lock().unwrap().push(e.0);
+        Ok(())
+    }
+
+    /// Those of the first attempt, if this is the second.
+    fn forget_problems(&self) {
+        self.problems.iter().for_each(|problems| problems.lock().unwrap().clear());
+        self.failed_commands.lock().unwrap().clear();
+    }
+
+    /// What was noted, and then `failures`.
+    fn all_problems(&self, failures: Vec<Error>) -> Vec<String> {
+        let noted = self.problems.as_ref().map(|problems| std::mem::take(&mut *problems.lock().unwrap()));
+        let noted = noted.unwrap_or_default().into_iter().map(|text| self.name_importer(Error(text)));
+        // A source may fail in the same way with several sets of flags, and several builds may use a command.
+        let mut seen = HashSet::new();
+        noted.chain(failures).map(|e| e.0).filter(|text| seen.insert(text.clone())).collect()
     }
 
     /// Finds an answer with `known`, or else makes one with `run`, which also returns the most memory it took. The
@@ -321,7 +365,9 @@ impl Runner<'_> {
         let Some(_slot) = self.budget.try_take(last.map_or(guess, |peak| peak + peak / 10))? else {
             return Ok(Turn::Full);
         };
+        let doing = progress::doing(about[..2].join(" "));
         let (answer, peak) = run()?;
+        drop(doing);
         if last != Some(peak) {
             // They only make the next guess better.
             let _ = self.cache.put(Kind::Stats, stat, &peak);
@@ -337,17 +383,30 @@ impl Runner<'_> {
         resolved.libraries.retain(|l| pool.contains(&l.name) || request.targets.is_empty() || !uses_commands(l));
 
         // Commands run first: their outputs may be sources, headers, or `std` itself.
-        let mut commands = Commands { runner: self, resolved: &resolved, toolchain: &toolchain, made: BTreeMap::new() };
+        let mut commands = Commands {
+            runner: self,
+            resolved: &resolved,
+            toolchain: &toolchain,
+            made: BTreeMap::new(),
+            failed: BTreeMap::new(),
+        };
         let mut libraries = resolved.libraries.clone();
         for library in &mut libraries {
             // `src/**` finds headers too. Those are read by whoever includes them.
             library.units.retain(|u| !HEADERS.contains(&extension(&u.source)));
         }
         for unit in libraries.iter_mut().flat_map(|l| &mut l.units) {
-            unit.source = commands.fill(&unit.source)?;
-            for flag in unit.context_flags.iter_mut().chain(&mut unit.local_flags) {
-                *flag = commands.fill(flag)?;
-                refuse_indirect(flag).map_err(|e| Error(format!("library `{}`: {e}", unit.library)))?;
+            let mut fill = || -> Result<()> {
+                unit.source = commands.fill(&unit.source)?;
+                for flag in unit.context_flags.iter_mut().chain(&mut unit.local_flags) {
+                    *flag = commands.fill(flag)?;
+                    refuse_indirect(flag).map_err(|e| Error(format!("library `{}`: {e}", unit.library)))?;
+                }
+                Ok(())
+            };
+            if let Err(e) = fill() {
+                self.go_on_without(e)?;
+                unit.broken = true;
             }
             if Language::of(&unit.source).is_none() {
                 fail!("{} (library `{}`): this is not a C++, C or assembly source", unit.source, unit.library);
@@ -369,9 +428,16 @@ impl Runner<'_> {
             if let Some(size) = library.unity {
                 library.units = self.batch(&library.name, std::mem::take(&mut library.units), size)?;
             }
-            for flag in library.link_flags.iter_mut() {
-                *flag = commands.fill(flag)?;
-                refuse_indirect(flag).map_err(|e| Error(format!("{} `{}`: {e}", library.kind, library.name)))?;
+            let mut fill = || -> Result<()> {
+                for flag in library.link_flags.iter_mut() {
+                    *flag = commands.fill(flag)?;
+                    refuse_indirect(flag).map_err(|e| Error(format!("{} `{}`: {e}", library.kind, library.name)))?;
+                }
+                Ok(())
+            };
+            if let Err(e) = fill() {
+                self.go_on_without(e)?;
+                library.broken = true;
             }
         }
         let everywhere = toolchain.base_flags.iter().chain(&resolved.platform_flags).chain(&resolved.link_flags);
@@ -434,13 +500,16 @@ impl Runner<'_> {
                     Turn::Full => Turn::Full,
                 })
             };
-            let one = |i: usize| match (one(i), &self.problems) {
-                (Err(e), Some(problems)) => {
-                    problems.lock().unwrap().push(e.0);
-                    *found[i].lock().unwrap() = Some(Scan::default());
-                    Ok(Turn::Done(()))
+            let one = |i: usize| {
+                let done = if wanted[i].unit.broken { None } else { Some(one(i)) };
+                match done {
+                    Some(Err(e)) => self.go_on_without(e)?,
+                    Some(done) => return done,
+                    None => {}
                 }
-                (done, _) => done,
+                let failed = Some(self.is_module_unit(&wanted[i].unit.source).unwrap_or(true));
+                *found[i].lock().unwrap() = Some(Scan { failed, ..Scan::default() });
+                Ok(Turn::Done(()))
             };
             let failures = schedule(&vec![vec![]; wanted.len()], self.options.jobs, false, one);
             match failures.into_iter().next() {
@@ -460,7 +529,13 @@ impl Runner<'_> {
         let (mut alone, mut together) = (Vec::new(), Vec::new());
         for unit in units {
             // A module's declaration has to come first in its file.
-            let joins = unit.language == Language::Cxx && !unit.special && !self.is_module_unit(&unit.source)?;
+            let joins = unit.language == Language::Cxx && !unit.special && !unit.broken;
+            let joins = joins
+                && match self.is_module_unit(&unit.source) {
+                    // Its scan will say what is wrong with it.
+                    Err(_) if self.problems.is_some() => false,
+                    is_module => !is_module?,
+                };
             if joins { together.push(unit) } else { alone.push(unit) }
         }
         for (number, batch) in together.chunks(size).enumerate() {
@@ -714,7 +789,7 @@ impl Runner<'_> {
     /// Shows what an action said, whether it ran or its result was stored. Once in a run.
     fn show(&self, key: Hash, what: &str, said: &str) {
         if !said.is_empty() && self.shown.lock().unwrap().insert(key) {
-            eprintln!("{what}:\n{said}");
+            progress::say(&format!("{what}:\n{said}"));
         }
     }
 
@@ -723,7 +798,7 @@ impl Runner<'_> {
     fn run(&self, cmd: &Cmd, what: &str) -> Result<(Done, String)> {
         let line = || format!("{} {}", cmd.program.display(), cmd.args.join(" "));
         if self.options.verbose {
-            eprintln!("{}", line());
+            progress::say(&line());
         }
         let done = run(cmd, &self.ws.root.join(&self.scratch))?;
         let said = String::from_utf8_lossy(&done.stderr);
@@ -916,6 +991,8 @@ struct Commands<'a> {
     resolved: &'a Resolved,
     toolchain: &'a Toolchain,
     made: BTreeMap<String, String>,
+    /// What went wrong with those that failed, if the run goes on without them.
+    failed: BTreeMap<String, Error>,
 }
 
 impl Commands<'_> {
@@ -935,13 +1012,17 @@ impl Commands<'_> {
     }
 
     fn folder(&mut self, name: &str) -> Result<String> {
+        if let Some(e) = self.failed.get(name) {
+            return Err(e.clone());
+        }
         match self.made.get(name) {
             Some(folder) if !folder.is_empty() => return Ok(folder.clone()),
             Some(_) => fail!("command `{name}` needs its own outputs"),
             None => {}
         }
         self.made.insert(name.into(), String::new());
-        let folder = self.run(name).map_err(|e| Error(format!("command `{name}`: {e}")))?;
+        let folder = self.run(name).map_err(|e| Error(format!("command `{name}`: {e}")));
+        let folder = folder.inspect_err(|e| _ = self.failed.insert(name.into(), e.clone()))?;
         self.made.insert(name.into(), folder.clone());
         Ok(folder)
     }
@@ -991,6 +1072,9 @@ impl Commands<'_> {
         let named = runner.flag_files(&args);
         let key = runner.with_flag_files(key.finish(), &args)?;
 
+        if let Some(e) = runner.failed_commands.lock().unwrap().get(&key) {
+            return Err(e.clone());
+        }
         let what = format!("command {name}");
         let known = || runner.recorded(key, &what);
         let run = || {
@@ -1011,7 +1095,8 @@ impl Commands<'_> {
             Ok((record, peak))
         };
         let record = loop {
-            match runner.once(key, &["command", name], LARGE, known, run)? {
+            let turn = runner.once(key, &["command", name], LARGE, known, run);
+            match turn.inspect_err(|e| _ = runner.failed_commands.lock().unwrap().insert(key, e.clone()))? {
                 Turn::Done(record) => break record,
                 Turn::Claimed | Turn::Full => std::thread::sleep(AGAIN),
             }
@@ -1180,6 +1265,15 @@ pub(crate) fn schedule(
     let ready = (0..deps.len()).filter(|n| waiting[*n] == 0).collect();
     let queue = Mutex::new(Queue { waiting, ready, later: VecDeque::new(), running: 0, failures: Vec::new() });
     let changed = Condvar::new();
+    progress::begin(deps.len());
+    // Whatever `f` was at stays as it is, and is only looked at if that is no error either.
+    let f = |node| {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(node)));
+        done.unwrap_or_else(|panic| {
+            let text = panic.downcast_ref::<String>().map(String::as_str).or(panic.downcast_ref::<&str>().copied());
+            fail!("this is a fault in Robin itself: {}", text.unwrap_or("it stopped at once"));
+        })
+    };
     let work = || {
         let mut q = queue.lock().unwrap();
         loop {
@@ -1211,6 +1305,7 @@ pub(crate) fn schedule(
             q.running -= 1;
             match result {
                 Ok(Turn::Done(())) => {
+                    progress::done_one();
                     for user in &users[node] {
                         q.waiting[*user] -= 1;
                         if q.waiting[*user] == 0 {
@@ -1263,5 +1358,17 @@ mod tests {
         assert_eq!(done(0), (1, true));
         assert_eq!(done(2), (3, true));
         assert_eq!(done(9), (4, false));
+    }
+
+    #[test]
+    fn a_worker_that_panics_is_a_failure() {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let work = |node| if node == 0 { panic!("oh dear") } else { Ok(Turn::Done(())) };
+            let _ = tell.send(schedule(&[vec![], vec![0], vec![]], 2, true, work));
+        });
+        let failures = told.recv_timeout(Duration::from_secs(10)).expect("it ends");
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].0.contains("oh dear"), "{}", failures[0]);
     }
 }

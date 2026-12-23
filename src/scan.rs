@@ -20,6 +20,9 @@ pub struct Scan {
     pub requires: Vec<String>,
     /// What Robin has to say about it.
     pub said: String,
+    /// If there was none, and the run goes on without it: whether the source may be the interface of some module.
+    #[serde(skip)]
+    pub failed: Option<bool>,
 }
 
 pub struct Scanner<'a> {
@@ -137,7 +140,7 @@ impl Scanner<'_> {
             for _ in 0..20 {
                 let mut deps = Vec::new();
                 if self.add(&mut deps, source, SystemTime::now())? && self.assembled(&mut deps, args, None)? {
-                    return Ok((Scan { deps, provides: None, requires: vec![], said: String::new() }, 0));
+                    return Ok((Scan { deps, provides: None, requires: vec![], said: String::new(), failed: None }, 0));
                 }
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -202,7 +205,7 @@ impl Scanner<'_> {
         requires.sort();
         requires.dedup();
         let provides = rule.provides.into_iter().next().map(|m| m.logical_name);
-        Ok(Some(Scan { deps, provides, requires, said: String::new() }))
+        Ok(Some(Scan { deps, provides, requires, said: String::new(), failed: None }))
     }
 
     /// Adds a file that was read since `start` to `deps`. False if it has changed since.

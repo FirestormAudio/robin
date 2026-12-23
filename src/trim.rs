@@ -26,7 +26,7 @@ pub fn after_build(cache: &Cache, limit: u64) {
     if stored > 0
         && let Err(e) = lock_and_add(cache, stored, limit)
     {
-        eprintln!("warning: {e}");
+        crate::progress::say(&format!("warning: {e}"));
     }
 }
 

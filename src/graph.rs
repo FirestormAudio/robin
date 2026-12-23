@@ -43,6 +43,8 @@ pub struct Node {
     pub scan: Option<Scan>,
     /// Nodes whose outputs this one uses. They all come earlier.
     pub deps: Vec<usize>,
+    /// Whether it cannot be done for a reason that is known already.
+    pub broken: bool,
 }
 
 /// One scan the plan needs: a source with a context's flags.
@@ -123,7 +125,7 @@ pub fn plan(
         scan(&units.iter().map(|u| Wanted { unit: u, context_flags: &u.context_flags }).collect::<Vec<_>>())?;
 
     // An import that is not found is then no wonder.
-    let scans_failed = problems.is_some_and(|p| !p.lock().unwrap().is_empty());
+    let some_unknown = own.iter().any(|scan| scan.failed == Some(true));
 
     let mut planner =
         Planner { toolchain, resolved, providers: HashMap::new(), jobs: Vec::new(), index: HashMap::new() };
@@ -168,7 +170,10 @@ pub fn plan(
         for job in round {
             for module in planner.jobs[job].scan.as_ref().map(|s| s.requires.clone()).unwrap_or_default() {
                 let known = match planner.providers.get(&module) {
-                    None if scans_failed => continue,
+                    None if some_unknown => {
+                        planner.jobs[job].broken = true;
+                        continue;
+                    }
                     None => {
                         let so_far = problems.map_or(0, |p| p.lock().unwrap().len());
                         let error = planner.unknown(&planner.jobs[job], &module, &pool, scan);
@@ -184,6 +189,7 @@ pub fn plan(
                     (Ok(known), _) => known,
                     (Err(e), Some(problems)) => {
                         problems.lock().unwrap().push(e.0);
+                        planner.jobs[job].broken = true;
                         continue;
                     }
                     (Err(e), None) => return Err(e),
@@ -260,6 +266,8 @@ struct Job<'a> {
     context: Hash,
     scan: Option<Scan>,
     imports: Vec<(String, usize)>,
+    /// Whether an import of its was not found.
+    broken: bool,
 }
 
 impl Job<'_> {
@@ -280,7 +288,16 @@ impl<'a> Planner<'a> {
     fn add(&mut self, key: Key<'a>, unit: &'a Unit, action: Action) -> usize {
         let index = self.jobs.len();
         let context = context(self.toolchain, &[]);
-        self.jobs.push(Job { unit, action, flags: vec![], context_len: 0, context, scan: None, imports: vec![] });
+        self.jobs.push(Job {
+            unit,
+            action,
+            flags: vec![],
+            context_len: 0,
+            context,
+            scan: None,
+            imports: vec![],
+            broken: false,
+        });
         self.index.insert(key, index);
         index
     }
@@ -350,6 +367,7 @@ impl<'a> Planner<'a> {
             context: context(self.toolchain, &[]),
             scan: None,
             deps,
+            broken: self.resolved.library(name).broken,
         };
         let mut nodes: Vec<Node> = Vec::new();
         let mut archives: HashMap<&str, usize> = HashMap::new();
@@ -376,6 +394,7 @@ impl<'a> Planner<'a> {
                 library: job.unit.library.clone(),
                 flags: job.flags,
                 context: job.context,
+                broken: job.broken || job.scan.as_ref().is_some_and(|scan| scan.failed.is_some()),
                 scan: job.scan,
                 deps,
             });
@@ -502,6 +521,7 @@ mod tests {
             deps: vec![],
             provides: (!provides.is_empty()).then(|| provides.replace('/', ":")),
             requires: imports.split(',').filter(|i| !i.is_empty()).map(|i| i.replace('/', ":")).collect(),
+            failed: None,
         }
     }
 

@@ -18,6 +18,9 @@ pub struct Fetcher<'a> {
     files: Files,
 }
 
+/// The folder with a file for each dependency that says what was last put in its folder.
+pub const RECORDS: &str = ".robin/fetched";
+
 /// Where the workspace has the files of dependency `name`.
 pub fn folder(name: &str) -> String {
     format!(".robin/fetch/{name}")
@@ -71,7 +74,8 @@ impl<'a> Fetcher<'a> {
         };
         let key = Hash::of(&[b"fetch 2", kind.as_bytes(), id.as_bytes()]);
         // Says what we last put in the folder. If that is what is wanted, any difference is someone's edit.
-        let record = self.root.join(format!(".robin/fetched/{name}"));
+        let record = self.root.join(RECORDS).join(name);
+        crate::tidy::used(&record);
         let was = std::fs::read_to_string(&record).is_ok_and(|was| was == key.to_string());
         let was = was && self.root.join(folder(name)).is_dir();
         let claims = Claims::new(self.cache);
@@ -125,7 +129,7 @@ impl<'a> Fetcher<'a> {
 
     /// Keeps the hashes of the files it looked at for the next run.
     pub fn save(&self) -> Result<()> {
-        self.files.save(&self.root.join(format!(".robin/tmp/{}", self.cache.scratch_name())))
+        self.files.save(&self.root.join(format!(".robin/tmp/{}", self.cache.scratch_name())), false)
     }
 
     fn get(&self, what: &Fetch, scratch: &Path) -> Result<Tree> {
