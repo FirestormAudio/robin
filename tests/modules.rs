@@ -421,3 +421,18 @@ fn a_missing_include_folder_is_an_error() {
         assert!(out.status.success(), "{}", stderr(&out));
     }
 }
+
+/// Ubuntu's libstdc++ names its sources so.
+#[test]
+fn std_manifest_can_have_absolute_paths() {
+    let s = Space::small();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small-std");
+    let source = |name: &str| fixture.join(name).display().to_string().replace('\\', "/");
+    let module = |name: &str| format!("{{\"logical-name\": \"{name}\", \"source-path\": \"{}.cppm\"}}", source(name));
+    s.put("far/modules.json", &format!("{{\"modules\": [{}, {}]}}", module("std"), module("std.compat")));
+    let toml = s.read("robin.toml");
+    let manifest = toml.lines().find(|l| l.starts_with("manifest")).unwrap();
+    s.edit("robin.toml", manifest, "manifest = \"far/modules.json\"");
+    let list = s.build(&["debug"]).list();
+    assert!(list.iter().any(|ran| ran.ends_with(&source("std.cppm"))), "{list:?}");
+}
