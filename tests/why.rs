@@ -132,3 +132,15 @@ Options
 ";
     assert_eq!(String::from_utf8(out.stdout).unwrap(), wanted);
 }
+
+#[test]
+fn says_that_a_link_lists_build_is_another() {
+    let s = space();
+    s.put("list/robin.toml", "[link_list.all]\ndeps = [\"text\"]\n");
+    s.build(&["release:all"]);
+    let root = s.read("robin.toml").replace("profile.opt", "profile.fast").replace("\"opt\"", "\"fast\"");
+    s.put("robin.toml", &root);
+    s.build(&["release:all"]);
+    let said = why(&s, &["release"]);
+    assert!(said.iter().any(|line| line.contains("all") && line.contains("the profile changed")), "{said:?}");
+}

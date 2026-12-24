@@ -77,7 +77,6 @@ impl Runner<'_> {
             let hash = self.files.hash(&path)?.to_string();
             files.push(Named { path, hash });
         }
-        let options = plan.resolved.options.iter().map(|(name, value)| format!("{name}={value}\n")).collect::<String>();
         let list = List {
             version: VERSION,
             name,
@@ -98,7 +97,10 @@ impl Runner<'_> {
         let id = self.id(plan, "list", node);
         let mut about = why::Parts::new(&list.link_flags);
         about.add("the list of system libraries", list.system_libs.join(" "));
-        about.add("the options", options);
+        about.add("the platform", list.platform);
+        about.add("the profile", list.profile);
+        about.add("the path of the compiler", &list.compiler);
+        about.add("the options", serde_json::json!(list.options));
         self.add_inputs(&mut about, plan, node, inputs);
         for path in self.flag_files(&list.link_flags) {
             about.file(&path, self.files.hash(&path)?);

@@ -111,6 +111,15 @@ fn branch_name_is_refused() {
 }
 
 #[test]
+fn a_dependency_that_only_a_list_names_is_fetched() {
+    let (s, _) = from_git();
+    s.edit("app/robin.toml", ", \"dep\"]", "]\nwhen.debug.sources = [\"@more.txt\"]\nuse = [\"dep_headers\"]");
+    s.put("app/more.txt", "{dep}/src/dep.cpp\n");
+    s.put("robin.toml", &(s.read("robin.toml") + "\n[preset.dep_headers]\nflags = [\"-I.robin/fetch/dep/include\"]\n"));
+    assert!(s.build(&["debug:app"]).list().contains(&"compile .robin/fetch/dep/src/dep.cpp".to_string()));
+}
+
+#[test]
 fn unused_dependencies_are_not_fetched() {
     let (s, dir) = from_git();
     std::fs::remove_dir_all(dir).unwrap();

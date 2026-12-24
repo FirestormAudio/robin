@@ -171,8 +171,8 @@ files."{checked}/**/*.cpp".flags = ["-fsanitize=undefined"]
 
 `when.song.set` applies if the option is not empty. Texts and items cannot have braces. `--option` separates the items
 of a list with `;` or `,`, as in `--option checked=memory,gui`. Only patterns of `files` can use a list: the pattern
-stands for one with each item. An item for which there is no file at all is an error, but the files may be those of
-another target, so that several can share the option.
+stands for one with each item, in which `*` and the like mean themselves. Several targets can share such an option. An
+item that matches the sources of none of them is an error.
 
 ## Presets
 
@@ -396,7 +396,7 @@ sources = ["@cold.txt"]
 optimize = "size"
 ```
 
-An entry of `exclude` that takes nothing away is an error.
+An entry of `exclude` that takes nothing away is an error, and so is one that leaves a target without sources.
 
 ## Settings of single sources
 
@@ -479,7 +479,7 @@ args = ["scripts/check_size.py", "{hello}"]
 
 | Text | Stands for | Where |
 |---|---|---|
-| `{option}` | The value of the option | Everywhere. Only in patterns of `files` if it is a list |
+| `{option}` | The value of the option | Everywhere but in patterns. If it is a list, only in patterns of `files` |
 | `{option.index}` | The place of that value in the option's `values` | Everywhere |
 | `{root}` | The folder of the build's toolchain | Everywhere |
 | `{link}` | One of the toolchain's `links` | Everywhere |

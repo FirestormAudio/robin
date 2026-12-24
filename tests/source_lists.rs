@@ -152,3 +152,20 @@ fn a_changed_list_changes_the_build() {
     assert_eq!(compiled(&s), ["cold/more/four.cpp"]);
     assert!(s.build(&["debug:cold"]).ran.is_empty());
 }
+
+#[test]
+fn what_a_preset_excludes_is_no_source() {
+    let less = "[preset.less]\nexclude = [\"app/util/u.cpp\"]\n";
+    let app = "[library.x]\nuse = [\"less\"]\nsources = [\"main.cpp\", \"util/u.cpp\"]\n";
+    let s = space(less, app, "");
+    assert_eq!(sources(&s, "dev", "x"), ["app/main.cpp"]);
+    s.put("app/robin.toml", &format!("{app}files.\"util/*.cpp\".flags = [\"-w\"]\n"));
+    assert!(error(&s).contains("files.\"app/util/*.cpp\" matches none of its sources"), "{}", error(&s));
+}
+
+#[test]
+fn excluding_every_source_is_an_error() {
+    let s = space("", "[library.x]\nsources = [\"main.cpp\"]\nexclude = [\"*.cpp\"]\n", "");
+    let said = error(&s);
+    assert!(said.contains("library `x`") && said.contains("exclude") && said.contains("all of its sources"), "{said}");
+}

@@ -32,8 +32,6 @@ pub struct Workspace {
     pub tests: Map<Test>,
     pub commands: Map<Command>,
     pub libraries: Map<Library>,
-    /// Every file that a pattern could match.
-    pub files: Vec<String>,
     /// Whether all of it was loaded, rather than what some targets need.
     pub whole: bool,
 }
@@ -303,7 +301,7 @@ pub fn load_with(
     }
     let mut fetched = BTreeSet::new();
     loop {
-        let used = top.used(&manifests, &described, wanted);
+        let used = top.used(&root, &manifests, &described, wanted);
         let Some(name) = used.into_iter().find(|name| !fetched.contains(name)) else { break };
         fetch(&name, &top.fetch[&name])?;
         let dir = layout::fetch(&name);
@@ -400,7 +398,6 @@ pub fn load_with(
         tests,
         commands,
         libraries: BTreeMap::new(),
-        files: vec![],
     };
     ws.check_names()?;
     for (name, mut settings) in top.preset {
@@ -435,7 +432,6 @@ pub fn load_with(
     if let Some(rules) = &rules {
         ws.check_claims(rules, &trees[0].files)?;
     }
-    ws.files = trees.into_iter().flat_map(|tree| tree.files).collect();
     Ok(ws)
 }
 
@@ -506,6 +502,8 @@ struct Manifest {
 struct Mentions<'a> {
     deps: Vec<&'a str>,
     texts: Vec<&'a str>,
+    /// Files with lists of sources, relative to the robin.toml.
+    lists: Vec<&'a str>,
     presets: Vec<&'a str>,
 }
 
@@ -531,6 +529,7 @@ impl<'a> Mentions<'a> {
         for texts in folders.into_iter().chain(flags) {
             self.texts.extend(texts.iter().map(|t| t.as_str()));
         }
+        self.lists.extend(s.sources.iter().chain(&s.exclude).filter_map(|t| t.strip_prefix('@')));
         for file in s.files.values() {
             self.texts.extend(file.flags.iter().chain(&file.defines).map(|t| t.as_str()));
         }
@@ -543,6 +542,7 @@ impl<'a> Mentions<'a> {
             toml::Value::String(text) => {
                 self.deps.push(text);
                 self.texts.push(text);
+                self.lists.extend(text.strip_prefix('@'));
             }
             toml::Value::Array(values) => values.iter().for_each(|v| self.any(v)),
             toml::Value::Table(table) => table.values().for_each(|v| self.any(v)),
@@ -632,6 +632,7 @@ impl Top {
     /// manifests there are.
     fn used(
         &self,
+        root: &Path,
         manifests: &[Manifest],
         described: &Map<Manifest>,
         wanted: Option<&BTreeSet<String>>,
@@ -667,6 +668,16 @@ impl Top {
         let mut used = BTreeSet::new();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut unknown = false;
+        // A list that cannot be read is complained of once its target is wanted.
+        let listed = |now: &mut Mentions, dir: &str| -> Vec<&str> {
+            let files = std::mem::take(&mut now.lists).into_iter().filter_map(|list| inside(dir, list).ok());
+            let texts: String = files.filter_map(|file| std::fs::read_to_string(root.join(file)).ok()).collect();
+            let known = |name: &str| {
+                let fetched = self.fetch.get_key_value(name).map(|(name, _)| name.as_str());
+                fetched.or_else(|| commands.get_key_value(name).map(|(name, _)| *name))
+            };
+            in_braces(&texts).filter_map(known).collect()
+        };
         loop {
             if let Some(dep) = now.deps.pop() {
                 if seen.insert(dep) {
@@ -674,6 +685,7 @@ impl Top {
                         Some((manifest, settings)) => {
                             used.extend(manifest.from.clone());
                             now.settings(settings);
+                            names.extend(listed(&mut now, &manifest.dir));
                         }
                         None => unknown = true,
                     }
@@ -681,9 +693,10 @@ impl Top {
             } else if let Some(preset) = now.presets.pop() {
                 if let Some(settings) = self.preset.get(preset).filter(|_| seen.insert(preset)) {
                     now.settings(settings);
+                    names.extend(listed(&mut now, ""));
                 }
             } else if let Some(text) = now.texts.pop() {
-                names.extend(text.split('{').skip(1).filter_map(|rest| Some(rest.split_once('}')?.0)));
+                names.extend(in_braces(text));
             } else if let Some(name) = names.pop() {
                 if self.fetch.contains_key(name) {
                     used.insert(name.to_string());
@@ -719,6 +732,11 @@ impl Fetch {
             _ => fail!("it needs either `git` and `commit`, or `url` and `sha256`"),
         }
     }
+}
+
+/// What stands between braces in `text`.
+fn in_braces(text: &str) -> impl Iterator<Item = &str> {
+    text.split('{').skip(1).filter_map(|rest| Some(rest.split_once('}')?.0))
 }
 
 fn under(dir: &str, name: &str) -> String {
@@ -897,7 +915,7 @@ impl Workspace {
         });
         settings.when = when;
         let blocks = || settings.blocks();
-        let left_out = settings.left_out();
+        let left_out = self.left_out(settings);
         // What those with a list match is only known once a build is chosen.
         for pattern in blocks().flat_map(|s| s.files.keys()).filter(|p| lists(&self.options, p).next().is_none()) {
             let matcher = glob(pattern).map_err(|e| place.error(e))?;
@@ -976,7 +994,7 @@ impl Workspace {
     fn check_claims(&self, rules: &Rules, files: &[String]) -> Result<()> {
         let mut claimed: BTreeSet<&String> = BTreeSet::new();
         for library in self.libraries.values() {
-            let left_out = library.settings.left_out();
+            let left_out = self.left_out(&library.settings);
             let all = library.settings.blocks().flat_map(|s| &s.sources);
             claimed.extend(all.filter(|source| !left_out.contains(source)));
         }
@@ -991,16 +1009,30 @@ impl Workspace {
         Ok(())
     }
 
-    /// Whether all that a target excludes would be among its sources otherwise. Those may come from its presets, and so
-    /// may an `exclude`.
-    fn check_excludes(&self, settings: &Settings) -> Result<()> {
+    /// `settings` and the presets that it uses, also through others.
+    fn with_presets<'a>(&'a self, settings: &'a Settings) -> Vec<&'a Settings> {
         let mut all = vec![settings];
         let mut seen = BTreeSet::new();
         let mut next = 0;
         while let Some(settings) = all.get(next).copied() {
-            all.extend(settings.use_.iter().filter(|name| seen.insert(*name)).map(|name| &self.presets[name]));
+            // One that there is not is complained of elsewhere.
+            all.extend(
+                settings.use_.iter().filter(|name| seen.insert(*name)).filter_map(|name| self.presets.get(name)),
+            );
             next += 1;
         }
+        all
+    }
+
+    /// The sources that a target leaves out in every build.
+    fn left_out<'a>(&'a self, settings: &'a Settings) -> BTreeSet<&'a String> {
+        self.with_presets(settings).into_iter().flat_map(|s| s.left_out()).collect()
+    }
+
+    /// Whether all that a target excludes would be among its sources otherwise. Those may come from its presets, and so
+    /// may an `exclude`.
+    fn check_excludes(&self, settings: &Settings) -> Result<()> {
+        let all = self.with_presets(settings);
         let blocks = || all.iter().flat_map(|s| s.blocks());
         if blocks().all(|block| block.excluded.is_empty()) {
             return Ok(());

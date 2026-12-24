@@ -371,7 +371,14 @@ checks = rule(implementation = _checks, attrs = {"sources": attr.sources()}, mus
     s.put("use_it/a_check.cpp", "int a;\n");
     s.put("elsewhere/b_check.cpp", "int b;\n");
     s.put("elsewhere/c.cpp", "int c;\n");
+    let root = s.read("robin.toml");
     s.put("elsewhere/robin.toml", "[library.other]\nsources = [\"*.cpp\"]\nexclude = [\"b_check.cpp\"]\n");
+    let said = fails(&s, &["debug:lib"]);
+    assert!(said.contains("elsewhere/b_check.cpp") && said.contains("`checks`"), "{said}");
+    // Nor if it is a preset's preset that excludes it.
+    let presets = "[preset.less]\nexclude = [\"elsewhere/b_check.cpp\"]\n[preset.more]\nuse = [\"less\"]\n";
+    s.put("robin.toml", &format!("{root}\n{presets}"));
+    s.put("elsewhere/robin.toml", "[library.other]\nuse = [\"more\"]\nsources = [\"*.cpp\"]\n");
     let said = fails(&s, &["debug:lib"]);
     assert!(said.contains("elsewhere/b_check.cpp") && said.contains("`checks`"), "{said}");
 }
