@@ -97,13 +97,10 @@ pub struct Profile {
     pub defines: Vec<String>,
     #[serde(default)]
     pub link_flags: Vec<String>,
-    /// What each intent means in this profile.
-    #[serde(default)]
-    pub speed: Vec<String>,
-    #[serde(default)]
-    pub size: Vec<String>,
-    #[serde(default)]
-    pub debug: Vec<String>,
+    /// What each intent means in this profile. One that says nothing of any does not optimise.
+    pub speed: Option<Vec<String>>,
+    pub size: Option<Vec<String>>,
+    pub debug: Option<Vec<String>>,
     pub lto: Option<Lto>,
     /// Clang's names of the sanitizers that check the workspace's own code.
     #[serde(default)]
@@ -251,9 +248,14 @@ pub struct Library {
 }
 
 impl Library {
-    /// What the file of the plugin `name` is called, if this is one.
-    pub fn plugin_file(&self, name: &str) -> String {
-        self.settings.file.clone().unwrap_or(format!("{name}.so"))
+    /// The file that it is in a build's folder of outputs, if it is called `name`.
+    pub fn output(&self, name: &str) -> String {
+        match self.kind {
+            Kind::Library | Kind::Cargo => format!("lib{name}.a"),
+            Kind::Executable => name.into(),
+            Kind::LinkList => format!("{name}.link.json"),
+            Kind::Plugin => self.settings.file.clone().unwrap_or(format!("{name}.so")),
+        }
     }
 }
 
@@ -890,8 +892,8 @@ impl RootFile {
             );
         }
         for profile in self.profile.values() {
-            let flags = [&profile.flags, &profile.cxx_flags, &profile.c_flags, &profile.defines, &profile.speed];
-            let more = [&profile.size, &profile.debug, &profile.link_flags];
+            let flags = [&profile.flags, &profile.cxx_flags, &profile.c_flags, &profile.defines, &profile.link_flags];
+            let more = [&profile.speed, &profile.size, &profile.debug].into_iter().flatten();
             now.texts.extend(flags.into_iter().chain(more).flatten().map(|t| t.as_str()));
         }
         let std_commands = self.toolchain.values().filter_map(|t| t.std.as_ref()?.command.as_deref());
@@ -1041,6 +1043,12 @@ impl std::fmt::Display for Kind {
 }
 
 impl Workspace {
+    /// Whether `build` has a target with this `only`.
+    pub fn is_in(&self, build: &str, only: &[String]) -> bool {
+        let Some(names) = self.builds.get(build) else { return false };
+        only.is_empty() || only.iter().any(|name| [build, &names.platform, &names.profile].contains(&name.as_str()))
+    }
+
     /// Makes paths relative to the root, expands globs, and types the `when` blocks.
     fn finish(&self, tree: &Tree, place: &Place, settings: &mut Settings) -> Result<()> {
         finish_paths(tree, place, settings)?;
@@ -1168,12 +1176,7 @@ impl Workspace {
         }
         let mut outputs: BTreeMap<String, String> = BTreeMap::new();
         for (name, library) in &self.libraries {
-            let file = match library.kind {
-                Kind::Executable => format!("{name}{}", std::env::consts::EXE_SUFFIX),
-                Kind::LinkList => format!("{name}.link.json"),
-                Kind::Plugin => library.plugin_file(name),
-                Kind::Library | Kind::Cargo => format!("lib{name}.a"),
-            };
+            let file = library.output(name);
             let what = format!("the output of {} `{name}`", library.kind);
             if let Some(other) = outputs.insert(file.clone(), what) {
                 fail!("{}: {} `{name}`: `{file}` is {other} too", library.file, library.kind);

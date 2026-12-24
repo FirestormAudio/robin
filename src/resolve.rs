@@ -227,7 +227,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     }
     let in_build = |e| in_file("robin.toml", &format!("build `{build}`"), e);
     let mut std_flags = platform_flags[&Language::Cxx].clone();
-    std_flags.extend(active.expand_all(&profile.speed).map_err(in_build)?);
+    std_flags.extend(active.expand_all(profile.speed.as_deref().unwrap_or_default()).map_err(in_build)?);
     take_included(&mut std_flags);
     let mut link_flags = active.expand_all(&platform.link_flags).map_err(in_build)?;
     // For the sanitizer's own library.
@@ -324,12 +324,18 @@ fn take_included(flags: &mut Vec<String>) -> Vec<String> {
     let mut rest = std::mem::take(flags).into_iter();
     while let Some(flag) = rest.next() {
         let value = if TAKES_VALUE.contains(&flag.as_str()) { rest.next() } else { None };
-        let to = if ["-include", "-imacros"].contains(&flag.as_str()) { &mut included } else { &mut kept };
+        let to = if includes_file(&flag) { &mut included } else { &mut kept };
         to.push(flag);
         to.extend(value);
     }
     *flags = kept;
     included
+}
+
+/// Whether `flag` includes a file before the source, which it names itself or in the next argument.
+fn includes_file(flag: &str) -> bool {
+    ["-include", "-imacros", "--include", "--imacros"].iter().any(|f| flag.starts_with(f))
+        && !flag.starts_with("-include-pch")
 }
 
 fn sanitizers(profile: &Profile) -> Option<String> {
@@ -375,7 +381,7 @@ impl<'a> Active<'a> {
 
     /// Whether this build has a target or test with such an `only`.
     fn has(&self, only: &[String]) -> bool {
-        only.is_empty() || only.iter().any(|name| [self.build, self.platform, self.profile].contains(&name.as_str()))
+        self.ws.is_in(self.build, only)
     }
 
     /// `settings`, then each of its `when` blocks that applies.
@@ -409,7 +415,7 @@ impl<'a> Active<'a> {
     fn units(&self, name: &str, platform_flags: &PlatformFlags) -> Result<Library> {
         let library = &self.ws.libraries[name];
         let blocks = self.target_blocks(name)?;
-        let intent = blocks.iter().filter_map(|b| b.optimize).next_back().unwrap_or(Intent::Speed);
+        let intent = blocks.iter().filter_map(|b| b.optimize).next_back();
         // A variant's come after its original's.
         let from_original = match &library.settings.variant_of {
             Some(original) => self.all_blocks(&self.ws.libraries[original].settings)?.len(),
@@ -445,7 +451,7 @@ impl<'a> Active<'a> {
             for (pattern, file) in blocks.iter().flat_map(|b| &b.files) {
                 if glob(pattern)?.is_match(&source) {
                     special = true;
-                    intent = file.optimize.unwrap_or(intent);
+                    intent = file.optimize.or(intent);
                     file_flags.extend(file.flags.iter().cloned());
                     file_defines.extend(file.defines.iter().cloned());
                 }
@@ -453,7 +459,7 @@ impl<'a> Active<'a> {
             // One of no known kind is refused later, once it is clear that it is wanted.
             let language = Language::of(&source).unwrap_or_default();
             let mut context = platform_flags[&language].clone();
-            context.extend(self.expand_all(self.intent(intent))?);
+            context.extend(self.expand_all(self.intent(intent)?)?);
             let (original, variant) = blocks.split_at(from_original);
             context.extend(self.expand_all(&flags(original, language))?);
             let mut file_flags = self.expand_all(&file_flags)?;
@@ -510,7 +516,7 @@ impl<'a> Active<'a> {
         };
         Ok(Library {
             cargo,
-            output: if library.kind == Kind::Plugin { library.plugin_file(name) } else { name.into() },
+            output: library.output(name),
             name: name.into(),
             kind: library.kind,
             units,
@@ -551,13 +557,20 @@ impl<'a> Active<'a> {
         Ok(owners.flat_map(|s| self.blocks(s)).collect())
     }
 
-    fn intent(&self, intent: Intent) -> &'a [String] {
+    /// The flags to optimise with: for speed, unless `chosen` says otherwise.
+    fn intent(&self, chosen: Option<Intent>) -> Result<&'a [String]> {
         let profile = &self.ws.profiles[self.profile];
-        match intent {
-            Intent::Speed => &profile.speed,
-            Intent::Size => &profile.size,
-            Intent::Debug => &profile.debug,
+        let (name, flags) = match chosen.unwrap_or(Intent::Speed) {
+            Intent::Speed => ("speed", &profile.speed),
+            Intent::Size => ("size", &profile.size),
+            Intent::Debug => ("debug", &profile.debug),
+        };
+        let optimises = [&profile.speed, &profile.size, &profile.debug].iter().any(|flags| flags.is_some());
+        if flags.is_none() && chosen.is_some() && optimises {
+            let profile = self.profile;
+            fail!("`optimize = \"{name}\"`: the profile `{profile}` has no `{name}`; give it one, which may be empty");
         }
+        Ok(flags.as_deref().unwrap_or_default())
     }
 
     /// The libraries `name` lists, and whether each is passed on to its own dependents.

@@ -11,8 +11,9 @@ struct List<'a> {
     name: &'a str,
     build: &'a str,
     archives: Vec<Archive>,
-    objects: Vec<Object>,
-    link_flags: Vec<&'a str>,
+    objects: Vec<Named>,
+    files: Vec<Named>,
+    link_flags: Vec<String>,
     system_libs: Vec<&'a str>,
 }
 
@@ -26,13 +27,14 @@ struct Archive {
 }
 
 #[derive(Serialize)]
-struct Object {
+struct Named {
     path: String,
     hash: String,
 }
 
 impl Runner<'_> {
-    /// Puts `node`'s inputs in the folder of outputs, and the list of them beside them.
+    /// Writes the list of `node`'s inputs. They are where their contents name the folder, so that whoever has read a
+    /// list finds what it tells of, whatever is built or fails meanwhile.
     pub(super) fn link_list(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
         let name = &node.subject;
         let target = plan.resolved.library(name);
@@ -41,8 +43,12 @@ impl Runner<'_> {
             let from = &plan.nodes[*from];
             if let Some(blob) = input.archive {
                 let library = &from.library;
-                let path = self.output(&plan.build, &archive_file(library), library);
-                self.place(blob, &path)?;
+                let path = kept(blob, &plan.resolved.library(library).output);
+                match from.action {
+                    // Those are not in the cache.
+                    Action::Cargo => self.copy_local(&format!(".robin/link/{blob}.a"), blob, &path)?,
+                    _ => self.place(blob, &path)?,
+                }
                 archives.push(Archive {
                     target: library.clone(),
                     kind: plan.resolved.library(library).kind.to_string(),
@@ -52,24 +58,31 @@ impl Runner<'_> {
                 });
             } else {
                 let blob = input.object.expect("a link's inputs are objects and archives");
-                let path = self.output(&plan.build, &format!("{name}.link/{}.o", files::name(&from.subject)), name);
+                let path = kept(blob, &format!("{}.o", files::name(&from.subject)));
                 self.place(blob, &path)?;
-                objects.push(Object { path, hash: blob.to_string() });
+                objects.push(Named { path, hash: blob.to_string() });
             }
         }
         let parts: Vec<_> = std::iter::once(target).chain(plan.resolved.linked(name)).collect();
         let own = parts.iter().flat_map(|p| &p.link_flags);
+        let link_flags: Vec<String> = plan.resolved.link_flags.iter().chain(own).cloned().collect();
+        let mut files = Vec::new();
+        for path in self.flag_files(&link_flags) {
+            let hash = self.files.hash(&path)?.to_string();
+            files.push(Named { path, hash });
+        }
         let list = List {
             version: VERSION,
             name,
             build: &plan.build,
             archives,
             objects,
-            link_flags: plan.resolved.link_flags.iter().chain(own).map(|f| f.as_str()).collect(),
+            files,
+            link_flags,
             system_libs: parts.iter().flat_map(|p| &p.system_libs).map(|l| l.as_str()).collect(),
         };
         let text = serde_json::to_vec(&list).map_err(|e| Error(format!("cannot write the list {name}: {e}")))?;
-        let path = self.output(&plan.build, &list_file(name), name);
+        let path = self.output(&plan.build, &target.output, name);
         let file = self.ws.root.join(&path);
         // Whoever reads it goes by its time.
         if !std::fs::read(&file).is_ok_and(|there| there == text) {
@@ -80,4 +93,9 @@ impl Runner<'_> {
         }
         Ok(Turn::Done(Made::default()))
     }
+}
+
+/// Where a file of a list is.
+fn kept(blob: Hash, name: &str) -> String {
+    format!(".robin/link/{}/{name}", &blob.to_string()[..16])
 }

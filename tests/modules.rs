@@ -287,6 +287,49 @@ fn an_included_file_does_not_reach_the_modules_that_are_imported() {
 }
 
 #[test]
+fn every_way_to_include_a_file_stays_with_the_source() {
+    for flags in ["\"-includeextra/first.h\"", "\"--include=extra/first.h\"", "\"--include\", \"extra/first.h\""] {
+        let manifest = format!("sources = [\"a.cpp\"]\nflags = [{flags}]\ndeps = [\"text\"]\n");
+        let s = with_extra(&manifest, "a.cpp", "import text;\nint a = first();\n");
+        s.put("extra/first.h", "inline int first() { return 1; }\n");
+        let list = s.build(&["debug:extra"]).list();
+        assert!(!list.iter().any(|a| a.starts_with("bmi ")), "{flags}: {list:?}");
+    }
+}
+
+#[test]
+fn a_fetched_header_can_ask_for_a_file_by_a_macro() {
+    let s = with_extra(
+        "sources = [\"a.cpp\"]\ninclude_dirs = [\"{gen}\", \".\"]\n",
+        "a.cpp",
+        "#include \"gen.h\"\n#if HAS\n#include \"config.h\"\n#endif\nint a = VALUE;\n",
+    );
+    let python = "\n[tool.python]\nfind = [\"python3\", \"python\"]\n\n[command.gen]\nrun = [\"{python}\", \"gen.py\", \"{out}\"]\noutputs = [\"gen.h\"]\n";
+    s.put("robin.toml", &(s.read("robin.toml") + python));
+    let header =
+        "#define CONFIG <config.h>\\n#if __has_include(CONFIG)\\n#define HAS 1\\n#else\\n#define VALUE 1\\n#endif\\n";
+    s.put("gen.py", &format!("import sys\nopen(sys.argv[1] + '/gen.h', 'w').write('{header}')\n"));
+    s.build(&["debug:extra"]);
+    s.put("extra/config.h", "#define VALUE 2\n");
+    assert!(s.build(&["debug:extra"]).list().contains(&"compile extra/a.cpp".into()));
+}
+
+/// Without a word, the target would not be optimised at all.
+#[test]
+fn a_profile_that_lacks_the_chosen_optimisation_is_an_error() {
+    let s = with_extra("sources = [\"a.cpp\"]\noptimize = \"size\"\n", "a.cpp", "int a;\n");
+    let out = s.try_build(&["debug:extra"]);
+    let said = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("extra") && said.contains("profile `dev`") && said.contains("`size`"), "{said}");
+    // It may say that this is meant, and one that optimises nothing has nothing to say.
+    s.edit("robin.toml", "speed = [\"-Og\"]", "speed = [\"-Og\"]\nsize = []");
+    s.build(&["debug:extra"]);
+    s.edit("robin.toml", "speed = [\"-Og\"]\nsize = []", "");
+    s.build(&["debug:extra"]);
+}
+
+#[test]
 fn a_module_keeps_its_included_file_for_every_importer() {
     let s = with_extra(
         "sources = [\"m.cppm\"]\nflags = [\"-include\", \"extra/size.h\"]\n",

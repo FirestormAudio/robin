@@ -9,9 +9,12 @@ deps = ["engine", "ui"]
 link_whole = ["plugins"]
 ```
 
-`robin build <build>:app` builds the libraries and all they need, puts their archives in `.robin/out/<build>`, and writes
-`.robin/out/<build>/app.link.json`. It writes that file only if its contents change, which they do whenever an archive
-changes. A tool that goes by the file's time does nothing after a build that changed nothing.
+`robin build <build>:app` builds the libraries and all they need, and writes `.robin/out/<build>/app.link.json`. It writes
+that file only if its contents change, which they do whenever an archive changes. A tool that goes by the file's time
+does nothing after a build that changed nothing.
+
+The files that the list names never change. A build that fails, or another one at the same time, leaves the list and all
+it names as they were. Robin removes such files once no build has used them for two weeks.
 
 ## The file
 
@@ -21,6 +24,7 @@ changes. A tool that goes by the file's time does nothing after a build that cha
 | `name`, `build` | The names of the target and the build |
 | `archives` | A list of the archives, each before those it needs |
 | `objects` | A list of objects to link besides, which have the code of `import std` |
+| `files` | A list of the files that `link_flags` name, such as linker scripts, each with its `path` and `hash` |
 | `link_flags` | The platform's, the profile's and the libraries' `link_flags`, as the compiler gets them |
 | `system_libs` | The system's libraries that the code needs, without the `lib` and the ending |
 
@@ -30,7 +34,7 @@ An archive has these keys, and an object has the `path` and the `hash`:
 |---|---|
 | `target` | The library's name |
 | `kind` | `library`, or `cargo target` for one that Cargo built |
-| `path` | The file, relative to the workspace. Its name is `lib<target>.a` |
+| `path` | The file, relative to the workspace. Its name is `lib<target>.a`, in a folder named by its contents |
 | `whole` | Whether to link every object in it, also those that nothing calls |
 | `hash` | It changes with the file's contents |
 
@@ -58,6 +62,9 @@ fn main() {
         if archive["whole"] == true {
             link("-Wl,--no-whole-archive");
         }
+    }
+    for flag in list["link_flags"].as_array().unwrap() {
+        link(flag.as_str().unwrap()); // paths in them are relative to the workspace
     }
     for library in list["system_libs"].as_array().unwrap() {
         link(&format!("-l{}", library.as_str().unwrap()));

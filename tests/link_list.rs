@@ -43,7 +43,8 @@ fn lists_what_a_program_would_be_linked_with() {
     let archives = &list["archives"];
     // Each before those it needs.
     assert_eq!(texts(archives, "target"), ["two", "one"]);
-    assert_eq!(texts(archives, "path"), [".robin/out/debug/libtwo.a", ".robin/out/debug/libone.a"]);
+    let names: Vec<String> = texts(archives, "path").iter().map(|p| p.rsplit('/').next().unwrap().into()).collect();
+    assert_eq!(names, ["libtwo.a", "libone.a"]);
     assert_eq!(texts(archives, "kind"), ["library", "library"]);
     assert_eq!((&archives[0]["whole"], &archives[1]["whole"]), (&false.into(), &true.into()));
     assert!(texts(archives, "path").iter().all(|path| s.root.join(path).is_file()));
@@ -69,10 +70,41 @@ fn changes_only_if_an_archive_does() {
     let now = texts(&list(&s, "release")["archives"], "hash");
     assert!(time() != first && now[0] == hashes[0] && now[1] != hashes[1]);
     // It is there again if somebody has removed it.
+    let archive = s.root.join(&texts(&list(&s, "release")["archives"], "path")[1]);
     std::fs::remove_file(&path).unwrap();
-    std::fs::remove_file(s.root.join(".robin/out/release/libone.a")).unwrap();
+    std::fs::remove_file(&archive).unwrap();
     s.build(&["release:bundle"]);
-    assert!(path.is_file() && s.root.join(".robin/out/release/libone.a").is_file());
+    assert!(path.is_file() && archive.is_file());
+}
+
+/// Otherwise a program could be linked with one library from before a change and one from after it.
+#[test]
+fn a_failed_build_leaves_the_list_and_its_files_as_they_were() {
+    let s = space();
+    s.build(&["debug"]);
+    let contents = || -> Vec<Vec<u8>> {
+        let paths = texts(&list(&s, "debug")["archives"], "path");
+        paths.iter().map(|path| std::fs::read(s.root.join(path)).unwrap()).collect()
+    };
+    let before = contents();
+    s.edit("one/one.cpp", "return 1", "return 2");
+    s.put("two/two.cpp", "nonsense\n");
+    assert!(!s.try_build(&["debug", "--keep-going"]).status.success());
+    assert!(contents() == before);
+}
+
+#[test]
+fn changes_with_a_file_that_its_flags_name() {
+    let s = space();
+    s.put("list/names.txt", "{ one; };\n");
+    s.edit("list/robin.toml", "deps", "link_flags = [\"-Wl,--version-script=list/names.txt\"]\ndeps");
+    s.build(&["debug:bundle"]);
+    let files = || list(&s, "debug")["files"].clone();
+    let before = files();
+    assert_eq!(texts(&before, "path"), ["list/names.txt"]);
+    s.put("list/names.txt", "{ one; two; };\n");
+    s.build(&["debug:bundle"]);
+    assert_ne!(files(), before);
 }
 
 #[test]

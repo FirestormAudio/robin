@@ -293,6 +293,9 @@ robin build debug:greet release        # one library of one build, and all of an
 robin build debug --option log=trace   # set an option that robin.toml declares, for this run only
 ```
 
+`robin build debug --check-inputs` runs every command once more in a folder with only the files that it declares, and
+fails if that makes a difference. Files outside the workspace that a command names by their full path are not noticed.
+
 `robin build --help` lists all the options.
 
 ### Editors

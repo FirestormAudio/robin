@@ -126,6 +126,7 @@ fn a_variant_of_a_variant_is_an_error() {
 fn defines_and_intent_can_differ() {
     let s = space();
     s.edit("math/robin.toml", "flags = [\"-DFAST=1\"]", "when.debug.defines = [\"FAST\"]\noptimize = \"size\"");
+    s.edit("robin.toml", "speed = [\"-Og\"]", "speed = [\"-Og\"]\nsize = [\"-Oz\"]");
     s.build(&["debug:fast"]);
     assert_eq!(run(&s, "fast"), "math 2 200\n");
 }

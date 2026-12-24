@@ -45,7 +45,7 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
     }
 
     let mut parts = vec![clang.clone(), scan_deps.clone(), ar.clone()];
-    parts.extend(libraries(&root.join("lib"), &parts));
+    parts.extend(libraries(&[root.join("lib"), root.join("lib64")], &parts));
     let mut id = Vec::new();
     for part in &parts {
         id.push(files.hash(text(part)?)?.to_string());
@@ -133,15 +133,15 @@ pub fn search_folders(toolchain: &Toolchain, flags: &[String], root: &Path) -> R
     Ok(found.map(|f| crate::files::normal(&f.replace('\\', "/"))).collect())
 }
 
-/// The LLVM libraries in `folder` that `programs` load. A distribution's clang is a small program around shared
+/// The LLVM libraries in `folders` that `programs` load. A distribution's clang is a small program around shared
 /// libraries, so those are part of what it is; but it can have several versions installed side by side.
-fn libraries(folder: &Path, programs: &[PathBuf]) -> Vec<PathBuf> {
+fn libraries(folders: &[PathBuf], programs: &[PathBuf]) -> Vec<PathBuf> {
     let is_library = |n: &str| {
         ["libLLVM", "libclang-cpp", "liblld"].iter().any(|l| n.starts_with(l))
             && (n.contains(".so") || n.ends_with(".dylib"))
     };
     let mut all: Vec<(String, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+    for entry in folders.iter().flat_map(std::fs::read_dir).flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_library(&name) && entry.path().is_file() {
             all.push((name, entry.path()));
@@ -176,7 +176,8 @@ pub fn linker(name: &str, root: &Path, files: &Files, cache: &Cache) -> Result<(
         fail!("toolchain `{name}`: there is no {path} to link with");
     }
     let mut parts = vec![program];
-    parts.extend(libraries(&root.join(link(name, "root")).join("lib"), &parts));
+    let home = root.join(link(name, "root"));
+    parts.extend(libraries(&[home.join("lib"), home.join("lib64")], &parts));
     let mut id = Vec::new();
     for part in &parts {
         id.push(files.hash(text(part)?)?.to_string());
@@ -248,7 +249,7 @@ fn real(path: &Path) -> Result<PathBuf> {
 }
 
 /// Points `at` to the folder `target`, unless it does already.
-fn make_link(at: &Path, target: &Path) -> Result<()> {
+pub fn make_link(at: &Path, target: &Path) -> Result<()> {
     let is_made = || std::fs::canonicalize(at).is_ok_and(|p| crate::manifest::plain(p) == target);
     let make = || -> std::io::Result<()> {
         std::fs::create_dir_all(at.parent().expect("a link has a folder"))?;
@@ -342,7 +343,7 @@ mod tests {
         std::fs::write(at("clang"), "\x7fELF\0libclang-cpp.so.23.1\0libLLVM.so.23.1\0libz.so\0").unwrap();
         std::fs::write(at("static"), "\x7fELF\0").unwrap();
         let names = |program: &str| -> Vec<String> {
-            let found = libraries(dir.path(), &[at(program)]);
+            let found = libraries(&[dir.path().join("lib"), dir.path().into()], &[at(program)]);
             found.iter().map(|p| p.file_name().unwrap().to_str().unwrap().into()).collect()
         };
         assert_eq!(names("clang"), ["libLLVM.so.23.1", "libclang-cpp.so.23.1"]);

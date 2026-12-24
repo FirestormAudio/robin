@@ -40,7 +40,8 @@ def place_objects(root, build):
     folder = root / ".robin/out/objects"
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
-    archive = root / ".robin/out" / build / "libdeluge_app.a"
+    listed = json.loads((root / ".robin/out" / build / "host_app.link.json").read_text())
+    [archive] = [root / a["path"] for a in listed["archives"] if a["target"] == "deluge_app"]
     subprocess.run(["ar", "x", str(archive)], cwd=folder, check=True)
     for path in list(folder.iterdir()):
         name = path.name.replace("__", "/").removeprefix("src/deluge/")

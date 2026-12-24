@@ -87,6 +87,9 @@ workspace's root.**
 | `ctx.executable(name, ...)` | Makes an executable |
 | `ctx.test(name, ...)` | Makes a test |
 
+Name every file that a command reads in `inputs`, or in a depfile that it writes. Robin runs the command again only if one
+of those changes, or a file that `run` itself names. `robin build --check-inputs` tells you what is missing.
+
 The last three take the settings that a `robin.toml` has for the same kind of target, `when` included:
 
 ```python
