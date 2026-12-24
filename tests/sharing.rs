@@ -284,6 +284,61 @@ fn checkouts_with_toolchains_of_their_own_share() {
     assert_eq!(first.2, second.2);
 }
 
+/// The first folder whose variable is set counts, for `root` and for each of the `links`.
+#[test]
+fn a_toolchain_can_be_found_from_a_folder_that_a_variable_names() {
+    let s = Space::empty();
+    s.put(
+        "robin.toml",
+        "[toolchain.own]\nroot = [\"$OTHER_LLVM\", \"$SHARED/tools/llvm\", \"tools/llvm\"]\nlinks = { more = [\"$SHARED/tools/more\", \"tools/more\"] }\n\n[platform.host]\ntoolchain = \"own\"\nflags = [\"-std=c++23\", \"-isystem\", \"{more}\"]\n\n[profile.dev]\n\n[build.debug]\nplatform = \"host\"\nprofile = \"dev\"\n",
+    );
+    s.put("a/robin.toml", "[library.a]\nsources = [\"a.cpp\"]\n");
+    s.put("a/a.cpp", "#include <which.h>\nint a = WHICH;\n");
+    let shared = s.dir.path().join("shared");
+    common::copy_llvm(&shared.join("tools/llvm"));
+    std::fs::create_dir_all(shared.join("tools/more")).unwrap();
+    std::fs::write(shared.join("tools/more/which.h"), "#define WHICH 1\n").unwrap();
+    let compiled = ["archive a", "compile a/a.cpp"];
+
+    // Without the variable, or if it is empty, the workspace is where they start.
+    for base in [None, Some("")] {
+        let mut command = s.command(&["debug"]);
+        base.map(|base| command.env("SHARED", base));
+        let out = command.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).replace('\\', "/");
+        assert!(!out.status.success() && said.contains("toolchain `own`: cannot open"), "{said}");
+        assert!(said.contains("w/tools/llvm"), "{said}");
+    }
+    let run = |more: &[(&str, &std::path::Path)]| {
+        let report = s.root.join("report.json");
+        let mut command = s.command(&["debug", "--report"]);
+        let out = command.arg(&report).env("SHARED", &shared).envs(more.iter().copied()).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<common::Report>(&std::fs::read(&report).unwrap()).unwrap().list()
+    };
+    assert_eq!(run(&[]), compiled);
+
+    let other = s.dir.path().join("other");
+    std::fs::rename(shared.join("tools/llvm"), &other).unwrap();
+    assert_eq!(run(&[("OTHER_LLVM", &other)]), [""; 0]);
+    std::fs::write(shared.join("tools/more/which.h"), "#define WHICH 2\n").unwrap();
+    assert_eq!(run(&[("OTHER_LLVM", &other)]), compiled);
+
+    // One that is set but wrong does not make way for the next.
+    let failure = |variable: &str, value: &str| {
+        let out = s.command(&["debug"]).env("SHARED", &shared).env(variable, value).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    std::fs::rename(&other, shared.join("tools/llvm")).unwrap();
+    assert_eq!(run(&[]), [""; 0]);
+    let said = failure("OTHER_LLVM", "nowhere");
+    assert!(said.contains("cannot open") && said.contains("nowhere"), "{said}");
+    s.edit("robin.toml", ", \"$SHARED/tools/llvm\", \"tools/llvm\"", ", \"$THIRD_LLVM\"");
+    let said = failure("OTHER_LLVM", "");
+    assert!(said.contains("set the environment variable OTHER_LLVM or THIRD_LLVM to a folder"), "{said}");
+}
+
 #[test]
 fn outputs_contain_no_checkout_path() {
     let s = Space::small();

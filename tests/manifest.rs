@@ -184,6 +184,32 @@ fn a_pattern_that_only_finds_headers_is_an_error() {
 }
 
 #[test]
+fn a_toolchain_folder_is_one_of_a_list() {
+    let load_it = |root: &str| {
+        let dir = workspace(&[]);
+        write(dir.path(), "robin.toml", &format!("[toolchain.u]\nroot = {root}\n{ROOT}"));
+        load(dir.path()).map(drop).map_err(|e| e.to_string())
+    };
+    for good in ["\"/usr\"", "\"$A\"", "[\"$A/b c/d\", \"$_B2\", \"e\"]"] {
+        load_it(good).unwrap();
+    }
+    for (bad, why) in [
+        ("[]", "there has to be a folder"),
+        ("[\"a\", \"$B\"]", "`$B` is never used, since `a` before it needs no variable"),
+        ("\"\"", "a folder's name is empty"),
+        ("\"$\"", "`$` needs a variable's name after it"),
+        ("\"${A}/b\"", "`$` needs a variable's name after it"),
+        ("\"$A-b\"", "`$` needs a variable's name after it"),
+        ("\"a/$B\"", "a variable can only come first"),
+        ("\"$A/$B\"", "a variable can only come first"),
+        ("3", "expected a folder or a list of folders"),
+    ] {
+        let said = load_it(bad).unwrap_err();
+        assert!(said.contains(why) && said.contains("robin.toml:2"), "{bad}: {said}");
+    }
+}
+
+#[test]
 fn names_in_braces_mean_one_thing() {
     let option = |name: &str| format!("[option.{name}]\nvalues = [\"x\"]\ndefault = \"x\"\n");
     for name in ["out", "root", "clang", "flags"] {

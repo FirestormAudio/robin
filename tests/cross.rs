@@ -4,8 +4,7 @@ use common::{Space, stderr};
 
 const MANIFEST: &str = r#"
 [toolchain.board]
-root = "/usr"
-root_env = "ROBIN_TEST_LLVM"
+root = ["$ROBIN_TEST_LLVM", "/usr"]
 links = { library = "library" }
 sysroot = "{library}"
 

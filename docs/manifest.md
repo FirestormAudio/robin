@@ -37,19 +37,30 @@ Only the `robin.toml` in the root can have these:
 
 ```toml
 [toolchain.clang]
-root = "/usr"
-root_env = "MY_LLVM"
+root = ["$MY_LLVM", "/usr"]
 sysroot = "xcrun"
 ```
 
 | Field | Meaning |
 |---|---|
-| `root` | The folder that holds `bin/clang++` |
-| `root_env` | An environment variable that takes the place of `root` if it is set |
-| `links` | More folders, by names that then stand for them in braces: `links = { runtimes = "lib/runtimes" }` |
+| `root` | The [folder](#where-a-toolchain-is) that holds `bin/clang++` |
+| `links` | More [folders](#where-a-toolchain-is), by names that then stand for them in braces: `links = { runtimes = "lib/runtimes" }` |
 | `sysroot` | The folder with the system's headers and libraries, or `"xcrun"` for the one that Xcode's tools name, which does nothing on other systems |
 | `flags` | Flags for every compile and link, before all others |
 | `std` | Where `import std` comes from |
+
+### Where a toolchain is
+
+`root` and each of the `links` are one folder or a list of them. A folder can begin with an environment variable:
+
+```toml
+root = ["$MY_LLVM", "$SHARED_TOOLS/llvm", "tools/llvm"]
+```
+
+Robin takes the first whose variable is set and not empty, or that has none. If that folder does not exist, the build
+fails: Robin does not go on to the next, which may be another compiler. Relative folders start from the workspace.
+
+Two checkouts share their results if they have the same compiler, wherever each of them has it.
 
 ## The standard library
 

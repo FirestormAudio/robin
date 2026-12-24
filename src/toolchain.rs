@@ -1,7 +1,7 @@
 //! Finds a toolchain and gives it a path that is the same in every checkout.
 use crate::cache::{Cache, Kind};
 use crate::files::{Files, Hash};
-use crate::manifest::Workspace;
+use crate::manifest::{Folder, Workspace};
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{expand, link};
 use crate::{Error, Result, fail};
@@ -29,11 +29,11 @@ pub fn open(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Result<
 
 fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Result<Toolchain> {
     let spec = &ws.toolchains[name];
-    let from_env = spec.root_env.as_ref().and_then(|v| std::env::var(v).ok()).filter(|v| !v.is_empty());
-    let root = real(&ws.root.join(from_env.as_ref().unwrap_or(&spec.root)))?;
+    let find = |folder: &Folder| real(&folder.find(&ws.root, |name| std::env::var_os(name).map(PathBuf::from))?);
+    let root = find(&spec.root)?;
     make_link(&ws.root.join(link(name, "root")), &root)?;
-    for (folder, target) in &spec.links {
-        make_link(&ws.root.join(link(name, folder)), &real(&ws.root.join(target))?)?;
+    for (other, folder) in &spec.links {
+        make_link(&ws.root.join(link(name, other)), &find(folder)?)?;
     }
 
     let program = |tool: &str| root.join("bin").join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
