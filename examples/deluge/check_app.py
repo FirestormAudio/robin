@@ -7,7 +7,6 @@ Usage: check_app.py <deluge checkout> <scratch folder> [--build <name>] [--robin
 Without the names of gates, it runs those that Deluge runs for every pull request, or all if there are none of those.
 """
 
-import argparse
 import json
 import os
 import re
@@ -16,9 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import check
-from check import HERE, need
-from stage import stage
+import common
+from common import need
 
 # For each build, the simulator that Deluge's scripts make with CMake's of the same name, where that is, and the
 # README's tables of its flags. The last is only built: running it takes a Rust standard library with ThreadSanitizer.
@@ -110,48 +108,33 @@ def measure(root, program):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("deluge", type=Path)
-    parser.add_argument("scratch", type=Path)
+    parser = common.arguments(__doc__)
     parser.add_argument("gates", nargs="*")
     parser.add_argument("--build", choices=BUILDS, default="host-app")
-    parser.add_argument("--robin", type=Path, default=HERE.parents[1] / "target/release/robin")
-    parser.add_argument("--toolchain", type=Path)
-    parser.add_argument("--commit", default="HEAD", help="the Deluge commit to build")
-    parser.add_argument("--plain-clang", action="store_true", help="for a Clang with the bug that the README describes")
     parser.add_argument("--cmake", type=Path, help="CMake's build of the same commit, which need only be configured")
     parser.add_argument("--no-cmake", action="store_true", help="do not compare the flags")
-    parser.add_argument("--cache", type=Path, help=check.CACHE_HELP)
     parser.add_argument("--jobs", type=int, default=os.cpu_count() // 2 or 1, help="gates to run at once")
+    common.add_host_arguments(parser)
     options = parser.parse_args()
     build = options.build
     product, cmake_folder, headings = BUILDS[build]
-    scratch = options.scratch.resolve() / f"robin-deluge-{build}"
-    shutil.rmtree(scratch, ignore_errors=True)
-    root = scratch / "checkout"
-    stage(options.deluge.resolve(), root, options.toolchain, options.commit, options.plain_clang)
+    space = common.Workspace(options, build)
+    root, robin = space.root, space.robin
     # Deluge's scripts take the repository they are in for the checkout.
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-
-    environment = {**os.environ, "ROBIN_CACHE": str((options.cache or scratch / "cache").resolve())}
-
-    def robin(*args):
-        command = [str(options.robin.resolve()), *args, "-C", str(root)]
-        return subprocess.run(command, env=environment, capture_output=True, text=True, errors="replace")
 
     done = robin("build", f"{build}:host_app", "-v")
     need(done.returncode == 0, f"robin build:\n{(done.stdout + done.stderr)[-8000:]}")
     print(f"{build} builds")
     if not options.no_cmake:
         cmake = (options.cmake or options.deluge / cmake_folder).resolve()
-        home = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$", (cmake / "CMakeCache.txt").read_text(), re.MULTILINE)
-        tree = Path(home[1]).parents[2]
+        tree = common.configured(cmake, 3)
         if options.cache:
-            ours = check.queried_commands(root, build, ["host_app"], robin)
+            ours = common.queried_commands(root, build, ["host_app"], robin)
         else:
-            ours = check.robin_commands(root, done.stdout + done.stderr)
-        check.compare_flags(ours, check.cmake_commands(tree, cmake), headings, queried=bool(options.cache))
-        check.compare_generated(root, tree, cmake)
+            ours = common.robin_commands(root, done.stdout + done.stderr)
+        common.compare_flags(ours, common.cmake_commands(tree, cmake), headings, queried=bool(options.cache))
+        common.compare_generated(root, tree, cmake)
     if product:
         place_objects(root, build)
         program = link(root, build, product)

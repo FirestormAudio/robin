@@ -1,0 +1,35 @@
+diff --git a/src/base/site/text.cppm b/src/base/site/text.cppm
+--- a/src/base/site/text.cppm
++++ b/src/base/site/text.cppm
+@@ -31,7 +31,7 @@
+ 
+ /// @brief `"loaded {} samples"_f`: the format text as a `fmt<…>` value.
+ template <fixed_string F>
+-consteval fmt<F> operator""_f() {
++constexpr fmt<F> operator""_f() {
+ 	return {};
+ }
+ 
+diff --git a/src/ui/scenes/bind/ports/card_actions.h b/src/ui/scenes/bind/ports/card_actions.h
+--- a/src/ui/scenes/bind/ports/card_actions.h
++++ b/src/ui/scenes/bind/ports/card_actions.h
+@@ -8,7 +8,7 @@
+ namespace deluge::ui::scenes::bind {
+ 
+ /// @brief How a file deletion ended, as `DeleteFile::applyOutcome` reads the card's answer.
+-enum class FileDeleteOutcome : uint8_t {
++enum class FileDeleteOutcome : std::uint8_t {
+ 	Removed, ///< The card removed the file.
+ 	Missing, ///< The file was not on the card.
+ 	Failed,  ///< The card refused it, or the channel stalled.
+diff --git a/tests/integration/ui/scenes/param_display_spec.cpp b/tests/integration/ui/scenes/param_display_spec.cpp
+--- a/tests/integration/ui/scenes/param_display_spec.cpp
++++ b/tests/integration/ui/scenes/param_display_spec.cpp
+@@ -7,6 +7,7 @@
+ ///
+ /// @note The SPEC may include `ui/scenes/menu/`; the library may not (`scripts/check_layer_rules.py`).
+ 
++#include <list>
+ #include "arp/params.h"
+ #include "host/chains/params.h"
+ #include "instruments/classic/params.h"

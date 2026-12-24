@@ -1,0 +1,8 @@
+[executable.greet_test]
+use = ["strict"]
+sources = ["greet_test.cpp"]
+deps = ["greet"]
+
+[test.greet]
+run = "greet_test"
+args = ["{greeting}, Robin!"]

@@ -1,0 +1,4 @@
+[executable.hello]
+use = ["strict"]
+sources = ["main.cpp"]
+deps = ["greet"]

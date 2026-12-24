@@ -1,9 +1,10 @@
 #!/bin/bash
-# Fetches Deluge's toolchain into target/dbt, and tells the job's later steps where it is: deluge-toolchain.sh <archive>
+# Fetches Deluge's toolchain, of the version DELUGE_TOOLCHAIN, into target/dbt and tells the job's later steps where it is:
+# deluge-toolchain.sh <system>, such as linux-x86_64.tar.gz
 set -euo pipefail
-ARCHIVE=$1
+ARCHIVE="dbt-toolchain-$DELUGE_TOOLCHAIN-$1"
 mkdir -p target/dbt && cd target/dbt
-url="https://github.com/SynthstromAudible/dbt-toolchain/releases/download/v30/$ARCHIVE"
+url="https://github.com/SynthstromAudible/dbt-toolchain/releases/download/v$DELUGE_TOOLCHAIN/$ARCHIVE"
 curl -fsSL --retry 3 -O "$url" -O "$url.sha256"
 test "$(openssl dgst -sha256 "$ARCHIVE" | awk '{print $NF}')" = "$(awk '{print $1}' "$ARCHIVE.sha256")"
 case "$ARCHIVE" in

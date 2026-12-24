@@ -176,7 +176,7 @@ fn an_edit_to_a_file_that_the_command_updates_counts() {
     assert!(!runs(&s));
     assert!(s.read("version.txt").starts_with("2 "));
     let made = common::files(&s.root.join(".robin/gen")).into_iter().filter(|f| f.ends_with("gen.h"));
-    assert!(made.into_iter().any(|f| std::fs::read_to_string(f).unwrap() == "#define N 2\n"));
+    assert!(made.into_iter().any(|f| std::fs::read_to_string(f).unwrap().trim_end() == "#define N 2"));
     s.build(&["debug", "--check-inputs"]);
 }
 

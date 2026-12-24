@@ -87,11 +87,12 @@ workspace's root.**
 | `ctx.executable(name, ...)` | Makes an executable |
 | `ctx.test(name, ...)` | Makes a test |
 
-Name every file that a command reads in `inputs`, or in a depfile that it writes. Robin runs the command again only if one
-of those changes, or a file that `run` itself names. A folder in `run` does not count: list its
-files, as in `inputs = ["data/**"]`. `robin build --check-inputs` tells you what is missing.
+Name every file that a command reads in `inputs`, or in a depfile that it writes. Robin runs the command again only if
+one of those changes, or a file that `run` itself names. A folder in `run` does not count: list its files, as in `inputs
+= ["data/**"]`. `robin build --check-inputs` tells you what is missing.
 
-The last three take the settings that a `robin.toml` has for the same kind of target, `when` included:
+The last three take the [settings](manifest.md#targets) that a `robin.toml` has for the same kind of target. For
+libraries and executables that includes `when`:
 
 ```python
 ctx.library(ctx.name, sources = ctx.attrs.sources, when = {"release": {"defines": ["FAST"]}})

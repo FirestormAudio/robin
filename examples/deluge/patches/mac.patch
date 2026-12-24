@@ -1,0 +1,11 @@
+diff --git a/tests/unit/harness/snapshot_tools_spec.cpp b/tests/unit/harness/snapshot_tools_spec.cpp
+--- a/tests/unit/harness/snapshot_tools_spec.cpp
++++ b/tests/unit/harness/snapshot_tools_spec.cpp
+@@ -6,6 +6,7 @@
+ #include <ios>
+ #include <sstream>
+ #include <stdlib.h>
++#include <unistd.h>
+ #include <string>
+ #include <string_view>
+ #include <vector>

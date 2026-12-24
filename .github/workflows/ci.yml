@@ -18,12 +18,12 @@ jobs:
     with:
       runner: ubuntu-latest
       container: ubuntu:26.04 # with clang 23, the oldest that Robin supports
-      toolchain: dbt-toolchain-30-linux-x86_64.tar.gz
+      toolchain: linux-x86_64.tar.gz
       builds: device-debug device-release host
   # There, Robin only cross-compiles.
   windows:
     uses: ./.github/workflows/check.yml
     with:
       runner: windows-latest
-      toolchain: dbt-toolchain-30-win32-x86_64.zip
+      toolchain: win32-x86_64.zip
       builds: device-debug device-release

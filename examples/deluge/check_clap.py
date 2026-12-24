@@ -5,17 +5,11 @@ Usage: check_clap.py <deluge checkout> <scratch folder> [--robin <program>] [--t
                      [--cache <folder>]
 """
 
-import argparse
 import ctypes
-import os
-import re
-import shutil
-import subprocess
 from pathlib import Path
 
-import check
-from check import HERE, need
-from stage import stage
+import common
+from common import need
 
 PLUGINS = ["deluge-float", "deluge-fx"]
 # Libraries that CMake compiles and no plugin links.
@@ -51,41 +45,26 @@ def plugins_in(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("deluge", type=Path)
-    parser.add_argument("scratch", type=Path)
-    parser.add_argument("--robin", type=Path, default=HERE.parents[1] / "target/release/robin")
-    parser.add_argument("--toolchain", type=Path)
-    parser.add_argument("--commit", default="HEAD", help="the Deluge commit to build")
-    parser.add_argument("--plain-clang", action="store_true", help="for a Clang with the bug that the README describes")
+    parser = common.arguments(__doc__)
     parser.add_argument("--cmake", type=Path, help="compare the flags with this build, which need only be configured")
-    parser.add_argument("--cache", type=Path, help=check.CACHE_HELP)
+    common.add_host_arguments(parser)
     options = parser.parse_args()
-    scratch = options.scratch.resolve() / "robin-deluge-clap"
-    shutil.rmtree(scratch, ignore_errors=True)
-    root = scratch / "checkout"
-    stage(options.deluge.resolve(), root, options.toolchain, options.commit, options.plain_clang)
-
-    environment = {**os.environ, "ROBIN_CACHE": str((options.cache or scratch / "cache").resolve())}
-
-    def robin(*args):
-        command = [str(options.robin.resolve()), *args, "-C", str(root)]
-        return subprocess.run(command, env=environment, capture_output=True, text=True, errors="replace")
+    space = common.Workspace(options, "clap")
+    root, robin = space.root, space.robin
 
     done = robin("build", *(f"clap:{name}" for name in PLUGINS), "-v")
     need(done.returncode == 0, f"robin build:\n{(done.stdout + done.stderr)[-8000:]}")
     if options.cmake:
         build = options.cmake.resolve()
-        home = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$", (build / "CMakeCache.txt").read_text(), re.MULTILINE)
-        tree = Path(home[1]).parents[1]
-        theirs = check.cmake_commands(tree, build, UNUSED)
+        tree = common.configured(build, 2)
+        theirs = common.cmake_commands(tree, build, UNUSED)
         if options.cache:
-            ours, theirs = check.queried_commands(root, "clap", PLUGINS, robin), check.without_batches(theirs)
+            ours, theirs = common.queried_commands(root, "clap", PLUGINS, robin), common.without_batches(theirs)
         else:
-            ours = check.robin_commands(root, done.stdout + done.stderr)
+            ours = common.robin_commands(root, done.stdout + done.stderr)
         # CMake's has more libraries than the plugins need.
         need(ours.keys() <= theirs.keys(), f"only Robin compiles {sorted(ours.keys() - theirs.keys())}")
-        check.compare_flags(ours, {s: theirs[s] for s in ours}, ["For the plugins"], bool(options.cache))
+        common.compare_flags(ours, {s: theirs[s] for s in ours}, ["For the plugins"], bool(options.cache))
     for name in PLUGINS:
         count = plugins_in(root / ".robin/out/clap" / f"{name}.clap")
         need(count > 0, f"{name}.clap offers no plugins")
