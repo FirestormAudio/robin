@@ -1,0 +1,4 @@
+[library.greet]
+use = ["strict"]
+sources = ["*.cppm", "*.cpp"]
+defines = ['GREETING="{greeting}"']

@@ -229,6 +229,19 @@ const SETTINGS: [Setting; 28] = {
     ]
 };
 
+#[cfg(test)]
+impl Setting {
+    /// Where else than in targets it may be, as the reference says it.
+    fn places(&self) -> &'static str {
+        match self.reach {
+            Reach::Target => "",
+            Reach::Preset => "presets",
+            Reach::When => "presets, `when`",
+            Reach::Variant => "presets, `when`, variants",
+        }
+    }
+}
+
 impl Setting {
     /// Such as "libraries, executables and plugins".
     fn owners(&self) -> String {
@@ -323,5 +336,57 @@ mod tests {
         all.sort();
         listed.sort();
         assert_eq!(all, listed);
+    }
+
+    /// The rows of the tables in a section of the reference, without their headings.
+    fn rows(heading: &str) -> Vec<Vec<String>> {
+        let text = include_str!("../../docs/manifest.md");
+        let mut section = text.lines().skip_while(|line| *line != format!("## {heading}")).skip(1).peekable();
+        assert!(section.peek().is_some(), "docs/manifest.md has no section {heading}");
+        let section = section.take_while(|line| !line.starts_with("## "));
+        let cells = |line: &str| line.trim_matches('|').split(" | ").map(|c| c.trim().to_string()).collect();
+        section.filter(|line| line.starts_with("| `") && !line.starts_with("| `[")).map(cells).collect()
+    }
+
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_reference_has_every_setting_of_targets() {
+        let wanted = SETTINGS.iter().map(|s| {
+            let owners = if s.kinds.len() == Kind::ALL.len() { "all".into() } else { s.owners() };
+            format!("`{}` | {owners} | {}", s.name, s.places())
+        });
+        let there = rows("Targets").iter().map(|row| row[..3].join(" | ")).collect();
+        assert_eq!(sorted(there), sorted(wanted.collect()));
+        let text = include_str!("../../docs/manifest.md");
+        for kind in Kind::ALL {
+            assert!(text.contains(&format!("`[{}.", kind.key())), "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_reference_has_every_other_field() {
+        use super::super::{Build, Choice, Command, Fetch, Platform, Profile, Std, TOP, Test, Tool, Toolchain};
+        const NONE: &str = "nonsense = 1";
+        for (heading, fields) in [
+            ("The root", TOP.map(String::from).to_vec()),
+            ("Toolchains", known::<Toolchain>(NONE)),
+            ("The standard library", known::<Std>(NONE)),
+            ("Platforms", known::<Platform>(NONE)),
+            ("Profiles", known::<Profile>(NONE)),
+            ("Options", known::<Choice>(NONE)),
+            ("Builds", known::<Build>(NONE)),
+            ("Tools", known::<Tool>(NONE)),
+            ("Dependencies", known::<Fetch>(NONE)),
+            ("Commands", known::<Command>(NONE)),
+            ("Tests", known::<Test>(NONE)),
+            ("Settings of single sources", known::<FileSettings>(NONE)),
+        ] {
+            let there = rows(heading).iter().map(|row| row[0].trim_matches('`').to_string()).collect();
+            assert_eq!(sorted(there), sorted(fields), "{heading}");
+        }
     }
 }
