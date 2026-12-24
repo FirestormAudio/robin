@@ -291,7 +291,7 @@ fn objects_for_windows_do_not_say_when_they_were_made() {
         let s = Space::empty();
         s.put(
             "robin.toml",
-            "[toolchain.t]\nroot = [\"$ROBIN_TEST_LLVM\", \"/usr\"]\n\n[platform.windows]\ntoolchain = \"t\"\nflags = [\"--target=x86_64-pc-windows-msvc\", \"-Werror\"]\n\n[profile.dev]\n\n[build.debug]\nplatform = \"windows\"\nprofile = \"dev\"\n\n[library.a]\nsources = [\"a.cpp\", \"b.c\", \"c.S\", \"d.s\"]\n",
+            "[toolchain.t]\nroot = [\"$ROBIN_TEST_LLVM\", \"/usr\"]\n\n[platform.windows]\ntoolchain = \"t\"\nflags = [\"--target=thumbv7-pc-windows-msvc\", \"-Werror\"]\n\n[profile.dev]\n\n[build.debug]\nplatform = \"windows\"\nprofile = \"dev\"\n\n[library.a]\nsources = [\"a.cpp\", \"b.c\", \"c.S\", \"d.s\"]\n",
         );
         s.put("a.cpp", "int a() { return 1; }\n");
         s.put("b.c", "int b(void) { return 1; }\n");
