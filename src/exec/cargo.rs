@@ -105,7 +105,7 @@ impl Runner<'_> {
         let input = layout::link_input(hash, "a");
         self.copy_local(&made, hash, &input)?;
         layout::used(&root.join(&input));
-        if plan.wanted.is_empty() || plan.wanted.contains(name) {
+        if plan.wanted.contains(name) {
             let file = &plan.resolved.library(name).output;
             self.copy_local(&made, hash, &self.output(&plan.build, file, name))?;
         }

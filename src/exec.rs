@@ -46,7 +46,7 @@ pub struct Options {
     pub cache_limit: u64,
 }
 
-/// Some or, if `targets` is empty, all of a build's libraries.
+/// Some of a build's targets.
 pub struct Request {
     pub resolved: Resolved,
     pub targets: Vec<String>,
@@ -213,7 +213,7 @@ struct Planned {
     /// Where the linker is and what stands for its contents, if anything is linked.
     linker: Option<(String, Hash)>,
     resolved: Resolved,
-    /// The targets asked for by name; all, if there are none.
+    /// The targets asked for.
     wanted: Vec<String>,
 }
 

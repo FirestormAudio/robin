@@ -143,6 +143,14 @@ fn unused_dependencies_are_not_fetched() {
 }
 
 #[test]
+fn a_build_that_leaves_out_all_of_the_workspace_builds_nothing() {
+    let (s, _) = from_git();
+    s.edit("app/robin.toml", "[library.app]", "[library.app]\nonly = [\"release\"]");
+    s.edit("text/robin.toml", "[library.text]", "[library.text]\nonly = [\"release\"]");
+    assert_eq!(s.build(&["debug"]).list(), [""; 0]);
+}
+
+#[test]
 fn a_program_links_a_fetched_library() {
     let (s, _) = from_git();
     s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\ndeps = [\"dep\"]\n");

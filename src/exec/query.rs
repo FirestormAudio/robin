@@ -58,9 +58,7 @@ struct TestInfo {
 /// something else. Only commands that make sources or flags run.
 pub fn query(ws: &Workspace, request: &Request, all_tests: bool, options: &Options) -> Result<(Document, Report)> {
     let mut request = Request { resolved: request.resolved.clone(), targets: request.targets.clone() };
-    if !request.targets.is_empty() {
-        request.targets = graph::reachable(&request.resolved, &request.targets).into_iter().map(String::from).collect();
-    }
+    request.targets = graph::reachable(&request.resolved, &request.targets).into_iter().map(String::from).collect();
     singly(&mut request.resolved);
     let cache = Cache::open(&options.cache)?;
     let (document, report, _) = session(ws, options, &cache, false, |runner| runner.describe(&request, all_tests))?;
@@ -79,7 +77,7 @@ impl Runner<'_> {
     fn describe(&self, request: &Request, all_tests: bool) -> Result<Document> {
         let plan = self.plan(request)?;
         let resolved = &plan.resolved;
-        let is_wanted = |name: &str| request.targets.is_empty() || request.targets.iter().any(|t| t == name);
+        let is_wanted = |name: &str| request.targets.iter().any(|t| t == name);
         let mut targets = BTreeMap::new();
         for library in resolved.libraries.iter().filter(|l| is_wanted(&l.name)) {
             let is_program = library.kind.is_linked();

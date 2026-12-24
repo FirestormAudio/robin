@@ -208,8 +208,7 @@ fn build(args: &BuildArgs) -> Outcome<bool> {
 
 /// A plugin that the request builds.
 fn plugin(request: &Request) -> Option<&str> {
-    // An empty list stands for every target.
-    let wanted = |l: &&resolve::Library| request.targets.is_empty() || request.targets.contains(&l.name);
+    let wanted = |l: &&resolve::Library| request.targets.contains(&l.name);
     let mut wanted = request.resolved.libraries.iter().filter(wanted);
     wanted.find(|l| l.kind == manifest::Kind::Plugin).map(|l| l.name.as_str())
 }
@@ -253,7 +252,7 @@ fn test(args: &TestArgs) -> Outcome<bool> {
             Some((found, args.to_vec()))
         }
     };
-    // A request without targets would be one for everything.
+    // Tests that only run tools need no build, and so no toolchain.
     let needs_build = targets.clone();
     let targets: Vec<String> = targets.into_iter().collect();
     let requests = if targets.is_empty() { vec![] } else { vec![Request { resolved, targets }] };
@@ -403,12 +402,8 @@ fn check_targets<'t>(ws: &manifest::Workspace, mut targets: impl Iterator<Item =
     }
 }
 
-/// The targets of a request for everything, which is all of the workspace's own. An empty list stands for every
-/// target there is.
+/// The targets of a request for everything, which is all of the workspace's own.
 fn everything(ws: &manifest::Workspace, resolved: &resolve::Resolved) -> Vec<String> {
-    if !ws.libraries.values().any(|l| l.fetched) {
-        return vec![];
-    }
     let own = resolved.libraries.iter().filter(|l| !ws.libraries[&l.name].fetched);
     own.map(|l| l.name.clone()).collect()
 }

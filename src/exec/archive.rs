@@ -57,7 +57,7 @@ impl Runner<'_> {
         };
         self.journal.is(&id, key);
         // One that is only linked into something wanted stays in the cache.
-        if plan.wanted.is_empty() || plan.wanted.contains(&node.subject) {
+        if plan.wanted.contains(&node.subject) {
             let name = &node.subject;
             let file = &plan.resolved.library(name).output;
             self.place(archive, &self.output(&plan.build, file, name))?;

@@ -71,7 +71,7 @@ pub struct Asks<'a> {
     pub problems: Option<&'a Mutex<Vec<String>>>,
 }
 
-/// The nodes that build `wanted`'s libraries (all, if it is empty), each after those it depends on.
+/// The nodes that build `wanted`'s libraries, each after those it depends on.
 pub fn plan(
     toolchain: Hash,
     resolved: &Resolved,
@@ -81,9 +81,7 @@ pub fn plan(
     &Asks { importer, problems }: &Asks,
 ) -> Result<Vec<Node>> {
     let mut is_wanted: BTreeSet<&str> = resolved.libraries.iter().map(|l| l.name.as_str()).collect();
-    if !wanted.is_empty() {
-        is_wanted.retain(|name| wanted.iter().any(|w| w == name));
-    }
+    is_wanted.retain(|name| wanted.iter().any(|w| w == name));
     let programs = is_wanted.iter().filter(|name| resolved.library(name).kind.is_linked());
     let programs: Vec<&str> = programs.copied().collect();
     is_wanted.extend(programs.iter().flat_map(|name| resolved.linked(name)).map(|l| l.name.as_str()));
@@ -201,13 +199,11 @@ pub fn plan(
     planner.finish(&is_wanted, std)
 }
 
-/// `wanted`'s libraries (all, if it is empty), and all those they depend on.
+/// `wanted`'s libraries, and all those they depend on.
 pub fn reachable<'a>(resolved: &'a Resolved, wanted: &[String]) -> BTreeSet<&'a str> {
     let mut found = BTreeSet::new();
     let mut pending: Vec<&str> = resolved.libraries.iter().map(|l| l.name.as_str()).collect();
-    if !wanted.is_empty() {
-        pending.retain(|name| wanted.iter().any(|w| w == name));
-    }
+    pending.retain(|name| wanted.iter().any(|w| w == name));
     while let Some(name) = pending.pop() {
         if found.insert(name) {
             let library = resolved.library(name);
@@ -512,11 +508,14 @@ mod tests {
         StdModules { modules: vec![("std".into(), unit("std.cppm")), ("std.compat".into(), unit("compat.cppm"))] }
     }
 
+    /// The nodes for `wanted`, or for every library if it is empty.
     fn try_plan(text: &str, wanted: &[&str]) -> Result<Vec<Node>> {
         let (resolved, mut scans) = build(text);
         scans.insert("std.cppm".into(), scan("std", ""));
         scans.insert("compat.cppm".into(), scan("std.compat", "std"));
-        let wanted: Vec<String> = wanted.iter().map(|w| w.to_string()).collect();
+        let all = || resolved.libraries.iter().map(|l| l.name.clone()).collect();
+        let wanted: Vec<String> =
+            if wanted.is_empty() { all() } else { wanted.iter().map(|w| w.to_string()).collect() };
         plan(
             Hash::of(&[]),
             &resolved,
