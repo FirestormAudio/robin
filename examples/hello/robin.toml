@@ -1,12 +1,11 @@
 # How to build. The folders below say what.
 
 [toolchain.clang]
-root = "/usr"            # the folder that holds bin/clang++
-root_env = "HELLO_LLVM"  # or this environment variable, if it is set
-sysroot = "xcrun"        # on macOS, use the SDK that xcrun finds
+root = ["$HELLO_LLVM", "/usr"]  # the folder that holds bin/clang++: this variable's if it is set, or else /usr
+sysroot = "xcrun"               # on macOS, use the SDK that xcrun finds
 
 [toolchain.clang.std]
-manifest = "auto"        # find the standard library's modules
+manifest = "auto"               # find the standard library's modules
 
 [platform.native]
 toolchain = "clang"

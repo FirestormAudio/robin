@@ -173,7 +173,7 @@ impl Project {
         files.insert(
             "robin.toml".into(),
             format!(
-                "[toolchain.host]\nroot = \"/usr\"\nroot_env = \"ROBIN_TEST_LLVM\"\n\n[platform.host]\ntoolchain = \"host\"\nflags = [\"-std=c++23\"]\n\n[profile.dev]\nflags = [\"-g\"]\nspeed = [\"-O{}\"]\ndefines = [\"FLAG={}\"]\n\n[build.debug]\nplatform = \"host\"\nprofile = \"dev\"\n",
+                "[toolchain.host]\nroot = [\"$ROBIN_TEST_LLVM\", \"/usr\"]\n\n[platform.host]\ntoolchain = \"host\"\nflags = [\"-std=c++23\"]\n\n[profile.dev]\nflags = [\"-g\"]\nspeed = [\"-O{}\"]\ndefines = [\"FLAG={}\"]\n\n[build.debug]\nplatform = \"host\"\nprofile = \"dev\"\n",
                 self.speed, self.define
             ),
         );

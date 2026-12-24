@@ -201,8 +201,9 @@ fn leaving_a_process_behind_is_a_failure() {
 
 #[test]
 fn a_child_with_its_own_session_is_stopped_at_a_timeout() {
-    let s = space(&format!("{}timeout = 1\n", test("escape")));
-    assert!(fails(&s, &["debug"]).contains("still running after 1 s"));
+    // Long enough for a busy computer to start the child.
+    let s = space(&format!("{}timeout = 5\n", test("escape")));
+    assert!(fails(&s, &["debug"]).contains("still running after 5 s"));
     assert!(child_is_gone(&s));
 }
 

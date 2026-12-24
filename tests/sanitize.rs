@@ -6,8 +6,7 @@ use std::process::Output;
 
 const MANIFEST: &str = r#"
 [toolchain.host]
-root = "/usr"
-root_env = "ROBIN_TEST_LLVM"
+root = ["$ROBIN_TEST_LLVM", "/usr"]
 sysroot = "xcrun"
 
 [toolchain.host.std]

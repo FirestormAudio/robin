@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
+mod folder;
 mod option;
 mod target;
+pub use folder::Folder;
 pub use option::{Choice, Value};
 pub use target::{FileSettings, Found, Intent, Kind, Library, Public, Settings, When};
 
@@ -39,11 +41,9 @@ pub struct Workspace {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Toolchain {
-    pub root: String,
-    /// An environment variable that overrides `root`.
-    pub root_env: Option<String>,
+    pub root: Folder,
     #[serde(default)]
-    pub links: Map<String>,
+    pub links: Map<Folder>,
     pub sysroot: Option<String>,
     #[serde(default)]
     pub flags: Vec<String>,
