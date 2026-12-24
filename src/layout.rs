@@ -28,6 +28,8 @@ pub const PLACED: &str = ".robin/placed";
 /// The folders for the outputs of compile commands.
 pub const COMPDB: &str = ".robin/compdb";
 pub const COMPDB_LOCK: &str = ".robin/compdb.lock";
+/// What the last run of each build did, and from what.
+pub const WHY: &str = ".robin/why";
 /// Says when unused files were last looked for.
 pub const SWEPT: &str = ".robin/swept";
 

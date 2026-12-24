@@ -2,12 +2,6 @@
 use super::commands::Commands;
 use super::*;
 
-const HEADERS: [&str; 11] = ["h", "hh", "hpp", "hxx", "h++", "inc", "inl", "ipp", "tpp", "txx", "tcc"];
-
-fn extension(path: &str) -> &str {
-    files::name(path).rsplit_once('.').map_or("", |(_, extension)| extension)
-}
-
 impl Runner<'_> {
     pub(super) fn plan(&self, request: &Request) -> Result<Planned> {
         let mut resolved = request.resolved.clone();
@@ -27,7 +21,7 @@ impl Runner<'_> {
         let mut libraries = resolved.libraries.clone();
         for library in &mut libraries {
             // `src/**` finds headers too. Those are read by whoever includes them.
-            library.units.retain(|u| !HEADERS.contains(&extension(&u.source)));
+            library.units.retain(|u| !files::is_header(&u.source));
         }
         for unit in libraries.iter_mut().flat_map(|l| &mut l.units) {
             let mut fill = || -> Result<()> {

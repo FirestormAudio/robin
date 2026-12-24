@@ -451,6 +451,12 @@ pub fn plain(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Whether `path` is for others to include, going by its ending.
+pub fn is_header(path: &str) -> bool {
+    const ENDINGS: [&str; 11] = ["h", "hh", "hpp", "hxx", "h++", "inc", "inl", "ipp", "tpp", "txx", "tcc"];
+    name(path).rsplit_once('.').is_some_and(|(_, ending)| ENDINGS.contains(&ending))
+}
+
 /// The last part of a path.
 pub fn name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)

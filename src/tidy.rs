@@ -133,6 +133,9 @@ pub fn outputs(
     has_build: impl Fn(&str) -> bool,
     is_wanted: impl Fn(&str, &str, &str) -> bool,
 ) {
+    for build in names(&root.join(layout::WHY)).into_iter().filter(|build| !has_build(build)) {
+        let _ = std::fs::remove_file(root.join(layout::WHY).join(build));
+    }
     let records = root.join(layout::PLACED);
     let mut builds: BTreeSet<String> = new.keys().cloned().collect();
     builds.extend(names(&records));

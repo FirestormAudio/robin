@@ -68,6 +68,9 @@ pub struct Std {
 #[serde(deny_unknown_fields)]
 pub struct Platform {
     pub toolchain: String,
+    /// Presets whose flags come before its own.
+    #[serde(default, rename = "use")]
+    pub use_: Vec<String>,
     #[serde(default)]
     pub flags: Vec<String>,
     /// Flags that only C++ sources get.
@@ -88,6 +91,9 @@ pub struct Platform {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    /// Presets whose flags come before its own.
+    #[serde(default, rename = "use")]
+    pub use_: Vec<String>,
     #[serde(default)]
     pub flags: Vec<String>,
     /// Flags that only C++ sources get.
@@ -222,6 +228,9 @@ fn five_minutes() -> u64 {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct Top {
+    /// The oldest Robin that understands the workspace. It is checked before anything else.
+    #[serde(rename = "min_robin")]
+    _min_robin: Option<toml::Value>,
     toolchain: Map<Toolchain>,
     platform: Map<Platform>,
     profile: Map<Profile>,
@@ -430,6 +439,12 @@ pub fn load_with(
     Ok(ws)
 }
 
+/// The builds and options of the workspace at `root`, going by its first robin.toml alone.
+pub fn choices(root: &Path) -> Result<(Map<Build>, Map<Choice>)> {
+    let top = parse(NAME, &read(root, NAME)?, true)?.top;
+    Ok((top.build, top.option))
+}
+
 fn no_rule(file: &str, instance: &Instance) -> String {
     let Instance { kind, line, .. } = instance;
     format!("{file}:{line}: there is no rule `{kind}`, nor anything else of that name")
@@ -625,12 +640,14 @@ impl Top {
             None => now.deps.extend(targets.iter().filter(|(_, (m, _))| m.from.is_none()).map(|(name, _)| *name)),
         }
         for platform in self.platform.values() {
+            now.presets.extend(platform.use_.iter().map(|t| t.as_str()));
             let flags = [&platform.flags, &platform.cxx_flags, &platform.c_flags, &platform.defines];
             now.texts.extend(
                 flags.into_iter().chain([&platform.link_flags, &platform.emulator]).flatten().map(|t| t.as_str()),
             );
         }
         for profile in self.profile.values() {
+            now.presets.extend(profile.use_.iter().map(|t| t.as_str()));
             let flags = [&profile.flags, &profile.cxx_flags, &profile.c_flags, &profile.defines, &profile.link_flags];
             let more = [&profile.speed, &profile.size, &profile.debug].into_iter().flatten();
             now.texts.extend(flags.into_iter().chain(more).flatten().map(|t| t.as_str()));
@@ -704,7 +721,32 @@ fn line(text: &str, at: usize) -> usize {
 }
 
 /// The fields of `Top`.
-const TOP: [&str; 9] = ["toolchain", "platform", "profile", "preset", "option", "build", "tool", "fetch", "rules"];
+const TOP: [&str; 10] =
+    ["min_robin", "toolchain", "platform", "profile", "preset", "option", "build", "tool", "fetch", "rules"];
+
+/// Placeholders the executor fills in: the compiler, a command's scratch output folder, and the flags every
+/// compile starts with: the toolchain's, the platform's and the profile's.
+pub const BUILT_IN: [&str; 3] = ["clang", "out", "flags"];
+
+/// Fails if this is an older Robin than the `wanted` one.
+fn check_version(wanted: &toml::Value) -> Result<()> {
+    let numbers = |text: &str| -> Option<[u32; 3]> {
+        let mut all = [0; 3];
+        let mut parts = text.split('.');
+        for (i, part) in parts.by_ref().take(3).enumerate() {
+            all[i] = part.parse().ok()?;
+        }
+        parts.next().is_none().then_some(all)
+    };
+    let own = env!("CARGO_PKG_VERSION");
+    let Some((text, wanted)) = wanted.as_str().and_then(|text| Some((text, numbers(text)?))) else {
+        fail!("`min_robin` is a version such as \"0.1\"");
+    };
+    if numbers(own).is_some_and(|own| own < wanted) {
+        fail!("this workspace needs Robin {text} or newer, and this is {own}");
+    }
+    Ok(())
+}
 
 /// A table of a kind that only a rule can explain.
 struct Instance {
@@ -731,6 +773,10 @@ fn parse(file: &str, text: &str, is_top: bool) -> Result<Parsed> {
     };
     let mut table = DeTable::parse(text).map_err(located)?;
     let mut values: toml::Table = toml::from_str(text).map_err(located)?;
+    if let Some(wanted) = values.get("min_robin").filter(|_| is_top) {
+        let at = table.get_ref().keys().find(|key| key.get_ref() == "min_robin").map_or(0, |key| key.span().start);
+        check_version(wanted).map_err(|e| Error(format!("{file}:{}: {e}", line(text, at))))?;
+    }
     let mut targets = Targets::default();
     if let Some(commands) = take(&mut table, "command").map_err(located)? {
         targets.commands = commands;
@@ -748,6 +794,9 @@ fn parse(file: &str, text: &str, is_top: bool) -> Result<Parsed> {
     for kind in other {
         let at = line(text, kind.span().start);
         let kind = kind.into_inner().to_string();
+        if TOP.contains(&kind.as_str()) {
+            fail!("{file}:{at}: only the robin.toml in the root of the workspace can have `{kind}`");
+        }
         let spans = table.get_mut().remove(kind.as_str()).map(|v| v.into_inner());
         let (Some(DeValue::Table(spans)), Some(toml::Value::Table(mut values))) = (spans, values.remove(&kind)) else {
             fail!("{file}:{at}: unknown field `{kind}`");
@@ -862,19 +911,53 @@ impl Workspace {
             ("build", self.builds.keys().collect()),
             ("option", self.options.keys().collect()),
         ];
-        for name in &self.fetches {
-            if self.options.contains_key(name) || self.commands.contains_key(name) || self.tools.contains_key(name) {
-                fail!(
-                    "{NAME}: fetch `{name}` has the name of an option, command or tool; `{{{name}}}` would be ambiguous"
-                );
-            }
-        }
         let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
         for (kind, names) in &kinds {
             for name in names {
                 if let Some(other) = seen.insert(name, kind) {
                     fail!("{NAME}: `{name}` is both a {other} and a {kind}; `when.{name}` would be ambiguous");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Nor may the names that can be in braces.
+    fn check_placeholders(&self) -> Result<()> {
+        let folders: BTreeSet<&String> = self.toolchains.values().flat_map(|t| t.links.keys()).collect();
+        let is_program = |l: &Library| matches!(l.kind, Kind::Executable | Kind::Plugin);
+        let programs = self.libraries.iter().filter(|(_, l)| is_program(l)).map(|(name, _)| name);
+        let kinds: [(&str, Vec<&String>); 6] = [
+            ("an option", self.options.keys().collect()),
+            ("a toolchain's folder", folders.into_iter().collect()),
+            ("a dependency", self.fetches.iter().collect()),
+            ("a command", self.commands.keys().collect()),
+            ("a tool", self.tools.keys().collect()),
+            ("a program", programs.collect()),
+        ];
+        let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+        for (kind, names) in &kinds {
+            for name in names {
+                if *name == "root" || BUILT_IN.contains(&name.as_str()) {
+                    fail!("`{name}` cannot be the name of {kind}, since `{{{name}}}` is Robin's own");
+                }
+                if let Some(other) = seen.insert(name, kind) {
+                    fail!("`{name}` is both {other} and {kind}; `{{{name}}}` would be ambiguous");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks each preset that `uses` names, and those that they use themselves.
+    fn check_uses(&self, uses: &[String], check: impl Fn(&Settings) -> Result<()>) -> Result<()> {
+        let mut pending: Vec<&String> = uses.iter().rev().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if seen.insert(name) {
+                let Some(preset) = self.presets.get(name) else { fail!("there is no preset `{name}`") };
+                check(preset).map_err(|e| Error(format!("preset `{name}`: {e}")))?;
+                pending.extend(&preset.use_);
             }
         }
         Ok(())
@@ -897,6 +980,13 @@ impl Workspace {
     }
 
     fn check_references(&self) -> Result<()> {
+        self.check_placeholders()?;
+        let platforms = self.platforms.iter().map(|(name, p)| (format!("platform `{name}`"), &p.use_));
+        let profiles = self.profiles.iter().map(|(name, p)| (format!("profile `{name}`"), &p.use_));
+        for (what, uses) in platforms.chain(profiles) {
+            let checked = self.check_uses(uses, |preset| preset.check_common());
+            checked.map_err(|e| Error(format!("{NAME}: {what}: {e}")))?;
+        }
         for (name, platform) in &self.platforms {
             known(&self.toolchains, "toolchain", &platform.toolchain, NAME, &format!("platform `{name}`"))?;
         }
@@ -946,14 +1036,8 @@ impl Workspace {
                 fail!("{}: test `{name}`: `timeout` is a number of seconds above 0", test.file);
             }
             let is_executable = self.libraries.get(&test.run).is_some_and(|l| l.kind == Kind::Executable);
-            match (is_executable, self.tools.contains_key(&test.run)) {
-                (false, false) => {
-                    fail!("{}: test `{name}`: there is no executable or tool `{}`", test.file, test.run)
-                }
-                (true, true) => {
-                    fail!("{}: test `{name}`: `{}` is both an executable and a tool", test.file, test.run)
-                }
-                _ => {}
+            if !is_executable && !self.tools.contains_key(&test.run) {
+                fail!("{}: test `{name}`: there is no executable or tool `{}`", test.file, test.run);
             }
         }
         for output in self.tests.values().filter_map(|test| test.output.as_ref()) {
@@ -961,6 +1045,10 @@ impl Workspace {
             if let Some((folder, whose)) = folders.find_map(|folder| outputs.get_key_value(folder)) {
                 fail!("a test's output `{output}` is inside `{folder}`, which is {whose}");
             }
+        }
+        for (name, library) in &self.libraries {
+            let checked = self.check_uses(&library.settings.use_, |preset| preset.check_user(library.kind));
+            checked.map_err(|e| Error(format!("{}: {} `{name}`: {e}", library.file, library.kind)))?;
         }
         let owners = self.presets.iter().map(|(n, s)| (NAME, format!("preset `{n}`"), s));
         let owners = owners.chain(self.libraries.iter().map(|(n, l)| {
@@ -1024,7 +1112,18 @@ fn known<T>(names: &Map<T>, kind: &str, name: &str, file: &str, what: &str) -> R
 }
 
 fn finish_paths(tree: &Tree, place: &Place, settings: &mut Settings) -> Result<()> {
-    settings.sources = tree.expand(place.dir, &settings.sources).map_err(|e| place.error(e))?;
+    let mut sources = Vec::new();
+    for pattern in std::mem::take(&mut settings.sources) {
+        let found = tree.expand(place.dir, std::slice::from_ref(&pattern)).map_err(|e| place.error(e))?;
+        if found.iter().all(|file| files::is_header(file)) {
+            let why = "a header is compiled as a part of what includes it";
+            return Err(place.error(format!("sources: `{pattern}` finds only headers; {why}")));
+        }
+        sources.extend(found);
+    }
+    let mut seen = BTreeSet::new();
+    sources.retain(|file| seen.insert(file.clone()));
+    settings.sources = sources;
     let public = &mut settings.public;
     for list in [
         &mut settings.include_dirs,

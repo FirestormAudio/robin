@@ -137,3 +137,113 @@ fn unknown_references_are_errors() {
         assert!(e.contains(wanted) && e.contains("robin.toml"), "{e}");
     }
 }
+
+/// What loading a workspace whose root also says `root` complains about, if `a/robin.toml` says `text`.
+fn complaint(root: &str, text: &str) -> String {
+    let dir = workspace(&[("a/robin.toml", text), ("a/a.cpp", ""), ("a/a.h", ""), ("a/b.h", "")]);
+    write(dir.path(), "robin.toml", &format!("{root}\n{ROOT}"));
+    error(&dir)
+}
+
+#[test]
+fn settings_without_effect_are_errors() {
+    for (text, setting, owners) in [
+        ("[executable.a]\npublic.defines = [\"A\"]", "public.defines", "libraries and cargo targets"),
+        ("[plugin.a]\npublic.include_dirs = [\".\"]", "public.include_dirs", "libraries and cargo targets"),
+        ("[link_list.a]\nprivate_deps = [\"b\"]", "private_deps", "libraries, executables and plugins"),
+        ("[link_list.a]\ncompile_deps = [\"b\"]", "compile_deps", "libraries, executables and plugins"),
+        ("[cargo.a]\ncompile_deps = [\"b\"]", "compile_deps", "libraries, executables and plugins"),
+    ] {
+        let said = complaint("", text);
+        assert!(said.contains(&format!("`{setting}` is for {owners}")), "{text}: {said}");
+    }
+}
+
+#[test]
+fn presets_only_bring_what_their_users_can_have() {
+    let root = "[preset.rust]\nfeatures = [\"fast\"]\n[preset.outer]\nuse = [\"rust\"]\n";
+    for preset in ["rust", "outer"] {
+        let said = complaint(root, &format!("[library.a]\nuse = [\"{preset}\"]\nsources = [\"a.cpp\"]\n"));
+        assert!(said.contains("a/robin.toml: library `a`: preset `rust`: `features` is for cargo targets"), "{said}");
+    }
+    // So can a `when` in one.
+    let root = "[preset.p.when.host]\nunity = 4\n";
+    let said = complaint(root, "[link_list.a]\nuse = [\"p\"]\n");
+    assert!(said.contains("preset `p`: `unity` is for"), "{said}");
+}
+
+#[test]
+fn a_pattern_that_only_finds_headers_is_an_error() {
+    for pattern in ["a.h", "*.h"] {
+        let said = complaint("", &format!("[library.a]\nsources = [\"a.cpp\", \"{pattern}\"]\n"));
+        assert!(said.contains("library `a`") && said.contains(&format!("`{pattern}`")), "{said}");
+        assert!(said.contains("header"), "{said}");
+    }
+    let dir = workspace(&[("a/robin.toml", "[library.a]\nsources = [\"*\"]\n"), ("a/a.cpp", ""), ("a/a.h", "")]);
+    load(dir.path()).unwrap();
+}
+
+#[test]
+fn names_in_braces_mean_one_thing() {
+    let option = |name: &str| format!("[option.{name}]\nvalues = [\"x\"]\ndefault = \"x\"\n");
+    for name in ["out", "root", "clang", "flags"] {
+        let said = complaint(&option(name), "");
+        assert!(said.contains(&format!("`{name}`")) && said.contains("Robin's own"), "{said}");
+    }
+    let tool = "[tool.x]\nfind = [\"x\"]\n";
+    let links = "[toolchain.u]\nroot = \"/usr\"\nlinks = { x = \"lib\" }\n";
+    let command = "[command.x]\nrun = [\"true\"]\noutputs = [\"o\"]\n";
+    let program = "[executable.x]\nsources = [\"a.cpp\"]\n";
+    for (root, text) in [
+        (format!("{}{tool}", option("x")), ""),
+        (format!("{}{links}", option("x")), ""),
+        (format!("{links}{tool}"), ""),
+        (option("x"), command),
+        (tool.into(), command),
+        (option("x"), program),
+        (links.into(), program),
+    ] {
+        let said = complaint(&root, text);
+        assert!(said.contains("`{x}` would be ambiguous"), "{root}{text}: {said}");
+    }
+    // A library has no place in braces.
+    let dir = workspace(&[("a/robin.toml", "[library.x]\nsources = [\"a.cpp\"]\n"), ("a/a.cpp", "")]);
+    write(dir.path(), "robin.toml", &format!("{}{ROOT}", option("x")));
+    load(dir.path()).unwrap();
+}
+
+#[test]
+fn what_belongs_in_the_root_says_so() {
+    for text in ["[platform.x]\ntoolchain = \"t\"\n", "rules = [\"x.star\"]\n", "min_robin = \"0.1\"\n"] {
+        let said = complaint("", text);
+        assert!(said.starts_with("a/robin.toml:1: ") && said.contains("only the robin.toml in the root"), "{said}");
+    }
+}
+
+#[test]
+fn a_newer_robin_can_be_asked_for() {
+    let own = env!("CARGO_PKG_VERSION");
+    for enough in ["0.1", "0.0.9", own] {
+        let dir = workspace(&[]);
+        write(dir.path(), "robin.toml", &format!("min_robin = \"{enough}\"\n{ROOT}"));
+        load(dir.path()).unwrap();
+    }
+    // Before it stumbles over what it does not know.
+    let said = complaint("nonsense = 1\nmin_robin = \"99.1\"\n", "");
+    assert!(said.contains("needs Robin 99.1 or newer") && said.contains(own), "{said}");
+    for wrong in ["\"new\"", "\"\"", "\"1.2.3.4\"", "1"] {
+        let said = complaint(&format!("min_robin = {wrong}\n"), "");
+        assert!(said.contains("robin.toml") && said.contains("`min_robin` is a version such as \"0.1\""), "{said}");
+    }
+}
+
+#[test]
+fn profiles_and_platforms_only_take_flags_from_presets() {
+    for owner in ["[profile.p]\n", "[platform.p]\ntoolchain = \"t\"\n"] {
+        let what = if owner.contains("profile") { "profile `p`" } else { "platform `p`" };
+        let said = complaint(&format!("{owner}use = [\"none\"]\n"), "");
+        assert!(said.contains(what) && said.contains("there is no preset `none`"), "{said}");
+        let said = complaint(&format!("[preset.q]\ndeps = [\"a\"]\n{owner}use = [\"q\"]\n"), "[library.a]\n");
+        assert!(said.contains(what) && said.contains("preset `q`") && said.contains("`deps`"), "{said}");
+    }
+}

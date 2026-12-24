@@ -85,10 +85,12 @@ impl Commands<'_> {
             key.add(hash);
         }
         // A script, for one, may be named only there.
+        let mut fetches = Vec::new();
         for name in &runner.ws.fetches {
             // It may read any file of the dependency. One whose name starts the same does no harm.
             if args.iter().any(|a| a.contains(&layout::fetch(name))) {
                 key.add(runner.files.hash(&format!("{}/{name}", layout::FETCHED))?);
+                fetches.push(name);
             }
         }
         let base = key.finish();
@@ -101,7 +103,33 @@ impl Commands<'_> {
         }
         let what = format!("command {name}");
         let known = || runner.recorded(key, &what);
+        // The key of the result, if the command itself has changed a file that counts.
+        let settled = std::cell::Cell::new(key);
+        let id = why::Id {
+            build: self.resolved.build.clone(),
+            kind: "command",
+            subject: name.into(),
+            target: String::new(),
+            more: String::new(),
+        };
         let run = || {
+            let about = || -> Result<why::Parts> {
+                let mut parts = why::Parts::new(&args);
+                parts.add("the list of outputs", command.outputs.join(" "));
+                parts.add("the toolchain", self.toolchain.id);
+                for (tool, path) in &tools {
+                    parts.add(format!("tool {tool}"), runner.files.hash(&path.display().to_string())?);
+                }
+                inputs.iter().for_each(|(path, hash)| parts.file(path, *hash));
+                for path in &named {
+                    parts.file(path, runner.files.hash(path)?);
+                }
+                for name in &fetches {
+                    parts.add(format!("dependency {name}"), runner.files.hash(&format!("{}/{name}", layout::FETCHED))?);
+                }
+                Ok(parts)
+            };
+            runner.begin(&id, &about()?);
             let make = || -> Result<(Generated, u64)> {
                 for _ in 0..6 {
                     if let Some(done) = self.generate(name, &args, &tools)? {
@@ -130,6 +158,10 @@ impl Commands<'_> {
             runner.check_unchanged(inputs.iter().map(|(path, _)| path))?;
             runner.show(key, &what, &record.said);
             runner.record(key, record.clone())?;
+            let mut parts = about()?;
+            parts.found(&record.deps, &[]);
+            runner.journal.made(key, &parts);
+            settled.set(key);
             let context = graph::context(self.toolchain.id, &[]);
             runner.ran.lock().unwrap().push(Ran { kind: "command", subject: name.into(), context });
             Ok((record, peak))
@@ -141,6 +173,7 @@ impl Commands<'_> {
                 Turn::Claimed | Turn::Full => std::thread::sleep(AGAIN),
             }
         };
+        runner.journal.is(&id, settled.get());
         if runner.options.check_inputs {
             let declared = inputs.iter().map(|(path, _)| path).chain(&named);
             let read = declared.chain(record.deps.iter().map(|(path, _)| path)).cloned().collect();

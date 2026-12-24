@@ -300,6 +300,9 @@ robin build debug --option log=trace   # set an option that robin.toml declares,
 `robin build debug --check-inputs` runs every command once more in a folder with only the files that it declares, and
 fails if that makes a difference. Files outside the workspace that a command names by their full path are not noticed.
 
+`robin list` prints the builds of a workspace and the options they can be changed with. `robin why debug` says what the
+last build of `debug` did again and what had changed; `robin why debug greet` says it of one target or source.
+
 `robin build --help` lists all the options.
 
 ### Editors
@@ -332,6 +335,20 @@ compiling anything. [docs/query.md](docs/query.md) describes the format.
 On Linux, the cache follows `XDG_CACHE_HOME` if that is set. When a build ends with the cache above its limit, Robin
 removes what was not used for the longest time, down to 80% of the limit. It keeps what running builds have used. You
 can delete the folder whenever no build is running.
+
+## Compatibility
+
+Until version 1.0, a new minor version of Robin, such as 0.2, may change what a `robin.toml` or a rule means or no longer
+accept it, and a patch version does not. The [changelog](CHANGELOG.md) names every such change and what to write instead.
+A workspace can say which version it needs, so that an older Robin says so rather than misunderstand it:
+
+```toml
+# robin.toml
+min_robin = "0.1"
+```
+
+The JSON that `robin query` prints and a link list each have a version of their own, which changes when a program that
+reads them would have to.
 
 ## Limitations
 
