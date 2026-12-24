@@ -262,7 +262,8 @@ with a single value, the last one counts.
 | `use` | all | presets | Presets to take settings from |
 | `only` | all |  | The platforms, profiles and builds that have the target. All others leave it out |
 | `variant_of` | libraries |  | The library that this one is, compiled again with other flags |
-| `sources` | libraries, executables and plugins | presets, `when` | Files and patterns. Patterns skip headers |
+| `sources` | libraries, executables and plugins | presets, `when` | Files, patterns and [lists](#lists-of-sources). Patterns skip headers |
+| `exclude` | libraries, executables and plugins | presets, `when` | The same, for those of its sources that it is not to have, wherever they come from |
 | `flags` | libraries, executables and plugins | presets, `when`, variants | Flags for all of its sources |
 | `cxx_flags` | libraries, executables and plugins | presets, `when`, variants | Flags for its C++ sources |
 | `c_flags` | libraries, executables and plugins | presets, `when`, variants | Flags for its C sources |
@@ -347,6 +348,35 @@ public.include_dirs = ["include"]      # its C headers
 
 A library or executable lists it in `deps` like any other. Cargo decides whether there is anything to compile, and
 programs are linked again only if the library has changed. Robin's cache does not hold the results of Cargo.
+
+## Lists of sources
+
+In `sources` and `exclude`, `"@cold.txt"` stands for what the file `cold.txt` lists, one entry on each line:
+
+```
+# Code that seldom runs
+menu/
+about.cpp
+settings/*.cpp
+```
+
+A line is a path, a pattern, or a folder, which ends in `/` and stands for all sources in it and in the folders below.
+All of them start from the folder that the list is in. As patterns do, a folder leaves out those below it that have a
+`robin.toml` of their own. Empty lines and those that start with `#` do not count.
+
+With two targets, a list can split a folder:
+
+```toml
+[library.app]
+sources = ["**/*.cpp"]
+exclude = ["@cold.txt"]
+
+[library.cold]
+sources = ["@cold.txt"]
+optimize = "size"
+```
+
+An entry of `exclude` that takes nothing away is an error.
 
 ## Settings of single sources
 

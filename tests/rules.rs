@@ -353,3 +353,20 @@ fn a_rule_can_make_a_test_of_a_tool_that_keeps_what_it_prints() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(s.read(".robin/out/debug/greeting.txt"), "hello\n");
 }
+
+#[test]
+fn an_excluded_file_is_not_claimed() {
+    let rule = r#"
+def _checks(ctx):
+    ctx.library(ctx.name, sources = ctx.attrs.sources)
+
+checks = rule(implementation = _checks, attrs = {"sources": attr.sources()}, must_be_claimed = ["**/*_check.cpp"])
+"#;
+    let s = space(rule, "[checks.lib]\nsources = [\"a_check.cpp\"]\n");
+    s.put("use_it/a_check.cpp", "int a;\n");
+    s.put("elsewhere/b_check.cpp", "int b;\n");
+    s.put("elsewhere/c.cpp", "int c;\n");
+    s.put("elsewhere/robin.toml", "[library.other]\nsources = [\"*.cpp\"]\nexclude = [\"b_check.cpp\"]\n");
+    let said = fails(&s, &["debug:lib"]);
+    assert!(said.contains("elsewhere/b_check.cpp") && said.contains("`checks`"), "{said}");
+}
