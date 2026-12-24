@@ -67,7 +67,7 @@ Defines a rule. Its name is that of the variable it is assigned to.
 | `attr.sources()` | A list of paths and patterns | The files' paths |
 | `attr.folders()` | A list of folders | Their paths |
 | `attr.targets()` | A list of targets | The list |
-| `attr.option()` | The name of an option | A struct with its `name` and `values` |
+| `attr.option()` | The name of an option that has `values` | A struct with its `name` and `values` |
 
 An attribute without a `default`, as in `attr.list(default = [])`, must be given.
 

@@ -89,6 +89,13 @@ fn query_shows_overridden_options() {
     let s = Space::small();
     assert_eq!(read(&s, &["debug"])["options"], json!({"greeting": "hello"}));
     assert_eq!(read(&s, &["debug", "--option", "greeting=goodbye"])["options"], json!({"greeting": "goodbye"}));
+    s.edit(
+        "robin.toml",
+        "[option.greeting]",
+        "[option.only]\ndefault = \"\"\n[option.dirs]\ndefault = []\n[option.greeting]",
+    );
+    let changed = read(&s, &["debug", "--option", "only=a,b", "--option", "dirs=a,b"]);
+    assert_eq!(changed["options"], json!({"greeting": "hello", "only": "a,b", "dirs": ["a", "b"]}));
 }
 
 #[test]
