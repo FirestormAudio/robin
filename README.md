@@ -27,6 +27,8 @@ cargo install --path robin-build
 
 ## Getting started
 
+[examples/hello](examples/hello) has a small workspace to copy.
+
 A workspace has a `robin.toml` in its root folder that says how to build:
 
 ```toml
@@ -40,7 +42,7 @@ manifest = "auto"        # find the standard library's modules
 
 [platform.native]
 toolchain = "clang"
-flags = ["-std=c++23"]
+cxx_flags = ["-std=c++23"]
 
 [profile.dev]
 flags = ["-g"]
@@ -102,50 +104,12 @@ what failed, and then shows every error.
 
 ## Tests
 
-A test runs an executable, in the workspace's root folder. It fails if the program does not exit with 0, takes longer
-than its timeout, or leaves other processes running:
+A test runs a program, and fails if that does not exit with 0:
 
 ```toml
-[test.greet]
-run = "hello"                    # an executable of the workspace
-args = ["--check"]
-env = { LANG = "C" }
-labels = ["fast"]
-timeout = 60                     # in seconds; the default is 300
-output = "greet.txt"             # keep what it prints in .robin/out/<build>/greet.txt
-```
-
-`output` is optional. The file gets the standard output, without error messages, and is there only if the test has
-passed.
-
-If this computer cannot run the programs of a platform itself, the platform names an emulator that can. `robin test`
-puts these words before each program. The first is a program on `PATH`, or a path in the workspace if it has a slash:
-
-```toml
-[platform.arm]
-toolchain = "clang"
-flags = ["--target=arm-linux-gnueabihf", "-std=c++23"]
-emulator = ["qemu-arm", "-L", "/usr/arm-linux-gnueabihf"]
-```
-
-`run` can also name a tool, for a test that is a script. It runs without the emulator:
-
-```toml
-# robin.toml
-[tool.python]
-find = ["python3", "python"]     # the first of these on PATH
-
-[test.style]
-run = "python"
-args = ["scripts/check_style.py"]
-```
-
-`{name}` in `args` and `env` is the path of an executable or tool of that name. An executable is built first:
-
-```toml
-[test.size]
-run = "python"
-args = ["scripts/check_size.py", "{hello}"]
+# hello/robin.toml
+[test.hello]
+run = "hello"
 ```
 
 ```sh
@@ -155,139 +119,20 @@ robin test debug --label fast --junit results.xml
 robin test debug --keep-going    # if some do not build, run the others; those count as failed
 ```
 
-## Unity batches
+## What else it does
 
-`unity = 8` in a library or preset compiles its C++ sources eight at a time, in their listed order. Module units and
-sources with settings of their own under `files` are still compiled one by one.
+[The `robin.toml` format](docs/manifest.md) describes every table and setting. Among them are:
 
-## Variants
-
-A variant is a library compiled again with other flags:
-
-```toml
-[library.filters_fma]
-variant_of = "filters"
-flags = ["-mfma"]
-```
-
-It has the sources, dependencies and public settings of `filters`, and can add `flags`, `c_flags`, `cxx_flags`,
-`defines` and `optimize`. A program that lists it, or gets it through a library, is linked with it in place of `filters`
-everywhere. Other programs keep the original.
-
-The variant's settings are only for its own sources. Whoever imports a module of `filters` always gets the original's
-interface, even in a program with the variant. So use `defines` only for what is inside source files, not for anything
-that changes an exported declaration or an inline function.
-
-## Targets for some builds only
-
-A target can name the platforms, profiles and builds that have it. All others leave it out:
-
-```toml
-[library.neon_kernels]
-only = ["arm"]
-sources = ["neon/*.cpp"]
-```
-
-A test is there wherever its program is, and can have an `only` of its own. Nothing that a build has may depend on a
-target that it does not have.
-
-## Sanitizers
-
-A profile can build with Clang's sanitizers:
-
-```toml
-[profile.checked]
-sanitize = ["address", "undefined"]
-sanitize_ignore = "sanitize.txt"              # optional: what they leave out, in Clang's format
-flags = ["-g", "-fno-sanitize-recover=all"]   # stop at the first fault, so that its test fails
-```
-
-This checks your own code, and links the sanitizer's library into every program. Fetched code and the standard library's
-modules are left out, since a fault there is seldom yours. For a sanitizer that needs to see everything, as `thread` does,
-set `sanitize_all = true`. The profile's `flags` come later on the command line, so `-fno-sanitize=vptr` takes a single
-check out again.
-
-## Linking with another linker
-
-If Robin builds the C++ code of a program that Cargo or another tool links, a link list says what that has to link:
-
-```toml
-[link_list.app]
-deps = ["engine", "ui"]
-```
-
-`robin build release:app` builds these libraries and all they need, and writes `.robin/out/release/app.link.json`, with
-the archives in their order. The file changes only if one of them does. [Link lists](docs/link-lists.md) describes it and
-has an example for Cargo.
-
-## Plugins
-
-A plugin is a module that a program loads while it runs, on Linux and macOS:
-
-```toml
-[plugin.reverb]
-file = "reverb.clap"        # `reverb.so` if this is left out
-sources = ["entry.cpp"]
-deps = ["effects"]
-```
-
-On Linux, everything in it has to be compiled with `-fPIC`, for example by the platform's `flags`. A test gets its path
-from `{reverb}` in `args` or `env`.
-
-## Linking a library whole
-
-A program or plugin gets only those objects of a library that something in it calls. `link_whole` gives it every object, for
-libraries whose parts register themselves when the program starts:
-
-```toml
-[executable.synth]
-sources = ["main.cpp"]
-link_whole = ["effects"]
-```
-
-## Rust
-
-Robin runs Cargo for the Rust parts of a program. The package must be a static library:
-
-```toml
-# parser/robin.toml, beside the package's Cargo.toml
-[cargo.parser]
-package = "my-parser"                  # if it is not named like the target
-profile = "release"                    # the default
-features = ["simd"]
-system_libs = ["pthread", "dl", "m"]   # what Rust's standard library needs on Linux
-public.include_dirs = ["include"]      # its C headers
-```
-
-A library or executable lists it in `deps` like any other. Cargo decides whether there is anything to compile, and
-programs are linked again only if the library has changed. Robin's cache does not hold the results of Cargo.
-
-## Rules
-
-A workspace can define target kinds of its own in [Starlark](https://github.com/bazelbuild/starlark). A rule can
-generate sources and make libraries, executables, commands and tests. [Writing rules](docs/rules.md) describes how.
-
-## Dependencies
-
-Robin can fetch code from elsewhere, pinned by its contents:
-
-```toml
-# robin.toml
-[fetch.fmt]
-git = "https://github.com/fmtlib/fmt"
-commit = "0123456789abcdef0123456789abcdef01234567"   # a full commit ID, not a branch or tag
-manifest = "deps/fmt.toml"                            # its robin.toml, if it has none of its own
-
-[fetch.zlib]
-url = "https://example.com/zlib.tar.gz"               # a .tar, .tar.gz, .tar.xz or .zip archive
-sha256 = "..."
-```
-
-Its targets can then be used like your own, and `{fmt}` stands for its folder. Robin fetches a dependency only when a
-target you build may use it, and once for all checkouts. This needs `git` or `curl`.
-
-For a repository with submodules, set `submodules = true`. If you change files in `.robin/fetch`, Robin puts them back
-and says so.
+- [Options](docs/manifest.md#options), [presets](docs/manifest.md#presets) and settings for [some
+  builds](docs/manifest.md#settings-for-some-builds) only
+- [Commands](docs/manifest.md#commands) that generate sources, and [rules](docs/rules.md), which are target kinds of
+  your own in [Starlark](https://github.com/bazelbuild/starlark)
+- [Dependencies](docs/manifest.md#dependencies) that Robin fetches, pinned by their contents
+- [Sanitizers](docs/manifest.md#sanitizers), [unity batches](docs/manifest.md#unity-batches) and
+  [variants](docs/manifest.md#variants), which are libraries compiled again with other flags
+- [Plugins](docs/manifest.md#plugins), [Rust libraries](docs/manifest.md#rust) through Cargo, and [link
+  lists](docs/link-lists.md) for programs that another tool links
+- Tests for other processors, in an [emulator](docs/manifest.md#platforms)
 
 ## Usage
 
@@ -303,7 +148,8 @@ fails if that makes a difference. Files outside the workspace that a command nam
 `robin list` prints the builds of a workspace and the options they can be changed with. `robin why debug` says what the
 last build of `debug` did again and what had changed; `robin why debug greet` says it of one target or source.
 
-`robin build --help` lists all the options.
+`robin build --help` lists all the options. Robin exits with 0 if all went well, 1 if a build or a test failed, and 2
+for a mistake in the request or in a `robin.toml`.
 
 ### Editors
 
@@ -338,9 +184,9 @@ can delete the folder whenever no build is running.
 
 ## Compatibility
 
-Until version 1.0, a new minor version of Robin, such as 0.2, may change what a `robin.toml` or a rule means or no longer
-accept it, and a patch version does not. The [changelog](CHANGELOG.md) names every such change and what to write instead.
-A workspace can say which version it needs, so that an older Robin says so rather than misunderstand it:
+Until version 1.0, a new minor version of Robin, such as 0.2, may change what a `robin.toml` or a rule means or no
+longer accept it, and a patch version does not. The [changelog](CHANGELOG.md) names every such change and what to write
+instead. A workspace can say which version it needs, so that an older Robin says so rather than misunderstand it:
 
 ```toml
 # robin.toml
@@ -373,8 +219,8 @@ reads them would have to.
 cargo test
 ```
 
-The tests use the Clang in `/usr`. Set `ROBIN_TEST_LLVM` to use another. With `ROBIN_TEST_SMALL_STD=1` they take the small
-standard library that they use on Windows.
+The tests use the Clang in `/usr`. Set `ROBIN_TEST_LLVM` to use another. With `ROBIN_TEST_SMALL_STD=1` they take the
+small standard library that they use on Windows.
 
 ## License
 

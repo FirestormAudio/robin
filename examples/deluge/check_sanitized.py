@@ -4,15 +4,10 @@ Usage: check_sanitized.py <deluge checkout> <scratch folder> [--robin <program>]
                           [--commit <name>] [--plain-clang] [--cache <folder>] [<build> ...]
 """
 
-import argparse
-import os
-import shutil
-import subprocess
-from pathlib import Path
 from xml.etree import ElementTree
 
-from check import FAIL_WITH_PLAIN_CLANG, HERE, need
-from stage import stage
+import common
+from common import FAIL_WITH_PLAIN_CLANG, need
 
 # For each build, the tests for which a sanitizer finds something in Deluge's code. The README says what.
 COMMON = {
@@ -40,36 +35,20 @@ BUILDS = {"specs-ubsan": (863, COMMON), "specs-asan": (863, COMMON | MEMORY), "s
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("deluge", type=Path)
-    parser.add_argument("scratch", type=Path)
+    parser = common.arguments(__doc__)
     parser.add_argument("builds", nargs="*", help=f"of {', '.join(BUILDS)} (default: all)")
-    parser.add_argument("--robin", type=Path, default=HERE.parents[1] / "target/release/robin")
-    parser.add_argument("--toolchain", type=Path)
-    parser.add_argument("--commit", default="HEAD", help="the Deluge commit to build")
-    parser.add_argument("--plain-clang", action="store_true", help="for a Clang with the bug that the README describes")
-    parser.add_argument("--cache", type=Path, help="keep Robin's cache in this folder")
+    common.add_host_arguments(parser)
     options = parser.parse_args()
     builds = options.builds or list(BUILDS)
     need(set(builds) <= set(BUILDS), f"the builds are {', '.join(BUILDS)}")
-    scratch = options.scratch.resolve() / "robin-deluge-sanitized"
-    shutil.rmtree(scratch, ignore_errors=True)
-    root = scratch / "checkout"
-    stage(options.deluge.resolve(), root, options.toolchain, options.commit, options.plain_clang)
-    environment = {
-        **os.environ,
-        "ROBIN_CACHE": str((options.cache or scratch / "cache").resolve()),
-        # GCC's std::stable_sort gives back its memory in another way than it got it.
-        "ASAN_OPTIONS": "alloc_dealloc_mismatch=0",
-    }
+    # GCC's std::stable_sort gives back its memory in another way than it got it.
+    space = common.Workspace(options, "sanitized", {"ASAN_OPTIONS": "alloc_dealloc_mismatch=0"})
 
     def robin(*args):
-        command = [str(options.robin.resolve()), *args, "-C", str(root)]
-        output = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
-        return subprocess.run(command, env=environment, text=True, errors="replace", **output)
+        return space.robin(*args, apart=False)
 
     for build in builds:
-        results = scratch / f"{build}.xml"
+        results = space.scratch / f"{build}.xml"
         done = robin("test", build, "--junit", str(results))
         need(results.exists(), f"robin test {build}:\n{done.stdout[-8000:]}")
         cases = list(ElementTree.parse(results).getroot().iter("testcase"))

@@ -10,7 +10,7 @@ on:
       container:
         type: string
       toolchain:
-        description: The archive with Deluge's toolchain
+        description: The end of the name of the archive with Deluge's toolchain
         type: string
         required: true
       builds:
@@ -47,11 +47,13 @@ jobs:
           brew install llvm
           echo "ROBIN_TEST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
           echo "DELUGE_HOST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: Read which Deluge to build
+        run: grep = examples/deluge/versions.env >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
         with:
           repository: SynthstromAudible/DelugeFirmware
-          ref: ac62ec254ac142576874add4b74398eda6f350ce
+          ref: ${{ env.DELUGE_COMMIT }}
           path: target/deluge
       - name: Install clang (Ubuntu)
         if: startsWith(inputs.container, 'ubuntu')
@@ -84,8 +86,8 @@ jobs:
         if: ${{ !cancelled() && env.DBT && runner.os == 'Linux' }}
         run: |
           deluge="$PWD/target/deluge"
-          mkdir -p "$deluge/toolchain/v30"
-          ln -s "$DBT" "$deluge/toolchain/v30/linux-x86_64"
+          mkdir -p "$deluge/toolchain/v$DELUGE_TOOLCHAIN"
+          ln -s "$DBT" "$deluge/toolchain/v$DELUGE_TOOLCHAIN/linux-x86_64"
           export DBT_TOOLCHAIN_PATH="$deluge" DELUGE_FW_ROOT="$deluge"
           cd "$deluge"
           cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
@@ -101,7 +103,7 @@ jobs:
           python=$(command -v python3 || command -v python)
           robin=target/release/robin
           if [ "$RUNNER_OS" = Windows ]; then robin=$robin.exe; fi
-          "$python" examples/deluge-base/check.py target/deluge target --robin "$PWD/$robin" --toolchain "$DBT" \
+          "$python" examples/deluge/check_base.py target/deluge target --robin "$PWD/$robin" --toolchain "$DBT" \
             ${{ runner.os != 'Linux' && '--no-cmake' || '' }} --builds $BUILDS
       # Only where flags are not compared, since that needs every command to run.
       - name: Get the last run's cache
@@ -117,7 +119,7 @@ jobs:
           ROBIN_CACHE_SIZE: 5G # GitHub keeps 10 GB for the whole repository
         run: |
           cargo build --release
-          python3 examples/deluge-specs/check.py target/deluge target --toolchain "$DBT" --plain-clang \
+          python3 examples/deluge/check_specs.py target/deluge target --toolchain "$DBT" --plain-clang \
             ${{ runner.os == 'Linux' && '--flags-only' || '--no-cmake --cache target/robin-cache' }}
       - name: Keep the cache
         if: ${{ !cancelled() && inputs.deluge && runner.os == 'macOS' }} # what was built is right even if a test fails

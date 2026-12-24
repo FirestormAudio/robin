@@ -9,9 +9,9 @@ deps = ["engine", "ui"]
 link_whole = ["plugins"]
 ```
 
-`robin build <build>:app` builds the libraries and all they need, and writes `.robin/out/<build>/app.link.json`. It writes
-that file only if its contents change, which they do whenever an archive changes. A tool that goes by the file's time
-does nothing after a build that changed nothing.
+`robin build <build>:app` builds the libraries and all they need, and writes `.robin/out/<build>/app.link.json`. It
+writes that file only if its contents change, which they do whenever an archive changes. A tool that goes by the file's
+time does nothing after a build that changed nothing.
 
 The files that the list names never change. A build that fails, or another one at the same time, leaves the list and all
 it names as they were. Robin removes such files once no build has used them for two weeks.

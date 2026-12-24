@@ -11,8 +11,8 @@ which say what. The root's can have targets too.
 - A setting or a name that Robin does not know is an error, and so is one that would have no effect.
 
 Tables are written as in `[library.engine]`, where `engine` is the name. The names of libraries, executables, plugins,
-link lists, Cargo targets and commands have to be unique in the workspace. So do those of platforms, profiles, builds and
-options.
+link lists, Cargo targets and commands have to be unique in the workspace. So do those of platforms, profiles, builds
+and options.
 
 ## The root
 
@@ -100,8 +100,24 @@ How to compile:
 | `sanitize_ignore` | A file that says what they leave out, in Clang's format |
 | `sanitize_all` | `true` if they are also to check fetched code and the standard library |
 
-A profile with none of `speed`, `size` and `debug` does not optimize. One that has any of them needs each that its targets
-ask for, and `speed` for those that ask for none. It can be empty: `speed = []`.
+A profile with none of `speed`, `size` and `debug` does not optimize. One that has any of them needs each that its
+targets ask for, and `speed` for those that ask for none. It can be empty: `speed = []`.
+
+## Sanitizers
+
+A profile can build with Clang's sanitizers:
+
+```toml
+[profile.checked]
+sanitize = ["address", "undefined"]
+sanitize_ignore = "sanitize.txt"              # optional: what they leave out, in Clang's format
+flags = ["-g", "-fno-sanitize-recover=all"]   # stop at the first fault, so that its test fails
+```
+
+This checks your own code, and links the sanitizer's library into every program. Fetched code and the standard library's
+modules are left out, since a fault there is seldom yours. For a sanitizer that needs to see everything, as `thread`
+does, set `sanitize_all = true`. The profile's `flags` come later on the command line, so `-fno-sanitize=vptr` takes a
+single check out again.
 
 ## Builds
 
@@ -175,6 +191,18 @@ find = ["python3", "python"]
 
 Code that Robin fetches, either a commit of a Git repository or an archive:
 
+```toml
+# robin.toml
+[fetch.fmt]
+git = "https://github.com/fmtlib/fmt"
+commit = "0123456789abcdef0123456789abcdef01234567"   # a full commit ID, not a branch or tag
+manifest = "deps/fmt.toml"                            # its robin.toml, if it has none of its own
+
+[fetch.zlib]
+url = "https://example.com/zlib.tar.gz"               # a .tar, .tar.gz, .tar.xz or .zip archive
+sha256 = "..."
+```
+
 | Field | Meaning |
 |---|---|
 | `git` | The repository's address |
@@ -186,6 +214,9 @@ Code that Robin fetches, either a commit of a Git repository or an archive:
 
 `git` needs `commit`, and `url` needs `sha256`. The targets of a dependency can be used like the workspace's own, and
 `{name}` stands for its folder. Its tests are left out, and it cannot use rules.
+
+Robin fetches a dependency only when a target you build may use it, and once for all checkouts. This needs `git` or
+`curl`. If you change files in `.robin/fetch`, Robin puts them back and says so.
 
 ## Commands
 
@@ -209,9 +240,9 @@ include_dirs = ["{tables}"]
 | `outputs` | The files that it writes, all of them in the folder `{out}` |
 | `depfile` | One in `{out}` that lists more files it has read, as `clang -MD` writes it |
 
-`{tables}` stands for the folder of its outputs, so `"{tables}/tables.cpp"` can be one of a target's `sources`. A command
-runs again when an input, a file that `run` names, a tool or its arguments change. What it says is shown, and it fails if
-it does not exit with 0. `robin build --check-inputs` finds inputs that are missing here.
+`{tables}` stands for the folder of its outputs, so `"{tables}/tables.cpp"` can be one of a target's `sources`. A
+command runs again when an input, a file that `run` names, a tool or its arguments change. What it says is shown, and it
+fails if it does not exit with 0. `robin build --check-inputs` finds inputs that are missing here.
 
 ## Targets
 
@@ -223,8 +254,8 @@ it does not exit with 0. `robin build --check-inputs` finds inputs that are miss
 | `[cargo.x]` | `libx.a`, built by Cargo from the package in the same folder |
 | `[link_list.x]` | `x.link.json`, which tells [another linker](link-lists.md) what to link |
 
-Lists add up: a target has those of its presets, then its own, then those of its `when` blocks that apply. Of settings with
-a single value, the last one counts.
+Lists add up: a target has those of its presets, then its own, then those of its `when` blocks that apply. Of settings
+with a single value, the last one counts.
 
 | Setting | For | Also in | Meaning |
 |---|---|---|---|
@@ -258,10 +289,64 @@ a single value, the last one counts.
 | `target` | cargo targets | presets, `when` | What to compile for, by Rust's name of it |
 
 Sources can be C++ (`.cpp`, `.cc`, `.cxx`, `.c++`, and `.cppm`, `.ccm`, `.cxxm`), C (`.c`) and assembly (`.s`, and `.S`
-for the preprocessor). Whether a C++ source is a module, and what it imports, Robin finds out itself. A source can import
-the modules of its own target, of the libraries that the target lists, and of those that these pass on.
+for the preprocessor). Whether a C++ source is a module, and what it imports, Robin finds out itself. A source can
+import the modules of its own target, of the libraries that the target lists, and of those that these pass on.
 
 `link_whole` lists the library by itself; it need not be in `deps` too unless the sources use it.
+
+## Unity batches
+
+`unity = 8` in a library or preset compiles its C++ sources eight at a time, in their listed order. Module units and
+sources with settings of their own under `files` are still compiled one by one.
+
+## Variants
+
+A variant is a library compiled again with other flags:
+
+```toml
+[library.filters_fma]
+variant_of = "filters"
+flags = ["-mfma"]
+```
+
+It has the sources, dependencies and public settings of `filters`, and can add `flags`, `c_flags`, `cxx_flags`,
+`defines` and `optimize`. A program that lists it, or gets it through a library, is linked with it in place of `filters`
+everywhere. Other programs keep the original.
+
+The variant's settings are only for its own sources. Whoever imports a module of `filters` always gets the original's
+interface, even in a program with the variant. So use `defines` only for what is inside source files, not for anything
+that changes an exported declaration or an inline function.
+
+## Plugins
+
+A plugin is a module that a program loads while it runs, on Linux and macOS:
+
+```toml
+[plugin.reverb]
+file = "reverb.clap"        # `reverb.so` if this is left out
+sources = ["entry.cpp"]
+deps = ["effects"]
+```
+
+On Linux, everything in it has to be compiled with `-fPIC`, for example by the platform's `flags`. A test gets its path
+from `{reverb}` in `args` or `env`.
+
+## Rust
+
+Robin runs Cargo for the Rust parts of a program. The package must be a static library:
+
+```toml
+# parser/robin.toml, beside the package's Cargo.toml
+[cargo.parser]
+package = "my-parser"                  # if it is not named like the target
+profile = "release"                    # the default
+features = ["simd"]
+system_libs = ["pthread", "dl", "m"]   # what Rust's standard library needs on Linux
+public.include_dirs = ["include"]      # its C headers
+```
+
+A library or executable lists it in `deps` like any other. Cargo decides whether there is anything to compile, and
+programs are linked again only if the library has changed. Robin's cache does not hold the results of Cargo.
 
 ## Settings of single sources
 
@@ -296,8 +381,8 @@ be inside others.
 
 ## Tests
 
-`[test.<name>]` runs a program in the root of the workspace. It has passed if that exits with 0 in time and leaves no other
-processes running.
+`[test.<name>]` runs a program in the root of the workspace. It has passed if that exits with 0 in time and leaves no
+other processes running.
 
 | Field | Meaning |
 |---|---|
@@ -307,7 +392,38 @@ processes running.
 | `labels` | Names for `--label` and `--exclude-label` |
 | `only` | The platforms, profiles and builds that have it, of those that have its program |
 | `timeout` | How many seconds it may take. The default is 300 |
-| `output` | A file in `.robin/out/<build>` that gets what it prints, if it passes |
+| `output` | A file in `.robin/out/<build>` that gets what it prints, if it passes, without its error messages |
+
+If this computer cannot run the programs of a platform itself, the platform names an emulator that can. `robin test`
+puts these words before each program. The first is a program on `PATH`, or a path in the workspace if it has a slash:
+
+```toml
+[platform.arm]
+toolchain = "clang"
+flags = ["--target=arm-linux-gnueabihf"]
+cxx_flags = ["-std=c++23"]
+emulator = ["qemu-arm", "-L", "/usr/arm-linux-gnueabihf"]
+```
+
+`run` can also name a tool, for a test that is a script. It runs without the emulator:
+
+```toml
+# robin.toml
+[tool.python]
+find = ["python3", "python"]     # the first of these on PATH
+
+[test.style]
+run = "python"
+args = ["scripts/check_style.py"]
+```
+
+`{name}` in `args` and `env` is the path of an executable or tool of that name. An executable is built first:
+
+```toml
+[test.size]
+run = "python"
+args = ["scripts/check_size.py", "{hello}"]
+```
 
 ## Names in braces
 
