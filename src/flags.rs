@@ -47,8 +47,9 @@ pub fn includes_file(flag: &str) -> bool {
     joined || is("--include") || is("--imacros")
 }
 
-/// Flags of compilers and linkers that name a file to write, without their dashes.
-const WRITES: [&str; 14] = [
+/// Flags of compilers and linkers that name a file to write, without their dashes. It comes after a `=` or as the next
+/// argument.
+const WRITES: [&str; 10] = [
     "o",
     "Map",
     "map",
@@ -59,11 +60,10 @@ const WRITES: [&str; 14] = [
     "out-implib",
     "reproduce",
     "serialize-diagnostics",
-    "ftime-trace",
-    "time-trace",
-    "time-trace-file",
-    "thinlto-index-only",
 ];
+/// Those that only take one after a `=`.
+const MAY_WRITE: [&str; 5] =
+    ["ftime-trace", "time-trace", "time-trace-file", "thinlto-index-only", "print-archive-stats"];
 
 /// The arguments in `args`, with those that a `-Wl,` or an `-Xlinker` passes on by themselves.
 pub fn parts(args: &[String]) -> Vec<&str> {
@@ -85,8 +85,11 @@ pub fn may_read(args: &[String]) -> Vec<&str> {
         // `-DX=file` is only text, and `-Wx=y` takes no files.
         let is_text = ["-D", "-U", "-W", "-fmodule-file=", "-fmodule-output="].iter().any(|f| part.starts_with(f));
         let (flag, value) = part.split_once('=').map_or((part, None), |(flag, value)| (flag, Some(value)));
-        if part.starts_with('-') && WRITES.contains(&flag.trim_start_matches('-')) {
+        let name = part.starts_with('-').then(|| flag.trim_start_matches('-'));
+        if name.is_some_and(|name| WRITES.contains(&name)) {
             writes = value.is_none();
+        } else if name.is_some_and(|name| MAY_WRITE.contains(&name)) {
+            // It has all it wants.
         } else if !is_value && !is_text {
             found.push(part);
         }
@@ -100,4 +103,21 @@ pub fn refuse_indirect(flag: &str) -> Result<()> {
         fail!("the flag `{flag}` takes more flags from a file; list them in robin.toml instead");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_flag_writes_is_not_read_but_the_next_is() {
+        let read = |args: &[&str]| -> Vec<String> {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            may_read(&args).into_iter().map(String::from).collect()
+        };
+        assert_eq!(read(&["-ftime-trace", "-fprofile-use=a"]), ["-fprofile-use=a"]);
+        assert_eq!(read(&["-ftime-trace=x", "-Wl,--time-trace,-Ta"]), ["-Ta"]);
+        assert_eq!(read(&["-Wl,-Map,x,b.ld", "-o", "y", "-MF", "z"]), ["b.ld"]);
+        assert_eq!(read(&["-Wl,-Map=x", "-Wl,--thinlto-index-only", "c.o"]), ["c.o"]);
+    }
 }

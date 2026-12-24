@@ -67,7 +67,7 @@ impl Commands<'_> {
                 tools.insert(tool, find_tool(tool, &spec.find)?);
             }
         }
-        let mut key = Key::new("command 3");
+        let mut key = Key::new("command 4");
         key.add(name);
         key.add(args.len());
         args.iter().for_each(|a| key.add(a));
@@ -86,19 +86,14 @@ impl Commands<'_> {
         }
         // A script, for one, may be named only there.
         for name in &runner.ws.fetches {
-            let folder = layout::fetch(name);
-            if args.iter().any(|a| a.split(&folder).skip(1).any(|rest| rest.is_empty() || rest.starts_with('/'))) {
-                // It may read any file of the dependency.
+            // It may read any file of the dependency. One whose name starts the same does no harm.
+            if args.iter().any(|a| a.contains(&layout::fetch(name))) {
                 key.add(runner.files.hash(&format!("{}/{name}", layout::FETCHED))?);
             }
         }
         let base = key.finish();
-        let mut named = runner.flag_files(&args);
+        let mut named = runner.named_files(args.iter().map(|arg| arg.as_str()));
         named.retain(|file| !inputs.iter().any(|(path, _)| path == file));
-        // Those that it is known to change itself are no reason to run it again.
-        let updates = Hash::of(&[b"updates", base.to_string().as_bytes()]);
-        let own: Vec<String> = runner.cache.get(Kind::Actions, updates).unwrap_or_default();
-        named.retain(|file| !own.contains(file));
         let key = runner.with_files(base, &named)?;
 
         if let Some(e) = runner.failed_commands.lock().unwrap().get(&key) {
@@ -107,35 +102,32 @@ impl Commands<'_> {
         let what = format!("command {name}");
         let known = || runner.recorded(key, &what);
         let run = || {
-            let mut tries = 0;
-            let (record, peak) = loop {
-                match self.generate(name, &args, &tools)? {
-                    Some(done) => break done,
-                    None if tries == 5 => fail!("the files it reads keep changing; build again"),
-                    None => tries += 1,
+            let make = || -> Result<(Generated, u64)> {
+                for _ in 0..6 {
+                    if let Some(done) = self.generate(name, &args, &tools)? {
+                        return Ok(done);
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
                 }
-                std::thread::sleep(Duration::from_millis(30));
+                fail!("the files it reads keep changing; build again")
             };
-            runner.check_unchanged(inputs.iter().map(|(path, _)| path))?;
-            let changed = |files: &[String]| -> Vec<String> {
-                files.iter().filter(|file| !runner.files.unchanged(file)).cloned().collect()
+            let (mut record, mut peak) = make()?;
+            // Whether any of the files that `run` names is another one now.
+            let changed = || -> Result<bool> {
+                let changed: Vec<&String> = named.iter().filter(|file| !runner.files.unchanged(file)).collect();
+                changed.iter().for_each(|file| runner.files.forget(file));
+                changed.iter().try_for_each(|file| runner.files.hash(file).map(drop))?;
+                Ok(!changed.is_empty())
             };
             let mut key = key;
-            let suspects = changed(&named);
-            if !suspects.is_empty() {
-                // Either someone edits them, or the command itself, which then does it again.
-                suspects.iter().for_each(|file| runner.files.forget(file));
-                suspects.iter().try_for_each(|file| runner.files.hash(file).map(drop))?;
-                let again = self.generate(name, &args, &tools)?;
-                if again.is_none() || changed(&suspects).len() < suspects.len() {
-                    fail!("{} changed during the build; build again", suspects.join(", "));
-                }
-                let kept: Vec<String> = named.iter().filter(|file| !suspects.contains(file)).cloned().collect();
-                runner.check_unchanged(kept.iter())?;
-                let all: Vec<&String> = own.iter().chain(&suspects).collect();
-                runner.cache.put(Kind::Actions, updates, &all)?;
-                key = runner.with_files(base, &kept)?;
+            if changed()? {
+                // Either someone has edited it, or the command changes it itself, and then does so again. The result
+                // belongs to what is there afterwards, or it would never be up to date.
+                (record, peak) = make()?;
+                changed()?;
+                key = runner.with_files(base, &named)?;
             }
+            runner.check_unchanged(inputs.iter().map(|(path, _)| path))?;
             runner.show(key, &what, &record.said);
             runner.record(key, record.clone())?;
             let context = graph::context(self.toolchain.id, &[]);

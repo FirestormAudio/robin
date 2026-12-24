@@ -143,3 +143,81 @@ fn check_inputs_hides_the_workspace_around() {
     s.build(&["debug"]);
     assert_eq!(s.try_build(&["debug", "--check-inputs"]).status.code(), Some(1));
 }
+
+/// It is a program's own business what its arguments mean.
+#[test]
+fn a_file_that_run_names_in_any_way_counts() {
+    for how in ["\"--map\", \"keys.txt\"", "\"-o\", \"keys.txt\"", "\"--map=keys.txt\"", "\"-Dkeys=keys.txt\""] {
+        let s = space("");
+        s.edit("robin.toml", "\"{out}\"]\noutputs", &format!("\"{{out}}\", {how}]\noutputs"));
+        s.put("keys.txt", "1");
+        assert!(runs(&s) && !runs(&s), "{how}");
+        s.put("keys.txt", "2");
+        assert!(runs(&s), "{how}");
+    }
+}
+
+#[test]
+fn an_edit_to_a_file_that_the_command_updates_counts() {
+    let s = space("");
+    s.edit("robin.toml", "\"{out}\"]\noutputs", "\"{out}\", \"version.txt\"]\noutputs");
+    let lines = [
+        "import sys",
+        "version, count = open('version.txt').read().split()",
+        "open('version.txt', 'w').write(version + ' ' + str(int(count) + 1))",
+        "open(sys.argv[1] + '/gen.h', 'w').write('#define N ' + version + '\\n')",
+    ];
+    s.put("gen.py", &(lines.join("\n") + "\n"));
+    s.put("version.txt", "1 0");
+    assert!(runs(&s));
+    assert!(!runs(&s));
+    s.put("version.txt", "2 7");
+    assert!(runs(&s));
+    assert!(!runs(&s));
+    assert!(s.read("version.txt").starts_with("2 "));
+    let made = common::files(&s.root.join(".robin/gen")).into_iter().filter(|f| f.ends_with("gen.h"));
+    assert!(made.into_iter().any(|f| std::fs::read_to_string(f).unwrap() == "#define N 2\n"));
+    s.build(&["debug", "--check-inputs"]);
+}
+
+/// Whatever comes after its name in the argument.
+#[test]
+fn a_new_pin_of_a_dependency_counts() {
+    let s = space("inputs = [\"gen.py\", \"extra.txt\"]\n");
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command.args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-C"]).arg(s.root.join("dep"));
+        let out = command.args(args).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let commit = |text: &str| {
+        s.put("dep/a.txt", text);
+        git(&["add", "."]);
+        git(&["commit", "-qm", text]);
+        git(&["rev-parse", "HEAD"])
+    };
+    s.put("dep/a.txt", "");
+    git(&["init", "-q"]);
+    s.put("deps/dep.toml", "");
+    s.edit("robin.toml", "\"{out}\"]\noutputs", "\"{out}\", \"x '{dep}'; y\"]\noutputs");
+    let text = s.read("robin.toml");
+    let pin = |commit: String| {
+        let fetch = format!("\n[fetch.dep]\ngit = \"dep\"\ncommit = \"{commit}\"\nmanifest = \"deps/dep.toml\"\n");
+        s.put("robin.toml", &(text.clone() + &fetch));
+    };
+    pin(commit("one"));
+    assert!(runs(&s) && !runs(&s));
+    pin(commit("two"));
+    assert!(runs(&s));
+}
+
+#[test]
+fn keep_going_links_nothing_without_a_librarys_flags() {
+    let s = space("");
+    s.edit("gen.py", "o = sys.argv[1]\n", "sys.exit(1)\n");
+    s.put("list/robin.toml", "[library.bare]\nlink_flags = [\"-L{gen}\"]\n[link_list.all]\ndeps = [\"bare\"]\n");
+    let out = s.try_build(&["debug:all", "-k"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(!s.root.join(".robin/out/debug/all.link.json").exists());
+}

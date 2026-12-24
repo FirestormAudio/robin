@@ -390,8 +390,11 @@ impl<'a> Planner<'a> {
                     if library.kind == Kind::LinkList { Action::List } else { Action::Link }
                 }
             };
+            // A library without objects has no node to say so.
+            let broken = library.kind.is_linked() && self.resolved.linked(&library.name).iter().any(|l| l.broken);
             archives.insert(&library.name, nodes.len());
-            nodes.push(target(action, &library.name, deps));
+            let node = target(action, &library.name, deps);
+            nodes.push(Node { broken: node.broken || broken, ..node });
         }
         Ok(nodes)
     }

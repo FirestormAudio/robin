@@ -428,9 +428,13 @@ impl Runner<'_> {
         Ok(folders)
     }
 
-    /// The files that `args` name outside of what clang lists in a depfile, such as a profile to optimise by. This
-    /// goes by which files exist, since clang has too many flags to know them all; one too many does no harm.
+    /// The files that `args`, which are for a compiler or a linker, have it read.
     fn flag_files(&self, args: &[String]) -> Vec<String> {
+        self.named_files(flags::may_read(args))
+    }
+
+    /// The files that `parts` name.
+    fn named_files<'p>(&self, parts: impl IntoIterator<Item = &'p str>) -> Vec<String> {
         let find = |part: &str| -> Option<String> {
             // `-fflag=file` and `-fflag=list=file`, `-Tfile`, `@file`, or the file alone after its flag.
             let ends = part.match_indices('=').map(|(at, _)| &part[at + 1..]);
@@ -447,7 +451,7 @@ impl Runner<'_> {
             Some(file) => file.clone(),
             None => known.entry(part.into()).or_insert(find(part)).clone(),
         };
-        flags::may_read(args).into_iter().filter_map(file).collect()
+        parts.into_iter().filter_map(file).collect()
     }
 
     /// `key`, with the contents of the files that `args` name.
