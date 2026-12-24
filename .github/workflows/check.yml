@@ -1,4 +1,4 @@
-# The steps that ci.yml and full.yml run on each system.
+# The steps that ci.yml and full.yml run on each system, in jobs side by side.
 name: Check
 
 on:
@@ -9,25 +9,24 @@ on:
         required: true
       container:
         type: string
-      toolchain:
-        description: The end of the name of the archive with Deluge's toolchain
+      jobs:
+        description: A list of what to run, each by a job of its own
         type: string
         required: true
-      builds:
-        description: The builds of Deluge's base libraries
-        type: string
-      deluge:
-        description: Run Deluge's host tests, and not Robin's own
-        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   check:
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(inputs.jobs) }}
+    name: ${{ matrix.run }}
     runs-on: ${{ inputs.runner }}
     container: ${{ inputs.container }}
-    timeout-minutes: 60
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -35,95 +34,27 @@ jobs:
       - name: Install git
         if: startsWith(inputs.container, 'ubuntu')
         run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates git
-      - name: Install clang (Arch)
-        if: startsWith(inputs.container, 'archlinux')
-        run: |
-          pacman -Syu --noconfirm --needed base-devel clang cmake git lld llvm ninja openssl python rustup
-          git config --global --add safe.directory '*'
-          echo ROBIN_TEST_LLVM=/usr >> "$GITHUB_ENV"
-      - name: Install clang (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install llvm
-          echo "ROBIN_TEST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
-          echo "DELUGE_HOST_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
-      - name: Read which Deluge to build
-        run: grep = examples/deluge/versions.env >> "$GITHUB_ENV"
-      - uses: actions/checkout@v5
-        with:
-          repository: SynthstromAudible/DelugeFirmware
-          ref: ${{ env.DELUGE_COMMIT }}
-          path: target/deluge
-      - name: Install clang (Ubuntu)
-        if: startsWith(inputs.container, 'ubuntu')
-        run: |
-          .github/ubuntu.sh
-          echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
-          echo ROBIN_TEST_LLVM=/usr/lib/llvm-23 >> "$GITHUB_ENV"
-          echo DELUGE_HOST_LLVM=/usr/lib/llvm-23 >> "$GITHUB_ENV"
-      - name: Get Deluge's toolchain
+      - name: Install Clang
+        run: .github/llvm.sh
+      - run: git config --global --add safe.directory '*'
+        if: inputs.container
+      - name: ${{ matrix.run }}
         env:
-          ARCHIVE: ${{ inputs.toolchain }}
-        run: .github/deluge-toolchain.sh "$ARCHIVE"
-      - run: cargo fmt --check
-        if: ${{ !inputs.deluge }}
-      - run: cargo clippy --all-targets -- -D warnings
-        if: ${{ !inputs.deluge }}
-      - run: cargo test --no-fail-fast
-        if: ${{ !inputs.deluge }}
-        timeout-minutes: 35 # a Mac needs about 20
-      - name: Robin's tests with the small standard library
-        if: ${{ !cancelled() && !inputs.deluge && startsWith(inputs.container, 'ubuntu') }}
-        run: cargo test --no-fail-fast
-        env:
-          ROBIN_TEST_SMALL_STD: 1
-      - name: A build with nothing to do
-        if: ${{ !cancelled() && env.DBT && !inputs.deluge }} # also after a failed test
-        run: cargo test --release --test noop -- --ignored --nocapture
-      # The examples compare their flags with those of CMake's build, which only has to be configured for that.
-      - name: Configure Deluge's own build
-        if: ${{ !cancelled() && env.DBT && runner.os == 'Linux' }}
+          RUN: ${{ matrix.run }}
         run: |
-          deluge="$PWD/target/deluge"
-          mkdir -p "$deluge/toolchain/v$DELUGE_TOOLCHAIN"
-          ln -s "$DBT" "$deluge/toolchain/v$DELUGE_TOOLCHAIN/linux-x86_64"
-          export DBT_TOOLCHAIN_PATH="$deluge" DELUGE_FW_ROOT="$deluge"
-          cd "$deluge"
-          cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DCMAKE_TOOLCHAIN_FILE="$deluge/scripts/cmake/CMakeToolchainDelugeClang.cmake"
-          cmake -S tests/trees/host -B build/test-host -G "Ninja Multi-Config" \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-      - name: Deluge's base libraries
-        if: ${{ !cancelled() && env.DBT && !inputs.deluge }} # also after a failed test
-        env:
-          BUILDS: ${{ inputs.builds }}
-        run: |
-          cargo build --release
-          python=$(command -v python3 || command -v python)
-          robin=target/release/robin
-          if [ "$RUNNER_OS" = Windows ]; then robin=$robin.exe; fi
-          "$python" examples/deluge/check_base.py target/deluge target --robin "$PWD/$robin" --toolchain "$DBT" \
-            ${{ runner.os != 'Linux' && '--no-cmake' || '' }} --builds $BUILDS
-      # Only where flags are not compared, since that needs every command to run.
-      - name: Get the last run's cache
-        if: inputs.deluge && runner.os == 'macOS'
-        uses: actions/cache/restore@v4
-        with:
-          path: target/robin-cache
-          key: robin-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: robin-${{ runner.os }}-
-      - name: Deluge's host tests
-        if: inputs.deluge
-        env:
-          ROBIN_CACHE_SIZE: 5G # GitHub keeps 10 GB for the whole repository
-        run: |
-          cargo build --release
-          python3 examples/deluge/check_specs.py target/deluge target --toolchain "$DBT" --plain-clang \
-            ${{ runner.os == 'Linux' && '--flags-only' || '--no-cmake --cache target/robin-cache' }}
-      - name: Keep the cache
-        if: ${{ !cancelled() && inputs.deluge && runner.os == 'macOS' }} # what was built is right even if a test fails
-        uses: actions/cache/save@v4
-        with:
-          path: target/robin-cache
-          key: robin-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          case "$RUN" in
+            lint)
+              cargo fmt --check
+              cargo clippy --all-targets -- -D warnings ;;
+            "a build with nothing to do")
+              cargo test --release --test noop -- --ignored --nocapture ;;
+            "small standard library")
+              ROBIN_TEST_SMALL_STD=1 cargo test --no-fail-fast ;;
+            "tests "*)
+              read -r _ part _ parts <<< "$RUN" # as in: tests 1 of 3
+              .github/tests.sh "$part" "$parts" ;;
+            *)
+              echo "there is no job '$RUN'"
+              exit 1 ;;
+          esac

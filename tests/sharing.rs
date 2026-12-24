@@ -284,6 +284,27 @@ fn checkouts_with_toolchains_of_their_own_share() {
     assert_eq!(first.2, second.2);
 }
 
+/// Windows' object files have room for the time.
+#[test]
+fn objects_for_windows_do_not_say_when_they_were_made() {
+    let build = || {
+        let s = Space::empty();
+        s.put(
+            "robin.toml",
+            "[toolchain.t]\nroot = [\"$ROBIN_TEST_LLVM\", \"/usr\"]\n\n[platform.windows]\ntoolchain = \"t\"\nflags = [\"--target=thumbv7-pc-windows-msvc\", \"-Werror\"]\n\n[profile.dev]\n\n[build.debug]\nplatform = \"windows\"\nprofile = \"dev\"\n\n[library.a]\nsources = [\"a.cpp\", \"b.c\", \"c.S\", \"d.s\"]\n",
+        );
+        s.put("a.cpp", "int a() { return 1; }\n");
+        s.put("b.c", "int b(void) { return 1; }\n");
+        s.put("c.S", ".globl c\nc: nop\n");
+        s.put("d.s", ".globl d\nd: nop\n");
+        s.build(&["debug"]);
+        s.outputs()
+    };
+    let first = build();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(first == build(), "the bytes differ");
+}
+
 /// The first folder whose variable is set counts, for `root` and for each of the `links`.
 #[test]
 fn a_toolchain_can_be_found_from_a_folder_that_a_variable_names() {
