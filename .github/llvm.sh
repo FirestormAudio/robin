@@ -2,15 +2,15 @@
 # Installs Clang where the runner has none that is new enough, and names it in ROBIN_TEST_LLVM for the job's later steps.
 set -euo pipefail
 if [ "$RUNNER_OS" = Windows ]; then
-  version=23.1.7
-  hash=525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322
-  name=clang+llvm-$version-x86_64-pc-windows-msvc
+  # Arm's, whose default target is not Microsoft's. LLVM's own is, and Robin does not build for that.
+  version=23.1.0
+  hash=f1aec4fd8ae5c74186c00f620a8c1eea9d03d4d51db2eba5bcd4e707b4c19fe7
+  name=ATfE-$version-Windows-x86_64
   mkdir -p target/llvm && cd target/llvm
-  curl -fsSL --retry 3 -o llvm.tar.zst "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/${name/+/%2B}.tar.zst"
-  echo "$hash *llvm.tar.zst" | sha256sum -c -
-  # Not its many libraries, which are for writing compilers.
-  zstd -dc --long=30 llvm.tar.zst | tar -x --strip-components 1 "$name/bin" "$name/lib/clang"
-  rm llvm.tar.zst
+  curl -fsSL --retry 3 -O "https://github.com/arm/arm-toolchain/releases/download/release-$version-ATfE/$name.zip"
+  echo "$hash *$name.zip" | sha256sum -c -
+  7z x -bso0 -bsp0 "$name.zip" -xr'!clang-runtimes' -xr'!docs'
+  if [ -d "$name" ]; then cd "$name"; fi
   llvm=$(cygpath -m "$PWD")
 elif [ "$RUNNER_OS" = macOS ]; then
   brew install llvm lld
