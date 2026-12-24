@@ -113,6 +113,8 @@ fn mistakes_are_named() {
 fn lists_builds_and_options() {
     let s = Space::small();
     s.edit("robin.toml", "profile = \"opt\"", "profile = \"opt\"\noptions = { greeting = \"goodbye\" }");
+    s.edit("robin.toml", "[option.greeting]", "[option.only]\ndefault = \"\"\n[option.name]\ndefault = \"x y\"\n[option.dirs]\ndefault = [\"a\", \"b\"]\n[option.greeting]");
+    s.edit("robin.toml", "greeting = \"goodbye\" }", "greeting = \"goodbye\", dirs = [\"c\", \"d\"] }");
     // It reads no more than the root's robin.toml.
     s.put("broken/robin.toml", "nonsense = 1\n");
     let out = robin(&s, &["list"]);
@@ -120,10 +122,13 @@ fn lists_builds_and_options() {
     let wanted = "\
 Builds
   debug     platform host, profile dev
-  release   platform host, profile opt, greeting=goodbye
+  release   platform host, profile opt, dirs=c;d, greeting=goodbye
 
 Options
+  dirs      a list (default: a;b)
   greeting  hello (default), goodbye
+  name      any text (default: x y)
+  only      any text
 ";
     assert_eq!(String::from_utf8(out.stdout).unwrap(), wanted);
 }

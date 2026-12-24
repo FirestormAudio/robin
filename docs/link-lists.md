@@ -23,7 +23,7 @@ it names as they were. Robin removes such files once no build has used them for 
 | `version` | `1`. It changes only if programs that read the file would have to change. New keys may appear without that, so ignore those you do not know |
 | `name`, `build` | The names of the target and the build |
 | `platform`, `profile` | Those of the build |
-| `options` | The value of every option |
+| `options` | The value of every option: a text, or a list of texts |
 | `compiler` | The path of `clang++`, relative to the workspace or absolute. `llvm-ar` is beside it |
 | `archives` | A list of the archives, each before those it needs |
 | `objects` | A list of objects to link besides, which have the code of `import std` |

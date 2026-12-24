@@ -3,15 +3,17 @@ use crate::resolve::Language;
 use crate::rules::{Call, Rule, Rules, Type};
 use crate::{Error, Result, fail, files, layout};
 use globset::GlobBuilder;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
+mod option;
 mod target;
+pub use option::{Choice, Value};
 pub use target::{FileSettings, Found, Intent, Kind, Library, Public, Settings, When};
 
 type Map<T> = BTreeMap<String, T>;
@@ -30,6 +32,8 @@ pub struct Workspace {
     pub tests: Map<Test>,
     pub commands: Map<Command>,
     pub libraries: Map<Library>,
+    /// Every file that a pattern could match.
+    pub files: Vec<String>,
     /// Whether all of it was loaded, rather than what some targets need.
     pub whole: bool,
 }
@@ -131,18 +135,11 @@ pub enum Lto {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Choice {
-    pub values: Vec<String>,
-    pub default: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Build {
     pub platform: String,
     pub profile: String,
     #[serde(default)]
-    pub options: Map<String>,
+    pub options: Map<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -403,6 +400,7 @@ pub fn load_with(
         tests,
         commands,
         libraries: BTreeMap::new(),
+        files: vec![],
     };
     ws.check_names()?;
     for (name, mut settings) in top.preset {
@@ -437,6 +435,7 @@ pub fn load_with(
     if let Some(rules) = &rules {
         ws.check_claims(rules, &trees[0].files)?;
     }
+    ws.files = trees.into_iter().flat_map(|tree| tree.files).collect();
     Ok(ws)
 }
 
@@ -624,7 +623,7 @@ impl Top {
             Type::Option => {
                 let name = text(value)?;
                 let Some(option) = self.option.get(&name) else { fail!("there is no option `{name}`") };
-                serde_json::json!({ "name": name, "values": option.values })
+                serde_json::json!({ "name": name, "values": option.values(&name)? })
             }
         })
     }
@@ -861,7 +860,7 @@ impl Workspace {
 
     /// Makes paths relative to the root, expands globs, and types the `when` blocks.
     fn finish(&self, tree: &Tree, place: &Place, settings: &mut Settings) -> Result<()> {
-        finish_paths(tree, place, settings)?;
+        finish_paths(tree, place, &self.options, settings)?;
         let mut when = Vec::new();
         for (name, block) in std::mem::take(&mut settings.raw_when) {
             let line = place.text.map_or(String::new(), |text| format!(":{}", line(text, block.span().start)));
@@ -874,14 +873,12 @@ impl Workspace {
                 if !inner.raw_when.is_empty() || !inner.use_.is_empty() {
                     fail!("{at}: `when` and `use` cannot appear inside `when`");
                 }
-                finish_paths(tree, place, &mut inner)?;
+                finish_paths(tree, place, &self.options, &mut inner)?;
                 Ok(inner)
             };
             if let Some(option) = self.options.get(&name) {
                 for (value, inner) in block.into_inner() {
-                    if !option.values.contains(&value) {
-                        fail!("{at}: option `{name}` has no value `{value}` (it has {})", option.values.join(", "));
-                    }
+                    option.check_when(&name, &value).map_err(|e| Error(format!("{at}: {e}")))?;
                     let toml::Value::Table(inner) = inner else { fail!("{at}.{value} must be a table of settings") };
                     when.push((When::Option { name: name.clone(), value }, typed(inner)?));
                 }
@@ -901,7 +898,8 @@ impl Workspace {
         settings.when = when;
         let blocks = || settings.blocks();
         let left_out = settings.left_out();
-        for pattern in blocks().flat_map(|s| s.files.keys()) {
+        // What those with a list match is only known once a build is chosen.
+        for pattern in blocks().flat_map(|s| s.files.keys()).filter(|p| lists(&self.options, p).next().is_none()) {
             let matcher = glob(pattern).map_err(|e| place.error(e))?;
             if !blocks().flat_map(|s| &s.sources).any(|s| matcher.is_match(s) && !left_out.contains(s)) {
                 return Err(place.error(format!("files.\"{pattern}\" matches none of its sources")));
@@ -1033,16 +1031,15 @@ impl Workspace {
             }
         }
         for (name, option) in &self.options {
-            if !option.values.contains(&option.default) {
-                fail!("{NAME}: option `{name}`: its default `{}` is not one of its values", option.default);
-            }
+            option.check(name, &option.default).map_err(|e| Error(format!("{NAME}: `default`: {e}")))?;
         }
         for (name, build) in &self.builds {
             let what = format!("build `{name}`");
             known(&self.platforms, "platform", &build.platform, NAME, &what)?;
             known(&self.profiles, "profile", &build.profile, NAME, &what)?;
             for (option, value) in &build.options {
-                self.check_option(option, value).map_err(|e| Error(format!("{NAME}: {what}: {e}")))?;
+                let checked = self.option(option).and_then(|o| o.check(option, value));
+                checked.map_err(|e| Error(format!("{NAME}: {what}: {e}")))?;
             }
         }
         for (name, toolchain) in &self.toolchains {
@@ -1129,14 +1126,10 @@ impl Workspace {
         }
     }
 
-    /// Whether `value` is one that option `name` takes.
-    pub fn check_option(&self, name: &str, value: &str) -> Result<()> {
+    pub fn option(&self, name: &str) -> Result<&Choice> {
         match self.options.get(name) {
             None => fail!("there is no option `{name}`"),
-            Some(o) if !o.values.iter().any(|v| v == value) => {
-                fail!("option `{name}` has no value `{value}` (it has {})", o.values.join(", "))
-            }
-            Some(_) => Ok(()),
+            Some(option) => Ok(option),
         }
     }
 }
@@ -1148,7 +1141,13 @@ fn known<T>(names: &Map<T>, kind: &str, name: &str, file: &str, what: &str) -> R
     fail!("{file}: {what}: there is no {kind} `{name}`")
 }
 
-fn finish_paths(tree: &Tree, place: &Place, settings: &mut Settings) -> Result<()> {
+/// The options in `text`'s braces that are lists, each with its braces.
+pub fn lists<'a>(options: &'a Map<Choice>, text: &'a str) -> impl Iterator<Item = (&'a String, String)> {
+    let lists = options.iter().filter(|(_, option)| matches!(option.default, Value::List(_)));
+    lists.map(|(name, _)| (name, format!("{{{name}}}"))).filter(move |(_, braces)| text.contains(braces))
+}
+
+fn finish_paths(tree: &Tree, place: &Place, options: &Map<Choice>, settings: &mut Settings) -> Result<()> {
     let mut sources = Vec::new();
     for entry in std::mem::take(&mut settings.sources) {
         for Found { entry, files } in tree.found(place.dir, &entry).map_err(|e| place.error(format!("sources: {e}")))? {
@@ -1177,7 +1176,11 @@ fn finish_paths(tree: &Tree, place: &Place, settings: &mut Settings) -> Result<(
         }
     }
     let files = std::mem::take(&mut settings.files);
-    for (pattern, value) in files {
+    for (mut pattern, value) in files {
+        // Otherwise it would count as a folder for generated files, which is not in the manifest's.
+        if pattern.starts_with('{') && lists(options, &pattern).next().is_some() {
+            pattern.insert_str(0, "./");
+        }
         settings.files.insert(inside(place.dir, &pattern).map_err(|e| place.error(e))?, value);
     }
     Ok(())

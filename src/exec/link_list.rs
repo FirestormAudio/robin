@@ -12,7 +12,7 @@ struct List<'a> {
     build: &'a str,
     platform: &'a str,
     profile: &'a str,
-    options: &'a BTreeMap<String, String>,
+    options: &'a BTreeMap<String, crate::manifest::Value>,
     /// For what needs a program that comes with it.
     compiler: String,
     archives: Vec<Archive>,

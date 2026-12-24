@@ -148,11 +148,31 @@ default = "errors"
 
 | Field | Meaning |
 |---|---|
-| `values` | All the values there are |
-| `default` | The one it has if nobody chooses |
+| `values` | All the values there are. Without it, the option takes any text, or a list if `default` is one |
+| `default` | What it is if nobody chooses |
 
 `{log}` stands for its value, and `{log.index}` for the value's place in the list, from 0. A target can also have
 [settings for one value](#settings-for-some-builds).
+
+Options without `values` are for what cannot be foreseen:
+
+```toml
+[option.song]
+default = ""
+
+[option.checked]
+default = ["memory", "util"]
+
+[library.engine]
+sources = ["**/*.cpp"]
+when.song.set.defines = ['SONG="{song}"']
+files."{checked}/**/*.cpp".flags = ["-fsanitize=undefined"]
+```
+
+`when.song.set` applies if the option is not empty. Texts and items cannot have braces. `--option` separates the items
+of a list with `;` or `,`, as in `--option checked=memory,gui`. Only patterns of `files` can use a list: the pattern
+stands for one with each item. An item for which there is no file at all is an error, but the files may be those of
+another target, so that several can share the option.
 
 ## Presets
 
@@ -459,8 +479,8 @@ args = ["scripts/check_size.py", "{hello}"]
 
 | Text | Stands for | Where |
 |---|---|---|
-| `{option}` | The value of the option | Everywhere |
-| `{option.index}` | The place of that value in the option's list | Everywhere |
+| `{option}` | The value of the option | Everywhere. Only in patterns of `files` if it is a list |
+| `{option.index}` | The place of that value in the option's `values` | Everywhere |
 | `{root}` | The folder of the build's toolchain | Everywhere |
 | `{link}` | One of the toolchain's `links` | Everywhere |
 | `{dependency}` | The folder of a fetched dependency | Everywhere |

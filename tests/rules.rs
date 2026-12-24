@@ -225,6 +225,11 @@ each = rule(implementation = _each, attrs = {"option": attr.option(), "sources":
     s.put("use_it/a.cpp", "#ifndef CHOSEN_goodbye\n#error wrong\n#endif\n");
     s.build(&["debug:lib", "--option", "greeting=goodbye"]);
     assert!(!s.try_build(&["debug:lib"]).status.success());
+    s.edit("robin.toml", "[option.greeting]", "[option.only]\ndefault = \"\"\n[option.greeting]");
+    s.edit("use_it/robin.toml", "\"greeting\"", "\"only\"");
+    let out = s.try_build(&["debug:lib"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("each `lib`") && said.contains("option `only` has no list of `values`"), "{said}");
 }
 
 #[test]

@@ -17,7 +17,7 @@ robin query debug | jq '.targets[].sources[] | select(.reads | index("src/config
 |---|---|
 | `version` | `1`. It changes only if programs that read the document would have to change. New keys may appear without that |
 | `build` | The build's name |
-| `options` | The value of each option, with those of `--option` |
+| `options` | The value of each option, with those of `--option`. That of a [list](manifest.md#options) is an array |
 | `emulator` | The words to put before a program to run it, if the platform has an emulator |
 | `targets` | An object with each target by its name |
 | `tests` | An object with each test by its name. With targets on the command line, only the tests that run one of those in the document |
