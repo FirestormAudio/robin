@@ -1,7 +1,7 @@
 //! Turns the manifests and a build name into compile units with their flags.
 use crate::flags::{TAKES_VALUE, includes_file};
 use crate::manifest::{
-    Command, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, When, Workspace, glob,
+    BUILT_IN, Command, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, When, Workspace, glob,
 };
 use crate::{Error, Result, fail, files, layout};
 use std::collections::{BTreeMap, BTreeSet};
@@ -191,6 +191,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         options.insert(name, value);
     }
     let platform = &ws.platforms[&chosen.platform];
+    let profile = &ws.profiles[&chosen.profile];
     let active = Active {
         ws,
         build,
@@ -200,7 +201,18 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         toolchain: &platform.toolchain,
     };
 
-    let profile = &ws.profiles[&chosen.profile];
+    let from_presets = |uses| active.used(uses).map_err(|e| in_file("robin.toml", &format!("build `{build}`"), e));
+    let (mut platform, mut profile) = (platform.clone(), profile.clone());
+    for block in from_presets(&ws.platforms[&chosen.platform].use_)?.into_iter().rev() {
+        let own = [&mut platform.flags, &mut platform.cxx_flags, &mut platform.c_flags];
+        put_first(block, own, &mut platform.defines, &mut platform.link_flags);
+    }
+    for block in from_presets(&ws.profiles[&chosen.profile].use_)?.into_iter().rev() {
+        let own = [&mut profile.flags, &mut profile.cxx_flags, &mut profile.c_flags];
+        put_first(block, own, &mut profile.defines, &mut profile.link_flags);
+    }
+    let (platform, profile) = (&platform, &profile);
+
     let flags_for = |sanitized: bool| -> Result<PlatformFlags> {
         let of = |language| {
             let flags = active.expand_all(&common_flags(platform, profile, language, sanitized));
@@ -300,6 +312,21 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     Ok(resolved)
 }
 
+/// Puts what a preset's `block` has before what a platform or a profile that uses it has itself.
+fn put_first(block: &Settings, flags: [&mut Vec<String>; 3], defines: &mut Vec<String>, link_flags: &mut Vec<String>) {
+    let [all, cxx, c] = flags;
+    let lists = [
+        (all, &block.flags),
+        (cxx, &block.cxx_flags),
+        (c, &block.c_flags),
+        (defines, &block.defines),
+        (link_flags, &block.link_flags),
+    ];
+    for (own, first) in lists {
+        own.splice(0..0, first.iter().cloned());
+    }
+}
+
 /// The flags that all sources of a language get, or all but fetched ones if `sanitized`.
 fn common_flags(platform: &Platform, profile: &Profile, language: Language, sanitized: bool) -> Vec<String> {
     let mut flags = platform.flags.clone();
@@ -389,8 +416,8 @@ impl<'a> Active<'a> {
     }
 
     /// The presets `settings` uses, each once and after the presets it uses itself.
-    fn presets(&self, settings: &'a Settings, found: &mut Vec<&'a str>, path: &mut Vec<&'a str>) -> Result<()> {
-        for name in &settings.use_ {
+    fn presets(&self, uses: &'a [String], found: &mut Vec<&'a str>, path: &mut Vec<&'a str>) -> Result<()> {
+        for name in uses {
             if path.contains(&name.as_str()) {
                 fail!("presets use each other: {} -> {name}", path.join(" -> "));
             }
@@ -398,7 +425,7 @@ impl<'a> Active<'a> {
                 continue;
             }
             path.push(name);
-            self.presets(&self.ws.presets[name], found, path)?;
+            self.presets(&self.ws.presets[name].use_, found, path)?;
             path.pop();
             found.push(name);
         }
@@ -551,10 +578,16 @@ impl<'a> Active<'a> {
     }
 
     fn all_blocks(&self, settings: &'a Settings) -> Result<Vec<&'a Settings>> {
+        let mut blocks = self.used(&settings.use_)?;
+        blocks.extend(self.blocks(settings));
+        Ok(blocks)
+    }
+
+    /// What the presets `uses` say, and those that they use themselves.
+    fn used(&self, uses: &'a [String]) -> Result<Vec<&'a Settings>> {
         let mut presets = Vec::new();
-        self.presets(settings, &mut presets, &mut Vec::new())?;
-        let owners = presets.into_iter().map(|p| &self.ws.presets[p]).chain([settings]);
-        Ok(owners.flat_map(|s| self.blocks(s)).collect())
+        self.presets(uses, &mut presets, &mut Vec::new())?;
+        Ok(presets.into_iter().flat_map(|p| self.blocks(&self.ws.presets[p])).collect())
     }
 
     /// The flags to optimise with: for speed, unless `chosen` says otherwise.
@@ -647,10 +680,6 @@ impl<'a> Active<'a> {
         })
     }
 }
-
-/// Placeholders the executor fills in: the compiler, a command's scratch output folder, and the flags every
-/// compile starts with: the toolchain's, the platform's and the profile's.
-pub const BUILT_IN: [&str; 3] = ["clang", "out", "flags"];
 
 /// Where the workspace reaches folder `name` of a toolchain, the same in every checkout.
 pub fn link(toolchain: &str, name: &str) -> String {
@@ -920,5 +949,43 @@ flags = ["-second"]
         let text = "[library.a]\nsources = [\"a.cpp\"]\ndeps = [\"b\"]\n[library.b]\nsources = [\"b.cpp\"]\nprivate_deps = [\"c\"]\n[library.c]\nsources = [\"c.cpp\"]\ndeps = [\"b\"]\n";
         let e = build(text, "fw").unwrap_err().to_string();
         assert!(e.contains("b -> c -> b"), "{e}");
+    }
+
+    #[test]
+    fn presets_come_before_what_their_profile_says() {
+        let extra = r#"
+[preset.base]
+flags = ["-base"]
+[preset.app]
+use = ["base"]
+flags = ["-app"]
+cxx_flags = ["-app-cxx"]
+defines = ["APP"]
+link_flags = ["-app-link"]
+[preset.app.when.log_floor.trace]
+flags = ["-tracing"]
+[preset.board]
+defines = ["BOARD"]
+[platform.other]
+toolchain = "t"
+use = ["board"]
+flags = ["-other"]
+[profile.app]
+use = ["app"]
+flags = ["-own"]
+link_flags = ["-own-link"]
+[build.both]
+platform = "other"
+profile = "app"
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("robin.toml"), format!("{ROOT}{extra}")).unwrap();
+        let ws = load(dir.path()).unwrap();
+        let flags = |options: &BTreeMap<String, String>| resolve(&ws, "both", options).unwrap();
+        let app = flags(&BTreeMap::new());
+        assert_eq!(app.platform_flags, ["-other", "-DBOARD", "-base", "-app", "-own", "-app-cxx", "-DAPP"]);
+        assert_eq!(app.link_flags, ["-app-link", "-own-link"]);
+        let traced = flags(&BTreeMap::from([("log_floor".to_string(), "trace".to_string())]));
+        assert!(traced.platform_flags.contains(&"-tracing".to_string()), "{:?}", traced.platform_flags);
     }
 }

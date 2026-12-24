@@ -2,7 +2,7 @@
 use crate::cache::Cache;
 use crate::exec::{self, Options, Request, compdb};
 use crate::fetch::Fetcher;
-use crate::{Error, Result, budget, fail, layout, manifest, process, resolve, test, trim};
+use crate::{Error, Result, budget, fail, layout, manifest, process, resolve, test, trim, why};
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -26,6 +26,10 @@ enum Command {
     Query(QueryArgs),
     /// Write compile_commands.json, for editors and other tools, and build the modules it needs
     Compdb(CompdbArgs),
+    /// Say what the last run that did anything for a build did, and why
+    Why(WhyArgs),
+    /// List the builds and the options that they can be changed with
+    List(ListArgs),
 }
 
 #[derive(clap::Args)]
@@ -89,6 +93,24 @@ struct CompdbArgs {
 }
 
 #[derive(clap::Args)]
+struct WhyArgs {
+    /// The build to explain
+    build: String,
+    /// Only what was done to these targets, sources and commands
+    names: Vec<String>,
+    /// The workspace folder
+    #[arg(short = 'C', value_name = "DIR", default_value = ".")]
+    directory: PathBuf,
+}
+
+#[derive(clap::Args)]
+struct ListArgs {
+    /// The workspace folder
+    #[arg(short = 'C', value_name = "DIR", default_value = ".")]
+    directory: PathBuf,
+}
+
+#[derive(clap::Args)]
 struct CommonArgs {
     /// The workspace folder
     #[arg(short = 'C', value_name = "DIR", default_value = ".")]
@@ -126,11 +148,14 @@ pub fn main() -> ExitCode {
     if let Err(e) = stop {
         eprintln!("warning: cannot handle Ctrl-C: {e}");
     }
-    let (Command::Build(BuildArgs { common, .. })
-    | Command::Test(TestArgs { common, .. })
-    | Command::Query(QueryArgs { common, .. })
-    | Command::Compdb(CompdbArgs { common, .. })) = &command;
-    if !common.verbose {
+    let (directory, is_quiet) = match &command {
+        Command::Build(BuildArgs { common, .. })
+        | Command::Test(TestArgs { common, .. })
+        | Command::Query(QueryArgs { common, .. })
+        | Command::Compdb(CompdbArgs { common, .. }) => (&common.directory, !common.verbose),
+        Command::Why(WhyArgs { directory, .. }) | Command::List(ListArgs { directory }) => (directory, false),
+    };
+    if is_quiet {
         crate::progress::start();
     }
     let done = match &command {
@@ -138,12 +163,14 @@ pub fn main() -> ExitCode {
         Command::Test(args) => test(args).map(|good| if good { 0 } else { 1 }),
         Command::Query(args) => query(args).map(|()| 0),
         Command::Compdb(args) => compdb(args).map(|good| if good { 0 } else { 3 }),
+        Command::Why(args) => explain(args).map(|()| 0).map_err(mistake),
+        Command::List(args) => list(args).map(|()| 0).map_err(mistake),
     };
     match done {
         Ok(code) => ExitCode::from(code),
         Err((e, code)) => {
             eprintln!("error: {e}");
-            if let Some(root) = manifest::around(&common.directory).filter(|_| code == 2) {
+            if let Some(root) = manifest::around(directory).filter(|_| code == 2) {
                 eprintln!("{} looks like the workspace; run robin there, or with -C", root.display());
             }
             ExitCode::from(code)
@@ -309,6 +336,58 @@ fn compdb(args: &CompdbArgs) -> Outcome<bool> {
         errors => eprintln!(", with {}", counted(errors, "error")),
     }
     Ok(report.failures.is_empty())
+}
+
+fn explain(args: &WhyArgs) -> Result<()> {
+    let root = manifest::open(&args.directory)?;
+    let (builds, _) = manifest::choices(&root)?;
+    let build = &args.build;
+    if !builds.contains_key(build) {
+        let known = builds.into_keys().collect::<Vec<_>>().join(", ");
+        fail!("there is no build `{build}` (there is {known})");
+    }
+    let Some(done) = why::last(&root, build) else {
+        eprintln!("`{build}` has not been built here");
+        return Ok(());
+    };
+    let names: Vec<String> = args.names.iter().map(|name| name.replace('\\', "/")).collect();
+    let is_meant = |e: &&why::Entry| names.is_empty() || names.contains(&e.subject) || names.contains(&e.target);
+    let mut text = String::new();
+    for why::Entry { kind, subject, why, .. } in done.iter().filter(is_meant) {
+        text.push_str(&format!("{kind} {subject}: {why}\n"));
+    }
+    if text.is_empty() {
+        eprintln!("the last run that did anything for `{build}` did nothing of this");
+    }
+    print(&text)
+}
+
+fn list(args: &ListArgs) -> Result<()> {
+    let (builds, options) = manifest::choices(&manifest::open(&args.directory)?)?;
+    let width = builds.keys().chain(options.keys()).map(|name| name.chars().count()).max().unwrap_or(0);
+    let mut text = "Builds\n".to_string();
+    for (name, build) in &builds {
+        let chosen = build.options.iter().map(|(option, value)| format!(", {option}={value}")).collect::<String>();
+        let manifest::Build { platform, profile, .. } = build;
+        text.push_str(&format!("  {name:width$}  platform {platform}, profile {profile}{chosen}\n"));
+    }
+    if !options.is_empty() {
+        text.push_str("\nOptions\n");
+    }
+    for (name, option) in &options {
+        let mark = |value: &String| if *value == option.default { format!("{value} (default)") } else { value.clone() };
+        let values = option.values.iter().map(mark).collect::<Vec<_>>().join(", ");
+        text.push_str(&format!("  {name:width$}  {values}\n"));
+    }
+    print(&text)
+}
+
+/// Prints `text`, unless whoever reads it has seen enough.
+fn print(text: &str) -> Result<()> {
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => fail!("cannot print: {e}"),
+        _ => Ok(()),
+    }
 }
 
 fn check_targets<'t>(ws: &manifest::Workspace, mut targets: impl Iterator<Item = &'t String>) -> Result<()> {

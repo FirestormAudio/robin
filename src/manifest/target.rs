@@ -166,6 +166,8 @@ pub enum When {
 }
 
 const COMPILED: &[Kind] = &[Kind::Library, Kind::Executable, Kind::Plugin];
+/// Those whose dependents see what is public of them.
+const SHARED: &[Kind] = &[Kind::Library, Kind::Cargo];
 const LINKED: &[Kind] = &[Kind::Executable, Kind::Plugin, Kind::LinkList];
 
 /// Where a setting may be, besides in a target of the right kind.
@@ -210,15 +212,15 @@ const SETTINGS: [Setting; 28] = {
         of(COMPILED, "unity", When, |s| s.unity.is_some()),
         of(COMPILED, "files", When, |s| !s.files.is_empty()),
         of(ALL, "deps", When, |s| !s.deps.is_empty()),
-        of(ALL, "private_deps", When, |s| !s.private_deps.is_empty()),
-        of(ALL, "compile_deps", When, |s| !s.compile_deps.is_empty()),
+        of(COMPILED, "private_deps", When, |s| !s.private_deps.is_empty()),
+        of(COMPILED, "compile_deps", When, |s| !s.compile_deps.is_empty()),
         of(ALL, "link_deps", When, |s| !s.link_deps.is_empty()),
         of(LINKED, "link_whole", When, |s| !s.link_whole.is_empty()),
         of(ALL, "link_flags", When, |s| !s.link_flags.is_empty()),
         of(ALL, "system_libs", When, |s| !s.system_libs.is_empty()),
-        of(ALL, "public.defines", When, |s| !s.public.defines.is_empty()),
-        of(ALL, "public.include_dirs", When, |s| !s.public.include_dirs.is_empty()),
-        of(ALL, "public.system_include_dirs", When, |s| !s.public.system_include_dirs.is_empty()),
+        of(SHARED, "public.defines", When, |s| !s.public.defines.is_empty()),
+        of(SHARED, "public.include_dirs", When, |s| !s.public.include_dirs.is_empty()),
+        of(SHARED, "public.system_include_dirs", When, |s| !s.public.system_include_dirs.is_empty()),
         of(&[Kind::Plugin], "file", Target, |s| s.file.is_some()),
         of(&[Kind::Cargo], "package", When, |s| s.package.is_some()),
         of(&[Kind::Cargo], "profile", When, |s| s.profile.is_some()),
@@ -272,6 +274,23 @@ impl Settings {
             fail!("`file` is a name, not a path");
         }
         Ok(())
+    }
+
+    /// Fails if any of them, which are a preset's, means nothing in a target of this kind that uses it.
+    pub fn check_user(&self, kind: Kind) -> Result<()> {
+        match self.blocks().flat_map(|block| block.given()).find(|s| !s.kinds.contains(&kind)) {
+            Some(setting) => fail!("`{}` is for {}", setting.name, setting.owners()),
+            None => Ok(()),
+        }
+    }
+
+    /// Fails if any of them, which are a preset's, means nothing in a platform or a profile that uses it.
+    pub fn check_common(&self) -> Result<()> {
+        const TAKEN: [&str; 6] = ["use", "flags", "cxx_flags", "c_flags", "defines", "link_flags"];
+        match self.blocks().flat_map(|block| block.given()).find(|s| !TAKEN.contains(&s.name)) {
+            Some(setting) => fail!("`{}` is for targets, not for platforms and profiles", setting.name),
+            None => Ok(()),
+        }
     }
 
     /// Fails if any of them means nothing in a preset.

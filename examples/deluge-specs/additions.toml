@@ -158,20 +158,15 @@ options = { sink = "host" }
 
 # The app, checked and measured. CMake checks what it fetches too.
 [profile.app-asan]
+use = ["app"]
 sanitize = ["address", "undefined"]
 sanitize_ignore = "src/platform/host/sanitize_ignorelist.txt"
 sanitize_all = true
 flags = [
-    "-fsigned-char",
-    "-g",
-    "-fconstexpr-steps=100000000",
-    "-ffunction-sections",
-    "-fdata-sections",
     "-fno-sanitize=vptr,alignment,shift",
     "-fno-omit-frame-pointer",
     "-fno-sanitize-recover=all",
 ]
-defines = ["_GLIBCXX_USE_TBB_PAR_BACKEND=0", "DELUGE_DETERMINISTIC_ALLOC", "DELUGE_HOST", "DELUGE_PARAM_DUMP"]
 
 [build.host-app-asan]
 platform = "native"
@@ -179,17 +174,12 @@ profile = "app-asan"
 options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "on", with_app = "yes", version = "2.0.0" }
 
 [profile.app-cov]
+use = ["app"]
 flags = [
-    "-fsigned-char",
-    "-g",
-    "-fconstexpr-steps=100000000",
-    "-ffunction-sections",
-    "-fdata-sections",
     "-fprofile-instr-generate",
     "-fprofile-continuous",
     "-fcoverage-mapping",
 ]
-defines = ["_GLIBCXX_USE_TBB_PAR_BACKEND=0", "DELUGE_DETERMINISTIC_ALLOC", "DELUGE_HOST", "DELUGE_PARAM_DUMP"]
 
 [build.host-app-cov]
 platform = "native"
@@ -197,16 +187,9 @@ profile = "app-cov"
 options = { sink = "host", log_floor = "trace", stacktrace = "on", renderer = "on", with_app = "yes", version = "2.0.0" }
 
 [profile.app-tsan]
+use = ["app"]
 sanitize = ["thread"]
 sanitize_all = true
-flags = [
-    "-fsigned-char",
-    "-g",
-    "-fconstexpr-steps=100000000",
-    "-ffunction-sections",
-    "-fdata-sections",
-]
-defines = ["_GLIBCXX_USE_TBB_PAR_BACKEND=0", "DELUGE_DETERMINISTIC_ALLOC", "DELUGE_HOST", "DELUGE_PARAM_DUMP"]
 
 [build.host-app-tsan]
 platform = "native"

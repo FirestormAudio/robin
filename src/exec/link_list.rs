@@ -85,13 +85,24 @@ impl Runner<'_> {
         let text = serde_json::to_vec(&list).map_err(|e| Error(format!("cannot write the list {name}: {e}")))?;
         let path = self.output(&plan.build, &target.output, name);
         let file = self.ws.root.join(&path);
+        let id = self.id(plan, "list", node);
+        let mut about = why::Parts::new(&list.link_flags);
+        about.add("the list of system libraries", list.system_libs.join(" "));
+        self.add_inputs(&mut about, plan, node, inputs);
+        for path in self.flag_files(&list.link_flags) {
+            about.file(&path, self.files.hash(&path)?);
+        }
+        let key = Hash::of(&[b"list", path.as_bytes(), &text]);
         // Whoever reads it goes by its time.
         if !std::fs::read(&file).is_ok_and(|there| there == text) {
+            self.begin(&id, &about);
             self.files.forget(&path);
             let aside = self.ws.root.join(&self.scratch).join(self.cache.scratch_name());
             files::write_whole(&file, &text, &aside)?;
+            self.journal.made(key, &about);
             self.note("list", node);
         }
+        self.journal.is(&id, key);
         Ok(Turn::Done(Made::default()))
     }
 }

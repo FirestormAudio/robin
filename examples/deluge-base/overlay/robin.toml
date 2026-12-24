@@ -122,7 +122,7 @@ link_flags = ["-no-pie"]
 defines = ["_GLIBCXX_ASSERTIONS"]
 
 # The app on a computer, as src/platform/host/CMakeLists.txt builds it.
-[profile.app]
+[preset.app]
 flags = ["-fsigned-char", "-g", "-fconstexpr-steps=100000000", "-ffunction-sections", "-fdata-sections"]
 defines = [
     "_GLIBCXX_USE_TBB_PAR_BACKEND=0", # libstdc++'s parallel algorithms would need TBB
@@ -130,6 +130,9 @@ defines = [
     "DELUGE_HOST",
     "DELUGE_PARAM_DUMP",
 ]
+
+[profile.app]
+use = ["app"]
 
 [build.device-debug]
 platform = "device"

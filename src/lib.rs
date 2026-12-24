@@ -19,6 +19,7 @@ pub mod test;
 pub mod tidy;
 pub mod toolchain;
 pub mod trim;
+pub mod why;
 
 /// A failure, worded for the person running the build.
 #[derive(Debug, Clone, PartialEq, Eq)]

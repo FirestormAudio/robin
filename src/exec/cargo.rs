@@ -94,6 +94,7 @@ impl Runner<'_> {
         };
         if worked {
             self.note("cargo", node);
+            self.journal.done(&self.id(plan, "cargo", node), "Cargo had something to do".into());
             if last != Some(done.peak_bytes) {
                 let _ = self.cache.put(Kind::Stats, stat, &done.peak_bytes);
             }

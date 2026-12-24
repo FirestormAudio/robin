@@ -21,7 +21,14 @@ impl Runner<'_> {
         }
         let key = key.finish();
         let known = || self.cache.get::<Hash>(Kind::Actions, key).filter(|blob| self.has(*blob));
+        let id = self.id(plan, "archive", node);
         let run = || {
+            let mut parts = why::Parts::default();
+            parts.add("the toolchain", plan.toolchain.id);
+            for (dep, (_, object)) in node.deps.iter().zip(&members) {
+                parts.object(&plan.nodes[*dep].subject, object);
+            }
+            self.begin(&id, &parts);
             let folder = format!("{}/{}", self.scratch, self.cache.scratch_name());
             for (name, object) in &members {
                 self.copy_out(*object, &self.ws.root.join(&folder).join(name))?;
@@ -39,6 +46,7 @@ impl Runner<'_> {
             let archive = self.cache.put_file(&self.ws.root.join(&folder).join("out.a"))?;
             let _ = std::fs::remove_dir_all(self.ws.root.join(&folder));
             self.cache.put(Kind::Actions, key, &archive)?;
+            self.journal.made(key, &parts);
             self.note("archive", node);
             Ok((archive, done.peak_bytes))
         };
@@ -47,6 +55,7 @@ impl Runner<'_> {
             Turn::Claimed => return Ok(Turn::Claimed),
             Turn::Full => return Ok(Turn::Full),
         };
+        self.journal.is(&id, key);
         // One that is only linked into something wanted stays in the cache.
         if plan.wanted.is_empty() || plan.wanted.contains(&node.subject) {
             let name = &node.subject;

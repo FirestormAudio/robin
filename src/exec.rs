@@ -10,7 +10,7 @@ use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
 use crate::schedule::{AGAIN, LARGE, SMALL, Turn, schedule};
 use crate::toolchain::{self, Toolchain};
-use crate::{Error, Result, fail, flags, layout, progress, std_provider, tidy, trim};
+use crate::{Error, Result, fail, flags, layout, progress, std_provider, tidy, trim, why};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -147,9 +147,12 @@ fn session<T>(
         programs: Mutex::default(),
         placed: Mutex::default(),
         cargo_ready: Mutex::default(),
+        journal: why::Journal::new(&ws.root, cache),
     };
     let done = until_kept(&runner.lost, &runner.verify, || work(&runner));
     progress::begin(0);
+    // Without it, only some reasons are missing.
+    let _ = runner.journal.save(&ws.root.join(&runner.scratch).join("why"));
     let saved = runner.files.save(&ws.root.join(&runner.scratch).join("hashes"), tidy::is_due(&ws.root));
     let _ = std::fs::remove_dir_all(ws.root.join(&runner.scratch));
     trim::after_build(cache, options.cache_limit);
@@ -198,6 +201,7 @@ struct Runner<'a> {
     placed: Mutex<AllPlaced>,
     /// The folders in which this run has seen to it that Cargo's toolchain is installed.
     cargo_ready: Mutex<HashSet<String>>,
+    journal: why::Journal<'a>,
 }
 
 /// One build, ready to run.
@@ -536,6 +540,19 @@ impl Runner<'_> {
         records.insert(0, made);
         records.truncate(16);
         self.cache.put(Kind::Actions, key, &records)
+    }
+
+    /// The action of `node`, for whoever asks why it was done.
+    fn id(&self, plan: &Planned, kind: &'static str, node: &Node) -> why::Id {
+        // A module's BMI may be made with several sets of flags.
+        let more = if node.action == Action::Bmi { node.context.to_string() } else { String::new() };
+        let subject = layout::own_name(&node.subject).into();
+        why::Id { build: plan.build.clone(), kind, subject, target: node.library.clone(), more }
+    }
+
+    /// Notes that `id` is about to be made from `parts`.
+    fn begin(&self, id: &why::Id, parts: &why::Parts) {
+        self.journal.begin(id, parts, |path| self.files.hash(path).ok());
     }
 
     fn note(&self, kind: &'static str, node: &Node) {

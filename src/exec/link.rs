@@ -64,7 +64,18 @@ impl Runner<'_> {
             e
         };
         let known = || self.recorded(key, &what);
+        let id = self.id(plan, "link", node);
         let run = || {
+            let mut about = why::Parts::new(&flags);
+            about.add("the toolchain", plan.toolchain.id);
+            about.add("the linker", linker_id);
+            let system: Vec<&str> = parts.iter().flat_map(|p| &p.system_libs).map(|l| l.as_str()).collect();
+            about.add("the list of system libraries", system.join(" "));
+            self.add_inputs(&mut about, plan, node, inputs);
+            for path in self.flag_files(&flags) {
+                about.file(&path, self.files.hash(&path)?);
+            }
+            self.begin(&id, &about);
             self.place_inputs(&objects)?;
             let mut tries = 0;
             let (made, peak) = loop {
@@ -78,6 +89,8 @@ impl Runner<'_> {
             self.check_unchanged(self.flag_files(&flags).iter())?;
             self.show(key, &what, &made.said);
             self.record(key, made.clone())?;
+            about.found(&made.deps, &made.absent);
+            self.journal.made(key, &about);
             self.note("link", node);
             Ok((made, peak))
         };
@@ -86,8 +99,21 @@ impl Runner<'_> {
             Turn::Claimed => return Ok(Turn::Claimed),
             Turn::Full => return Ok(Turn::Full),
         };
+        self.journal.is(&id, key);
         self.place_program(plan, program, made.outputs[0].1)?;
         Ok(Turn::Done(Made::default()))
+    }
+
+    /// Adds what is linked to `parts`.
+    pub(super) fn add_inputs(&self, parts: &mut why::Parts, plan: &Planned, node: &Node, inputs: &[Made]) {
+        for (input, from) in inputs.iter().zip(&node.deps) {
+            let from = &plan.nodes[*from];
+            match (input.archive, input.object) {
+                (Some(archive), _) => parts.add(format!("library {}", from.library), archive),
+                (None, Some(object)) => parts.object(&from.subject, object),
+                (None, None) => {}
+            }
+        }
     }
 
     fn place_inputs(&self, objects: &[(Hash, String)]) -> Result<()> {

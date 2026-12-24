@@ -33,10 +33,20 @@ impl Runner<'_> {
             let known = known.filter(|c| c.object.iter().chain(&c.bmi).all(|blob| self.has(*blob)));
             known.inspect(|c| self.show(key, &what, &c.said))
         };
+        let id = self.id(plan, kind, node);
         let run = || {
+            let mut parts = why::Parts::new(&args);
+            parts.add("the toolchain", plan.toolchain.id);
+            modules.iter().for_each(|(name, bmi)| parts.add(format!("module {name}"), bmi));
+            scan.deps.iter().for_each(|(path, hash)| parts.file(path, *hash));
+            for path in self.flag_files(&args) {
+                parts.file(&path, self.files.hash(&path)?);
+            }
+            self.begin(&id, &parts);
             let (compiled, peak) = self.run_compile(plan, node, scan, args.clone(), &modules, bmi_only)?;
             self.show(key, &what, &compiled.said);
             self.cache.put(Kind::Actions, key, &compiled)?;
+            self.journal.made(key, &parts);
             self.note(kind, node);
             Ok((compiled, peak))
         };
@@ -46,6 +56,7 @@ impl Runner<'_> {
             Turn::Claimed => return Ok(Turn::Claimed),
             Turn::Full => return Ok(Turn::Full),
         };
+        self.journal.is(&id, key);
         if let (Some(name), Some(bmi)) = (&scan.provides, compiled.bmi) {
             modules.insert(name.clone(), bmi);
         }
