@@ -5,6 +5,7 @@ use crate::exec::{Options, SMALL, Turn, schedule};
 use crate::files::Hash;
 use crate::manifest::{Test, glob};
 use crate::process::{Cmd, Long, watch};
+use crate::progress::{self, say};
 use crate::{Error, Result, fail, tidy};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -59,16 +60,19 @@ struct Ran {
     seconds: f64,
 }
 
-/// Runs the tests of `build`. `programs` has the path of each program that they run, and the arguments that go before a
-/// test's own. True if all of them passed.
-pub fn run(
-    root: &Path,
-    build: &str,
-    tests: &Tests,
-    programs: &BTreeMap<String, (PathBuf, Vec<String>)>,
-    options: &Options,
-    junit: Option<&Path>,
-) -> Result<bool> {
+/// The tests to run in a build.
+pub struct Plan<'a> {
+    pub build: &'a str,
+    pub tests: &'a Tests,
+    /// The path of each program that they run, and the arguments that go before a test's own.
+    pub programs: &'a BTreeMap<String, (PathBuf, Vec<String>)>,
+    /// Why some of them cannot run, which is a failure.
+    pub unbuilt: &'a BTreeMap<String, String>,
+}
+
+/// Runs the tests. True if all of them passed.
+pub fn run(root: &Path, plan: &Plan, options: &Options, junit: Option<&Path>) -> Result<bool> {
+    let Plan { build, tests, programs, unbuilt } = plan;
     let begun = Instant::now();
     let cache = Cache::open(&options.cache)?;
     let budget = Budget::new(&cache, options.limits);
@@ -81,6 +85,12 @@ pub fn run(
     let results: Vec<Mutex<Option<Ran>>> = all.iter().map(|_| Mutex::new(None)).collect();
     let errors = schedule(&vec![vec![]; all.len()], options.jobs, true, |i| {
         let (name, test) = all[i];
+        if let Some(problem) = unbuilt.get(name) {
+            say(&format!("test {name} failed: {problem}\n"));
+            *results[i].lock().unwrap() =
+                Some(Ran { problem: Some(problem.clone()), said: String::new(), seconds: 0.0 });
+            return Ok(Turn::Done(()));
+        }
         let stat = Hash::of(&[b"test", name.as_bytes()]);
         let last = cache.get::<u64>(Kind::Stats, stat);
         let Some(_slot) = budget.try_take(last.map_or(SMALL, |peak| peak + peak / 10))? else {
@@ -104,8 +114,9 @@ pub fn run(
         let env = test.env.clone();
         let cmd = Cmd { program, args, cwd: root.into(), env, long: Long::Direct };
         if options.verbose {
-            eprintln!("{} {}", cmd.program.display(), cmd.args.join(" "));
+            say(&format!("{} {}", cmd.program.display(), cmd.args.join(" ")));
         }
+        let _doing = progress::doing(format!("test {name}"));
         let start = Instant::now();
         let (problem, peak) = match watch(&cmd, stdout, stderr, Duration::from_secs(test.timeout)) {
             Ok(ended) => (ended.problem, Some(ended.peak_bytes)),
@@ -127,13 +138,14 @@ pub fn run(
             done.map_err(failed)?;
         }
         match &problem {
-            Some(problem) => eprintln!("test {name} failed ({problem}):\n{said}\n"),
-            None if options.verbose => eprintln!("test {name} passed in {seconds:.2} s:\n{said}\n"),
+            Some(problem) => say(&format!("test {name} failed ({problem}):\n{said}\n")),
+            None if options.verbose => say(&format!("test {name} passed in {seconds:.2} s:\n{said}\n")),
             None => {}
         }
         *results[i].lock().unwrap() = Some(Ran { problem, said, seconds });
         Ok(Turn::Done(()))
     });
+    progress::begin(0);
     let _ = std::fs::remove_dir_all(&scratch);
     if let Some(e) = errors.into_iter().next() {
         return Err(e);

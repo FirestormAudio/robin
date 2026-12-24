@@ -55,6 +55,9 @@ struct TestArgs {
     /// Leave out the tests that have one of these labels
     #[arg(long, value_name = "LABEL")]
     exclude_label: Vec<String>,
+    /// After a failure to build something, build the rest and run the tests that this leaves
+    #[arg(short, long)]
+    keep_going: bool,
     /// Write the results to a JUnit XML file
     #[arg(long, value_name = "FILE")]
     junit: Option<PathBuf>,
@@ -116,11 +119,19 @@ pub fn main() -> ExitCode {
     // What it leaves behind is a dead run's, which the next one clears.
     let stop = ctrlc::set_handler(|| {
         crate::process::kill_all();
+        crate::progress::begin(0);
         eprintln!("stopped");
         std::process::exit(130);
     });
     if let Err(e) = stop {
         eprintln!("warning: cannot handle Ctrl-C: {e}");
+    }
+    let (Command::Build(BuildArgs { common, .. })
+    | Command::Test(TestArgs { common, .. })
+    | Command::Query(QueryArgs { common, .. })
+    | Command::Compdb(CompdbArgs { common, .. })) = &command;
+    if !common.verbose {
+        crate::progress::start();
     }
     let done = match &command {
         Command::Build(args) => build(args).map(|good| if good { 0 } else { 1 }),
@@ -132,10 +143,6 @@ pub fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err((e, code)) => {
             eprintln!("error: {e}");
-            let (Command::Build(BuildArgs { common, .. })
-            | Command::Test(TestArgs { common, .. })
-            | Command::Query(QueryArgs { common, .. })
-            | Command::Compdb(CompdbArgs { common, .. })) = &command;
             if let Some(root) = manifest::around(&common.directory).filter(|_| code == 2) {
                 eprintln!("{} looks like the workspace; run robin there, or with -C", root.display());
             }
@@ -220,18 +227,26 @@ fn test(args: &TestArgs) -> Outcome<bool> {
         }
     };
     // A request without targets would be one for everything.
+    let needs_build = targets.clone();
     let targets: Vec<String> = targets.into_iter().collect();
     let requests = if targets.is_empty() { vec![] } else { vec![Request { resolved, targets }] };
-    let options = options(&args.common, false).map_err(mistake)?;
+    let options = options(&args.common, args.keep_going).map_err(mistake)?;
     let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
-    if !report.failures.is_empty() {
+    if !report.failures.is_empty() && !args.keep_going {
         return Ok(false);
     }
     let paths: BTreeMap<String, String> = {
         let tools = programs.iter().map(|(name, path)| (name.clone(), path.display().to_string()));
         tools.chain(report.programs.iter().map(|((_, name), path)| (name.clone(), path.clone()))).collect()
     };
+    let mut unbuilt = BTreeMap::new();
     for (name, test) in &mut tests {
+        let passed = test.args.iter().chain(test.env.values()).flat_map(|text| resolve::names(text));
+        let mut needed = std::iter::once(test.run.clone()).chain(passed);
+        if let Some(program) = needed.find(|program| needs_build.contains(program) && !paths.contains_key(program)) {
+            unbuilt.insert(name.clone(), format!("`{program}` was not built"));
+            continue;
+        }
         for text in test.args.iter_mut().chain(test.env.values_mut()) {
             let filled = resolve::expand(text, |name| paths.get(name).cloned());
             *text = filled.map_err(|e| failure(Error(format!("{}: test `{name}`: {e}", test.file))))?;
@@ -243,7 +258,9 @@ fn test(args: &TestArgs) -> Outcome<bool> {
         Some((emulator, args)) => (name, (emulator.clone(), [&args[..], &[path]].concat())),
     });
     let programs = programs.chain(built).collect();
-    test::run(&ws.root, &args.build, &tests, &programs, &options, args.junit.as_deref()).map_err(failure)
+    let plan = test::Plan { build: &args.build, tests: &tests, programs: &programs, unbuilt: &unbuilt };
+    let passed = test::run(&ws.root, &plan, &options, args.junit.as_deref()).map_err(failure)?;
+    Ok(passed && report.failures.is_empty())
 }
 
 fn query(args: &QueryArgs) -> Outcome<()> {
@@ -289,7 +306,7 @@ fn compdb(args: &CompdbArgs) -> Outcome<bool> {
     eprint!("wrote {count} commands to {} in {seconds:.2} s", output.display());
     match report.failures.len() {
         0 => eprintln!(),
-        errors => eprintln!(", with {errors} errors"),
+        errors => eprintln!(", with {}", counted(errors, "error")),
     }
     Ok(report.failures.is_empty())
 }
@@ -406,9 +423,14 @@ fn run(args: &CommonArgs, ws: &manifest::Workspace, requests: Vec<Request>, opti
     if report.failures.is_empty() {
         eprintln!("built {} units in {seconds:.2} s: {} actions run", report.units, report.ran.len());
     } else {
-        eprintln!("failed after {seconds:.2} s: {} errors", report.failures.len());
+        eprintln!("failed after {seconds:.2} s: {}", counted(report.failures.len(), "error"));
     }
     Ok(report)
+}
+
+/// Such as `1 error` or `2 errors`.
+fn counted(number: usize, what: &str) -> String {
+    format!("{number} {what}{}", if number == 1 { "" } else { "s" })
 }
 
 fn write_report(args: &CommonArgs, report: &exec::Report) -> Result<()> {

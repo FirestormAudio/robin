@@ -350,8 +350,8 @@ impl Files {
     }
 
     /// Remembers this run's hashes for the next one, except those of files too new to trust. `aside` is a path for the
-    /// unfinished file.
-    pub fn save(&self, aside: &Path) -> Result<()> {
+    /// unfinished file. With `prune`, it forgets files that are gone.
+    pub fn save(&self, aside: &Path, prune: bool) -> Result<()> {
         let mut all = self.before.clone();
         for (path, known) in self.now.lock().unwrap().iter() {
             if known.settled {
@@ -359,6 +359,9 @@ impl Files {
             } else {
                 all.remove(path)
             };
+        }
+        if prune {
+            all.retain(|path, _| self.root.join(path).exists());
         }
         if all == self.before {
             return Ok(());
@@ -444,7 +447,7 @@ mod tests {
         put(dir.path(), "x", "one", None);
         let first = Files::open(dir.path(), false);
         assert_eq!(first.hash("x").unwrap(), Hash::of_bytes(b"one"));
-        first.save(&dir.path().join("aside")).unwrap();
+        first.save(&dir.path().join("aside"), false).unwrap();
         assert!(Files::open(dir.path(), false).remembered().is_empty(), "too new to trust its timestamp");
         put(dir.path(), "x", "two", None);
         assert_eq!(first.hash("x").unwrap(), Hash::of_bytes(b"one"), "one answer per run");
@@ -459,7 +462,7 @@ mod tests {
         let first = Files::open(dir.path(), false);
         first.hash("x").unwrap();
         assert!(first.unchanged("x"));
-        first.save(&dir.path().join("aside")).unwrap();
+        first.save(&dir.path().join("aside"), false).unwrap();
         put(dir.path(), "x", "two", Some(Duration::ZERO));
         assert_eq!(Files::open(dir.path(), true).hash("x").unwrap(), Hash::of_bytes(b"two"));
     }
@@ -472,7 +475,7 @@ mod tests {
         // A file is trusted by its status-change time too, and that is now: wait it out.
         std::thread::sleep(Duration::from_millis(2100));
         first.hash("x").unwrap();
-        first.save(&dir.path().join("aside")).unwrap();
+        first.save(&dir.path().join("aside"), false).unwrap();
         assert_eq!(Files::open(dir.path(), false).remembered(), ["x"]);
         assert!(Files::open(dir.path(), true).remembered().is_empty());
         assert!(first.hash("gone").unwrap_err().to_string().contains("gone"));

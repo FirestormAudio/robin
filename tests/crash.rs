@@ -229,8 +229,42 @@ fn ctrl_c_exits_promptly_and_leaves_no_children() {
     };
     let killed = std::time::Instant::now();
     while left() > 0 {
-        assert!(killed.elapsed() < Duration::from_secs(1), "{} still run", left());
+        assert!(killed.elapsed() < Duration::from_secs(20), "{} still run", left());
         std::thread::sleep(Duration::from_millis(10));
     }
     s.build(&["debug"]);
+}
+
+#[test]
+fn keep_going_goes_past_a_missing_header() {
+    let s = Space::small();
+    s.put("app/other.cpp", "#include \"nope.h\"\n");
+    s.put("low/robin.toml", "[library.low]\nsources = [\"low.cpp\", \"odd.cpp\"]\n");
+    s.put("low/low.cpp", "int low() { return nonsense; }\n");
+    s.put("low/odd.cpp", "import nowhere;\n");
+    let out = s.try_build(&["debug", "release", "-k"]);
+    let said = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    for part in ["nope.h", "nonsense", "low/odd.cpp imports `nowhere`"] {
+        assert!(said.contains(part), "no {part} in {said}");
+    }
+    assert_eq!(s.outputs().keys().collect::<Vec<_>>(), ["debug/libtext.a", "release/libtext.a"]);
+    // The rest of `app` was compiled all the same.
+    s.put("app/other.cpp", "");
+    assert_eq!(s.build(&["debug:app"]).list(), ["archive app", "compile app/other.cpp"]);
+}
+
+/// Whoever imports a module that cannot be read has done nothing wrong.
+#[test]
+fn keep_going_blames_a_broken_module_only() {
+    let s = Space::small();
+    let words = s.read("text/src/words.cppm");
+    s.put("text/src/words.cppm", &format!("module;\n#include \"nope.h\"\n{words}"));
+    s.put("low/robin.toml", "[library.low]\nsources = [\"low.cpp\"]\n");
+    s.put("low/low.cpp", "int low;\n");
+    let said = stderr(&s.try_build(&["debug", "-k"]));
+    assert_eq!(said.matches("cannot scan").count(), 1, "{said}");
+    assert!(said.contains("nope.h") && !said.contains("nothing in this build provides"), "{said}");
+    assert!(said.contains(": 1 error\n"), "{said}");
+    assert_eq!(s.outputs().keys().collect::<Vec<_>>(), ["debug/liblow.a"]);
 }

@@ -28,7 +28,7 @@ impl Runner<'_> {
         let last = self.cache.get::<u64>(Kind::Stats, stat);
         // Nobody else may replace the library before it is copied.
         let whole = root.join(&folder).display().to_string();
-        let Some(_claim) = self.claims.try_claim(Hash::of(&[b"cargo", whole.as_bytes()]))? else {
+        let Some(_claim) = self.claims.try_claim(tidy::cargo_claim(&root.join(&folder)))? else {
             return Ok(Turn::Claimed);
         };
         // rustup installs the toolchain that a folder names when it is first used there, and fails if that happens twice
@@ -44,6 +44,14 @@ impl Runner<'_> {
         let Some(_slot) = self.budget.try_take(last.map_or(LARGE, |peak| peak + peak / 10))? else {
             return Ok(Turn::Full);
         };
+        let used = root.join(&folder).join(tidy::CARGO_USED);
+        if used.is_file() {
+            tidy::used(&used);
+        } else {
+            // Without it, the folder goes sooner.
+            let _ = std::fs::create_dir_all(root.join(&folder)).and_then(|()| std::fs::write(&used, ""));
+        }
+        let _doing = crate::progress::doing(format!("cargo {name}"));
         // More cores if there are any to spare, but no more than half of them.
         let mut more = Vec::new();
         while more.len() + 1 < self.budget.cores() / 2 {
@@ -65,7 +73,7 @@ impl Runner<'_> {
         let cmd = command(args)?;
         let line = format!("{} {}", cmd.program.display(), cmd.args.join(" "));
         if self.options.verbose {
-            eprintln!("{line}");
+            crate::progress::say(&line);
         }
         let done = crate::process::run(&cmd, &root.join(&self.scratch))?;
         let said = String::from_utf8_lossy(&done.stderr).trim_end().to_string();

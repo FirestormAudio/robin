@@ -97,6 +97,9 @@ The library is written to `.robin/out/debug/libgreet.a`. Robin keeps all its fil
 which Git ignores. It removes those that no build has used for two weeks, and the outputs of targets that no longer
 exist.
 
+Robin starts nothing new after a failure. With `--keep-going`, or `-k`, it does all the work that does not depend on
+what failed, and then shows every error.
+
 ## Tests
 
 A test runs an executable, in the workspace's root folder. It fails if the program does not exit with 0, takes longer
@@ -149,6 +152,7 @@ args = ["scripts/check_size.py", "{hello}"]
 robin test debug                 # build and run all tests with the build `debug`
 robin test debug greet 'net*'    # those whose names contain `greet` or start with `net`
 robin test debug --label fast --junit results.xml
+robin test debug --keep-going    # if some do not build, run the others; those count as failed
 ```
 
 ## Unity batches

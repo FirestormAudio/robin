@@ -7,6 +7,7 @@ pub mod files;
 pub mod graph;
 pub mod manifest;
 pub mod process;
+pub mod progress;
 pub mod resolve;
 pub mod rules;
 pub mod scan;

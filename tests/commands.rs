@@ -74,3 +74,14 @@ fn check_inputs_leaves_what_robin_provides() {
     s.edit("app/robin.toml", "\"{gen}\"", "\"{gen}\", \"{second}\"");
     s.build(&["debug", "--check-inputs"]);
 }
+
+#[test]
+fn keep_going_goes_past_a_failed_command() {
+    let s = space("");
+    s.put("gen.py", "import sys\nsys.exit('no luck')\n");
+    let out = s.try_build(&["debug", "release", "-k"]);
+    let said = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert_eq!(said.matches("no luck").count(), 1, "{said}");
+    assert_eq!(s.outputs().keys().collect::<Vec<_>>(), ["debug/libtext.a", "release/libtext.a"]);
+}

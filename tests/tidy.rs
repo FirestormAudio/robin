@@ -112,3 +112,52 @@ fn outputs_go_when_a_target_changes_kind_or_leaves_a_build() {
     s.build(&["debug"]);
     assert!(is_there("debug/prog.link.json") && !is_there("release/libprog.a"));
 }
+
+#[test]
+fn hashes_of_files_that_are_gone_are_forgotten() {
+    let s = Space::small();
+    s.put("app/more.cpp", "int more;\n");
+    s.edit("app/robin.toml", "\"app.cpp\"", "\"app.cpp\", \"more.cpp\"");
+    // One that has just changed is not remembered.
+    std::thread::sleep(Duration::from_millis(2100));
+    s.build(&["debug"]);
+    assert!(s.read(".robin/hashes.json").contains("app/more.cpp"));
+    s.edit("app/robin.toml", ", \"more.cpp\"", "");
+    fs::remove_file(s.root.join("app/more.cpp")).unwrap();
+    age(&s, ".robin/swept", 2);
+    s.build(&["debug"]);
+    let left = s.read(".robin/hashes.json");
+    assert!(!left.contains("app/more.cpp") && left.contains("app/app.cpp"));
+}
+
+#[test]
+fn folders_for_compile_commands_go_with_their_targets() {
+    let s = Space::small();
+    s.put("low/robin.toml", "[library.low]\nsources = [\"low.cpp\"]\n");
+    s.put("low/low.cpp", "int low;\n");
+    for build in ["debug", "release"] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_robin"));
+        command.args(["compdb", build, "-C"]).arg(&s.root).env("ROBIN_CACHE", &s.cache);
+        assert!(command.output().unwrap().status.success());
+    }
+    fs::remove_dir_all(s.root.join("low")).unwrap();
+    s.edit("robin.toml", "[build.release]", "[build.other]");
+    s.build(&["debug"]);
+    let is_there = |path: &str| s.root.join(".robin/compdb").join(path).exists();
+    assert!(is_there("debug/app") && !is_there("debug/low") && !is_there("release"));
+}
+
+#[test]
+fn a_dependency_nobody_used_for_long_goes_and_comes_back() {
+    let s = Space::small();
+    s.build(&["debug"]);
+    for name in ["old", "new"] {
+        s.put(&format!(".robin/fetch/{name}/deep/x.h"), "x");
+        s.put(&format!(".robin/fetched/{name}"), "x");
+    }
+    age(&s, ".robin/fetched/old", 20);
+    age(&s, ".robin/swept", 2);
+    s.build(&["debug"]);
+    assert!(!s.root.join(".robin/fetch/old").exists() && !s.root.join(".robin/fetched/old").exists());
+    assert!(s.root.join(".robin/fetch/new/deep/x.h").exists());
+}
