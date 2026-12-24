@@ -1,7 +1,7 @@
 //! Evaluates rule files and calls the rules in them.
 use super::{Attribute, Call, Made, Rule, Type};
 use crate::files::{self, Hash};
-use crate::{Error, Result, fail};
+use crate::{Error, Result, fail, layout};
 use serde_json::Value as Json;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module};
@@ -39,7 +39,7 @@ fn natives(builder: &mut GlobalsBuilder) {
             return Err(mistake(format!("`{name}` cannot be the name of a file; use one like `folder/x.cpp`")));
         }
         let hash = Hash::of(&[name.as_bytes(), text.as_bytes()]).to_string();
-        let path = format!(".robin/gen/{}/{name}", &hash[..16]);
+        let path = format!("{}/{}/{name}", layout::GEN, &hash[..16]);
         making(eval)?.borrow_mut().files.insert(path.clone(), text.to_string());
         Ok(path)
     }

@@ -111,7 +111,7 @@ fn mistakes_are_named() {
     refused(&with("\"effect.clap\"", "\"../effect.clap\""), "`file` is a name, not a path");
     refused(&with("\"effect.clap\"", "\"\""), "`file` is a name, not a path");
     refused(&with("\"effect.clap\"", "\"libinner.a\""), "`libinner.a` is the output of plugin `effect` too");
-    refused(&with("[library.inner]", "[library.inner]\nfile = \"x\""), "`file` means nothing here");
+    refused(&with("[library.inner]", "[library.inner]\nfile = \"x\""), "`file` is for plugins");
     refused(&with("deps = [\"inner\"]", "when.dev.file = \"x\""), "`file` cannot appear inside `when`");
     let s = space();
     s.edit("robin.toml", "[profile.dev]", "[preset.p]\nfile = \"x\"\n[profile.dev]");

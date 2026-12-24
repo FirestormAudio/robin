@@ -2,7 +2,7 @@
 use crate::cache::Cache;
 use crate::exec::{self, Options, Request, compdb};
 use crate::fetch::Fetcher;
-use crate::{Error, Result, budget, fail, manifest, process, resolve, test, trim};
+use crate::{Error, Result, budget, fail, layout, manifest, process, resolve, test, trim};
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -333,7 +333,7 @@ fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifes
     let limit = cache_limit().map_err(mistake)?;
     let cache = Cache::open(&cache_folder().map_err(mistake)?).map_err(failure)?;
     // Here too, since a run may end before it builds anything.
-    cache.sweep(&root.join(".robin/tmp"));
+    cache.sweep(&root.join(layout::TMP));
     let fetcher = Fetcher::new(&root, &cache, args.rehash);
     let (mut fetched, mut failed) = (false, false);
     let ws = manifest::load_with(&root, targets.as_ref(), &mut |name, what| {

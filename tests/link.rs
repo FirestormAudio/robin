@@ -155,7 +155,17 @@ fn outside(s: &Space, folder: &str, value: u32) {
 
 #[test]
 fn a_library_that_comes_to_be_found_first_counts() {
-    for flags in ["\"-Lone\", \"-Ltwo_\"", "\"-L\", \"one\", \"-L\", \"two_\""] {
+    let all = [
+        "\"-Lone\", \"-Ltwo_\"",
+        "\"-L\", \"one\", \"-L\", \"two_\"",
+        "\"-Wl,-Lone,-Ltwo_\"",
+        "\"--library-directory=one\", \"-Ltwo_\"",
+        "\"-Xlinker\", \"-Lone\", \"-Xlinker\", \"-Ltwo_\", \"-Wl,-lextra\"",
+        "\"-Wl,--library-path=one,--library-path=two_\"",
+    ];
+    // Apple's linker does not have the last spelling.
+    let count = if cfg!(target_os = "macos") { all.len() - 1 } else { all.len() };
+    for flags in &all[..count] {
         let s = chain("deps");
         outside(&s, "two_", 4);
         let settings = format!("system_libs = [\"extra\"]\nlink_flags = [{flags}]\ndeps");
@@ -236,4 +246,18 @@ fn a_linker_script_counts() {
     s.edit("prog/value.x", "3", "4");
     assert_eq!(links(&s, &["debug:prog"]), ["link prog"]);
     assert_eq!(code(), Some(4));
+}
+
+#[test]
+fn a_file_that_the_link_writes_is_no_input() {
+    let map = if cfg!(target_os = "macos") { "-Wl,-map,prog.map" } else { "-Wl,-Map=prog.map" };
+    for flags in [format!("\"{map}\""), format!("\"{}\"", map.replace('=', ","))] {
+        let s = chain("deps");
+        s.edit("two/robin.toml", "deps", &format!("link_flags = [{flags}]\ndeps"));
+        s.build(&["debug:prog"]);
+        assert!(s.root.join("prog.map").is_file());
+        assert_eq!(links(&s, &["debug:prog"]), Vec::<String>::new());
+        s.edit("two/two.cpp", "+ 1", "+ 2");
+        assert_eq!(links(&s, &["debug:prog"]), ["link prog"]);
+    }
 }

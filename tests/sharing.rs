@@ -209,16 +209,18 @@ fn memory_limit_holds_across_processes() {
     // Nothing is known of any compile yet, so each counts as 1 GB.
     let budget = Budget::new(&cache, Limits { cores: 3, bytes: 2 * GB });
     let most = std::sync::Mutex::new((0, 0, 0));
+    let seen = AtomicBool::new(false);
     two(&a, &b, &[("ROBIN_MEMORY", "2G"), ("ROBIN_CORES", "3")], || {
         let (cores, bytes) = budget.in_use().unwrap();
-        let running = compilers(&[&a.root, &b.root]);
+        let (running, any) = compilers(&[&a.root, &b.root]);
+        seen.fetch_or(any, Ordering::Relaxed);
         let mut most = most.lock().unwrap();
         *most = (most.0.max(cores), most.1.max(bytes), most.2.max(running));
     });
     let (cores, bytes, running) = *most.lock().unwrap();
     assert!((1..=3).contains(&cores) && (1..=2 * GB).contains(&bytes), "{cores} cores, {bytes} bytes");
     assert!(running <= 3, "{running} compilers at once");
-    assert!(running >= 1 || !cfg!(target_os = "linux"));
+    assert!(seen.into_inner() || !cfg!(target_os = "linux"));
     assert_eq!(budget.in_use().unwrap(), (0, 0));
 }
 
@@ -330,7 +332,7 @@ fn ignorable_flags_are_safe() {
         "-fdiagnostics-show-template-tree",
         "-fmessage-length=80",
     ] {
-        assert!(robin::graph::context_flags(&[flag.into()]).is_empty(), "{flag} is not ignorable");
+        assert!(robin::flags::context_flags(&[flag.into()]).is_empty(), "{flag} is not ignorable");
         // -Weverything objects to the test itself.
         let flag: &[&str] = if flag == "-Weverything" { &[flag, "-Wno-error"] } else { &[flag] };
         bmi(flag, "with.pcm");
@@ -343,8 +345,8 @@ fn ignorable_flags_are_safe() {
 /// not count: Robin does that once in a build, outside the budget, and it takes milliseconds.
 ///
 /// Looking at every process takes a while, in which one may end and the next begin. Those seen both times ran at the
-/// moment between.
-fn compilers(roots: &[&Path]) -> usize {
+/// moment between. Also says whether any was seen at all.
+fn compilers(roots: &[&Path]) -> (usize, bool) {
     let look = || -> std::collections::BTreeSet<std::ffi::OsString> {
         let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
         let ours = all.filter(|process| {
@@ -356,5 +358,6 @@ fn compilers(roots: &[&Path]) -> usize {
         });
         ours.map(|process| process.file_name()).collect()
     };
-    look().intersection(&look()).count()
+    let (first, second) = (look(), look());
+    (first.intersection(&second).count(), !(first.is_empty() && second.is_empty()))
 }

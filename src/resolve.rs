@@ -1,9 +1,9 @@
 //! Turns the manifests and a build name into compile units with their flags.
-use crate::graph::TAKES_VALUE;
+use crate::flags::{TAKES_VALUE, includes_file};
 use crate::manifest::{
     Command, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, When, Workspace, glob,
 };
-use crate::{Error, Result, fail, fetch, files};
+use crate::{Error, Result, fail, files, layout};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a source is written in.
@@ -336,12 +336,6 @@ fn take_included(flags: &mut Vec<String>) -> Vec<String> {
     included
 }
 
-/// Whether `flag` includes a file before the source, which it names itself or in the next argument.
-fn includes_file(flag: &str) -> bool {
-    ["-include", "-imacros", "--include", "--imacros"].iter().any(|f| flag.starts_with(f))
-        && !flag.starts_with("-include-pch")
-}
-
 fn sanitizers(profile: &Profile) -> Option<String> {
     (!profile.sanitize.is_empty()).then(|| format!("-fsanitize={}", profile.sanitize.join(",")))
 }
@@ -572,9 +566,10 @@ impl<'a> Active<'a> {
             Intent::Debug => ("debug", &profile.debug),
         };
         let optimises = [&profile.speed, &profile.size, &profile.debug].iter().any(|flags| flags.is_some());
-        if flags.is_none() && chosen.is_some() && optimises {
+        if flags.is_none() && optimises {
+            let who = if chosen.is_some() { "this asks for" } else { "all that do not choose get" };
             let profile = self.profile;
-            fail!("`optimize = \"{name}\"`: the profile `{profile}` has no `{name}`; give it one, which may be empty");
+            fail!("the profile `{profile}` has no `{name}`, which {who}; give it one, which may be empty");
         }
         Ok(flags.as_deref().unwrap_or_default())
     }
@@ -644,7 +639,7 @@ impl<'a> Active<'a> {
                 return Some(link(self.toolchain, name));
             }
             if self.ws.fetches.contains(name) {
-                return Some(fetch::folder(name));
+                return Some(layout::fetch(name));
             }
             let later =
                 self.ws.commands.contains_key(name) || self.ws.tools.contains_key(name) || BUILT_IN.contains(&name);
@@ -659,7 +654,7 @@ pub const BUILT_IN: [&str; 3] = ["clang", "out", "flags"];
 
 /// Where the workspace reaches folder `name` of a toolchain, the same in every checkout.
 pub fn link(toolchain: &str, name: &str) -> String {
-    format!(".robin/tc/{toolchain}/{name}")
+    format!("{}/{toolchain}/{name}", layout::TOOLCHAINS)
 }
 
 /// Replaces each `{name}` in `text` with what `value` gives for it.

@@ -80,7 +80,7 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
     };
     check_version(&version).map_err(|e| Error(format!("{} is {e}", clang.display())))?;
 
-    let resources = std::fs::canonicalize(&resources).map(crate::manifest::plain).unwrap_or(resources.into());
+    let resources = std::fs::canonicalize(&resources).map(crate::files::plain).unwrap_or(resources.into());
     let resources = match resources.strip_prefix(&root) {
         Ok(inside) => format!("{}/{}", link(name, "root"), text(inside)?.replace('\\', "/")),
         Err(_) => text(&resources)?.to_string(),
@@ -243,14 +243,14 @@ fn text(path: &Path) -> Result<&str> {
 
 fn real(path: &Path) -> Result<PathBuf> {
     match std::fs::canonicalize(path) {
-        Ok(path) => Ok(crate::manifest::plain(path)),
+        Ok(path) => Ok(crate::files::plain(path)),
         Err(e) => fail!("cannot open {}: {e}", path.display()),
     }
 }
 
 /// Points `at` to the folder `target`, unless it does already.
 pub fn make_link(at: &Path, target: &Path) -> Result<()> {
-    let is_made = || std::fs::canonicalize(at).is_ok_and(|p| crate::manifest::plain(p) == target);
+    let is_made = || std::fs::canonicalize(at).is_ok_and(|p| crate::files::plain(p) == target);
     let make = || -> std::io::Result<()> {
         std::fs::create_dir_all(at.parent().expect("a link has a folder"))?;
         // Made elsewhere and moved, so that nobody finds it half made.

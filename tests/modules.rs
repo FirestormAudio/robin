@@ -479,3 +479,59 @@ fn std_manifest_can_have_absolute_paths() {
     let list = s.build(&["debug"]).list();
     assert!(list.iter().any(|ran| ran.ends_with(&source("std.cppm"))), "{list:?}");
 }
+
+#[test]
+fn a_dependencys_new_file_counts_for_a_macro() {
+    let s = with_extra(
+        "sources = [\"a.cpp\"]\ninclude_dirs = [\"{dep}\"]\n",
+        "a.cpp",
+        "#include \"dep.h\"\n#if __has_include(CONFIG)\n#include CONFIG\n#endif\nint a = VALUE;\n",
+    );
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command.args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-C"]).arg(s.root.join("dep"));
+        let out = command.args(args).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let text = s.read("robin.toml");
+    let pin = |commit: &str| {
+        s.put("deps/dep.toml", "");
+        s.put(
+            "robin.toml",
+            &format!("{text}\n[fetch.dep]\ngit = \"dep\"\ncommit = \"{commit}\"\nmanifest = \"deps/dep.toml\"\n"),
+        );
+    };
+    let header = "#define CONFIG <config.h>\n#if !__has_include(CONFIG)\n#define VALUE 1\n#endif\n";
+    s.put("dep/dep.h", header);
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    pin(&git(&["rev-parse", "HEAD"]));
+    s.build(&["debug:extra"]);
+    s.put("dep/config.h", "#define VALUE 2\n");
+    git(&["add", "."]);
+    git(&["commit", "-qm", "two"]);
+    pin(&git(&["rev-parse", "HEAD"]));
+    assert!(s.build(&["debug:extra"]).list().contains(&"compile extra/a.cpp".into()));
+}
+
+#[test]
+fn include_directory_keeps_its_value() {
+    let s = with_extra(
+        "sources = [\"a.cpp\"]\nflags = [\"--include-directory\", \"extra/hd\"]\n",
+        "a.cpp",
+        "#include <hd.h>\n",
+    );
+    s.put("extra/hd/hd.h", "int hd;\n");
+    s.build(&["debug:extra"]);
+}
+
+#[test]
+fn a_profile_that_optimises_says_what_targets_get_by_default() {
+    let s = Space::small();
+    s.edit("robin.toml", "speed = [\"-Og\"]", "size = [\"-Oz\"]");
+    let out = s.try_build(&["debug"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("profile `dev`") && stderr(&out).contains("`speed`"), "{}", stderr(&out));
+}

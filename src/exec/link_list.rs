@@ -46,9 +46,10 @@ impl Runner<'_> {
                 let path = kept(blob, &plan.resolved.library(library).output);
                 match from.action {
                     // Those are not in the cache.
-                    Action::Cargo => self.copy_local(&format!(".robin/link/{blob}.a"), blob, &path)?,
+                    Action::Cargo => self.copy_local(&layout::link_input(blob, "a"), blob, &path)?,
                     _ => self.place(blob, &path)?,
                 }
+                layout::used(&self.ws.root.join(&path));
                 archives.push(Archive {
                     target: library.clone(),
                     kind: plan.resolved.library(library).kind.to_string(),
@@ -88,7 +89,7 @@ impl Runner<'_> {
         if !std::fs::read(&file).is_ok_and(|there| there == text) {
             self.files.forget(&path);
             let aside = self.ws.root.join(&self.scratch).join(self.cache.scratch_name());
-            crate::cache::write_whole(&file, &text, &aside)?;
+            files::write_whole(&file, &text, &aside)?;
             self.note("list", node);
         }
         Ok(Turn::Done(Made::default()))
@@ -97,5 +98,5 @@ impl Runner<'_> {
 
 /// Where a file of a list is.
 fn kept(blob: Hash, name: &str) -> String {
-    format!(".robin/link/{}/{name}", &blob.to_string()[..16])
+    format!("{}/{name}", layout::by_contents(layout::LINK, blob))
 }

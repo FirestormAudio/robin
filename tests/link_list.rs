@@ -124,7 +124,7 @@ fn has_the_objects_of_std() {
 fn is_no_library_or_program() {
     let s = space();
     s.edit("list/robin.toml", "deps", "flags = [\"-g\"]\ndeps");
-    refused(&s, "link list `bundle`: `flags` means nothing here");
+    refused(&s, "link list `bundle`: `flags` is for libraries, executables and plugins");
     s.edit("list/robin.toml", "flags = [\"-g\"]\n", "");
     s.edit("one/robin.toml", "[library.extra]", "[library.extra]\ndeps = [\"bundle\"]");
     refused(&s, "`bundle` is a link list, which nothing can depend on");
@@ -199,4 +199,15 @@ fn its_dependencies_are_fetched() {
     s.edit("list/robin.toml", "[\"two\"]", "[\"two\", \"far\"]");
     let out = s.try_build(&["debug:bundle"]);
     assert!(!out.status.success() && stderr(&out).contains("no/such/repository"), "{}", stderr(&out));
+}
+
+#[test]
+fn finds_a_script_joined_to_its_flag() {
+    let s = space();
+    s.put("list/a.ld", "one");
+    for flag in ["-Tlist/a.ld", "-Wl,-Tlist/a.ld", "-Wl,-T,list/a.ld"] {
+        s.put("list/robin.toml", &format!("[link_list.bundle]\ndeps = [\"two\"]\nlink_flags = [\"{flag}\"]\n"));
+        s.build(&["debug:bundle"]);
+        assert_eq!(texts(&list(&s, "debug")["files"], "path"), ["list/a.ld"], "{flag}");
+    }
 }

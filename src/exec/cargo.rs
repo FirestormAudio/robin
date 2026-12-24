@@ -1,4 +1,5 @@
 //! Static libraries that Cargo builds. Cargo itself knows whether there is anything to do, so it always runs.
+use super::commands::within;
 use super::*;
 
 impl Runner<'_> {
@@ -8,7 +9,7 @@ impl Runner<'_> {
         // Each set of features has a folder of its own, so that builds do not undo each other's work.
         let mut variant = Key::new("cargo 1");
         cargo.features.iter().chain(&cargo.target).for_each(|part| variant.add(part));
-        let folder = format!(".robin/cargo/{name}-{}", &variant.finish().to_string()[..8]);
+        let folder = format!("{}/{name}-{}", layout::CARGO, &variant.finish().to_string()[..8]);
         let root = &self.ws.root;
         let command = |args| -> Result<Cmd> {
             // Cargo and rustup need the user's own settings.
@@ -46,7 +47,7 @@ impl Runner<'_> {
         };
         let used = root.join(&folder).join(tidy::CARGO_USED);
         if used.is_file() {
-            tidy::used(&used);
+            layout::used(&used);
         } else {
             // Without it, the folder goes sooner.
             let _ = std::fs::create_dir_all(root.join(&folder)).and_then(|()| std::fs::write(&used, ""));
@@ -100,9 +101,9 @@ impl Runner<'_> {
         // It may hold the paths of this checkout, so it is not kept in the cache, only beside the other link inputs.
         let made = files::normal(&within(root, &library));
         let hash = self.files.hash(&made)?;
-        let input = format!(".robin/link/{hash}.a");
+        let input = layout::link_input(hash, "a");
         self.copy_local(&made, hash, &input)?;
-        tidy::used(&root.join(&input));
+        layout::used(&root.join(&input));
         if plan.wanted.is_empty() || plan.wanted.contains(name) {
             let file = &plan.resolved.library(name).output;
             self.copy_local(&made, hash, &self.output(&plan.build, file, name))?;
@@ -122,7 +123,7 @@ impl Runner<'_> {
         let target = root.join(to);
         std::fs::create_dir_all(target.parent().expect("it is in a folder")).map_err(failed)?;
         self.files.forget(to);
-        let done = crate::cache::replace(&aside, &target).map_err(failed);
+        let done = files::replace(&aside, &target).map_err(failed);
         // On Windows, another build that has just put it there may have it open.
         if done.is_err() && self.files.hash(to).is_ok_and(|there| there == hash) { Ok(()) } else { done }
     }

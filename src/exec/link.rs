@@ -1,4 +1,5 @@
 //! Links executables and plugins.
+use super::commands::within;
 use super::*;
 use crate::manifest;
 use crate::resolve::Library;
@@ -22,7 +23,7 @@ impl Runner<'_> {
                 (Some(archive), _) => (archive, "a"),
                 (None, object) => (object.expect("a link's inputs are objects and archives"), "o"),
             };
-            let path = format!(".robin/link/{blob}.{ending}");
+            let path = layout::link_input(blob, ending);
             match input.archive {
                 Some(_) if is_whole(plan, program, &plan.nodes[*from].library) => listed.extend(whole(&path)),
                 _ => listed.push(path.clone()),
@@ -113,7 +114,8 @@ impl Runner<'_> {
         let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
         let (out, list) = (format!("{aside}.out"), format!("{aside}.d"));
         let mut args = args.to_vec();
-        let candidates = candidates(&args);
+        // One that comes to be there, even during the link, could be found first.
+        let absent = candidates(&args).into_iter().filter(|path| !root.join(path).exists()).collect();
         if cfg!(target_os = "macos") {
             // The debug information names the objects, which should not depend on the checkout.
             args.extend([format!("-Wl,-dependency_info,{list}"), "-Wl,-oso_prefix,.".into()]);
@@ -137,7 +139,9 @@ impl Runner<'_> {
         for path in read {
             let path = files::normal(&within(root, &path));
             // The key has Robin's own inputs already.
-            if path.starts_with(".robin/link/") || path.starts_with(".robin/tmp/") || !root.join(&path).is_file() {
+            if [layout::LINK, layout::TMP].iter().any(|own| files::inside(&path, own).is_some())
+                || !root.join(&path).is_file()
+            {
                 continue;
             }
             let Some(hash) = self.files.hash_read(&path, start)? else {
@@ -148,8 +152,6 @@ impl Runner<'_> {
         }
         deps.sort();
         deps.dedup();
-        // One that comes to be there could be found first.
-        let absent = candidates.into_iter().filter(|path| !root.join(path).exists()).collect();
         let outputs = vec![(name.to_string(), self.cache.put_file(&root.join(&out))?)];
         for file in [out, list] {
             let _ = std::fs::remove_file(root.join(file));
@@ -161,7 +163,7 @@ impl Runner<'_> {
     /// and in the folder of outputs, as the same file if the disk can do that.
     fn place_program(&self, plan: &Planned, program: &Library, blob: Hash) -> Result<()> {
         let (root, name) = (&self.ws.root, &program.name);
-        let own = format!(".robin/run/{}/{}", &blob.to_string()[..16], program.output);
+        let own = format!("{}/{}", layout::by_contents(layout::RUN, blob), program.output);
         self.place(blob, &own)?;
         files::make_executable(&root.join(&own))?;
         self.programs.lock().unwrap().insert((plan.build.clone(), name.clone()), own.clone());
@@ -173,7 +175,7 @@ impl Runner<'_> {
             let aside = root.join(&self.scratch).join(self.cache.scratch_name());
             let linked = std::fs::create_dir_all(to.parent().expect("it is in a folder"))
                 .and_then(|()| std::fs::hard_link(root.join(&own), &aside))
-                .and_then(|()| crate::cache::replace(&aside, &to));
+                .and_then(|()| files::replace(&aside, &to));
             if linked.is_err() {
                 self.copy_out(blob, &to)?;
             }
@@ -198,26 +200,35 @@ fn whole(path: &str) -> Vec<String> {
 
 /// The files in the folders of `args`' `-L` that could be a library of its `-l`.
 fn candidates(args: &[String]) -> Vec<String> {
-    let values = |flag: &str| -> Vec<&str> {
+    let parts = flags::parts(args);
+    let values = |short: &str, long: &[&str]| -> Vec<&str> {
         let mut found = Vec::new();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            match arg.strip_prefix(flag) {
-                Some("") => found.extend(args.next().map(|next| next.as_str())),
-                Some(value) => found.push(value),
-                None => {}
+        let mut parts = parts.iter();
+        while let Some(part) = parts.next() {
+            let named = long.iter().find_map(|long| part.trim_start_matches('-').strip_prefix(long));
+            match named.filter(|rest| part.starts_with('-') && (rest.is_empty() || rest.starts_with('='))) {
+                Some("") => found.extend(parts.next()),
+                Some(value) => found.push(&value[1..]),
+                None => match part.strip_prefix(short) {
+                    Some("") => found.extend(parts.next()),
+                    Some(value) => found.push(value),
+                    None => {}
+                },
             }
         }
         found
     };
-    let names: Vec<String> = values("-l")
+    let names: Vec<String> = values("-l", &["library"])
         .iter()
         .flat_map(|name| match name.strip_prefix(':') {
             Some(file) => vec![file.to_string()],
             None => ["so", "a", "dylib", "tbd"].iter().map(|ending| format!("lib{name}.{ending}")).collect(),
         })
         .collect();
-    values("-L").iter().flat_map(|folder| names.iter().map(move |name| format!("{folder}/{name}"))).collect()
+    values("-L", &["library-path", "library-directory"])
+        .iter()
+        .flat_map(|folder| names.iter().map(move |name| format!("{folder}/{name}")))
+        .collect()
 }
 
 /// The files Apple's linker says it read. Each record is a byte that tells its kind, a path and a zero.

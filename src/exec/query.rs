@@ -104,7 +104,7 @@ impl Runner<'_> {
                 Action::Bmi => {}
                 Action::Compile { .. } => target.sources.push(self.source(&plan, node, &modules)?),
                 Action::Archive | Action::Cargo | Action::Link | Action::List => {
-                    target.outputs.push(output_path(&plan.build, &resolved.library(&node.subject).output));
+                    target.outputs.push(layout::output(&plan.build, &resolved.library(&node.subject).output));
                 }
             }
         }
@@ -141,7 +141,7 @@ fn about(test: &Test, build: &str) -> TestInfo {
         env: test.env.clone().into_iter().collect(),
         labels: test.labels.clone(),
         timeout: test.timeout,
-        output: test.output.as_ref().map(|file| output_path(build, file)),
+        output: test.output.as_ref().map(|file| layout::output(build, file)),
         folder: folder(&test.file),
     }
 }
