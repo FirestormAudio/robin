@@ -90,10 +90,7 @@ impl Runner<'_> {
         self.forget_problems();
         let plan = self.plan(request)?;
         let nodes = &plan.nodes;
-        let libraries: HashSet<&str> = match request.targets.as_slice() {
-            [] => plan.resolved.libraries.iter().map(|l| l.name.as_str()).collect(),
-            targets => targets.iter().map(String::as_str).collect(),
-        };
+        let libraries: HashSet<&str> = request.targets.iter().map(String::as_str).collect();
         // Without the outputs of a command that failed, there is no telling.
         let is_unknown = |text: &String| plan.resolved.commands.keys().any(|c| text.contains(&format!("{{{c}}}")));
         let is_listed = |node: &Node| {

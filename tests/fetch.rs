@@ -112,11 +112,20 @@ fn branch_name_is_refused() {
 
 #[test]
 fn a_dependency_that_only_a_list_names_is_fetched() {
-    let (s, _) = from_git();
-    s.edit("app/robin.toml", ", \"dep\"]", "]\nwhen.debug.sources = [\"@more.txt\"]\nuse = [\"dep_headers\"]");
-    s.put("app/more.txt", "{dep}/src/dep.cpp\n");
-    s.put("robin.toml", &(s.read("robin.toml") + "\n[preset.dep_headers]\nflags = [\"-I.robin/fetch/dep/include\"]\n"));
-    assert!(s.build(&["debug:app"]).list().contains(&"compile .robin/fetch/dep/src/dep.cpp".to_string()));
+    for line in ["sources", "when.debug.sources"] {
+        let (s, _) = from_git();
+        s.edit("app/robin.toml", ", \"dep\"]", "]\nuse = [\"dep_headers\"]");
+        s.put("app/more.txt", "{dep}/src/dep.cpp\n");
+        if line == "sources" {
+            s.edit("app/robin.toml", "sources = [", "sources = [\"@more.txt\", ");
+        } else {
+            s.edit("app/robin.toml", "use = ", "when.debug.sources = [\"@more.txt\"]\nuse = ");
+        }
+        let preset = "\n[preset.dep_headers]\nflags = [\"-I.robin/fetch/dep/include\"]\n";
+        s.put("robin.toml", &(s.read("robin.toml") + preset));
+        let list = s.build(&["debug:app"]).list();
+        assert!(list.contains(&"compile .robin/fetch/dep/src/dep.cpp".to_string()), "{line}: {list:?}");
+    }
 }
 
 #[test]
@@ -131,6 +140,14 @@ fn unused_dependencies_are_not_fetched() {
         assert!(!s.root.join(".robin/fetch").exists());
         assert!(failure(&s, &["debug:app"]).contains("cannot fetch `dep`"));
     }
+}
+
+#[test]
+fn a_build_that_leaves_out_all_of_the_workspace_builds_nothing() {
+    let (s, _) = from_git();
+    s.edit("app/robin.toml", "[library.app]", "[library.app]\nonly = [\"release\"]");
+    s.edit("text/robin.toml", "[library.text]", "[library.text]\nonly = [\"release\"]");
+    assert_eq!(s.build(&["debug"]).list(), [""; 0]);
 }
 
 #[test]

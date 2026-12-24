@@ -268,7 +268,15 @@ fn checkouts_with_toolchains_of_their_own_share() {
         common::copy_llvm(&s.root.join("llvm"));
         s.put("llvm/include/c++/v1/vector", "#pragma once\ninline int in_vector() { return 1; }\n");
         let report = s.build(&["debug"]);
-        (report.list(), report.scans, s.outputs(), s)
+        // Windows tells a program where it really is, whatever it was started as.
+        let folder = s.dir.path().file_name().unwrap().to_str().unwrap().as_bytes();
+        for (path, bytes) in s.outputs() {
+            assert!(
+                cfg!(windows) || !bytes.windows(folder.len()).any(|w| w == folder),
+                "{path} has the checkout's path"
+            );
+        }
+        (report.list(), report.scans, s.outputs())
     };
     let [first, second] = [0, 1].map(build);
     assert_eq!((first.0, first.1), (vec!["archive a".to_string(), "compile a/a.cpp".into()], 1));
@@ -289,6 +297,43 @@ fn outputs_contain_no_checkout_path() {
         looked += 1;
     }
     assert!(looked > 20, "{looked}");
+}
+
+/// Neither gets anything from the other, and still all their files are the same.
+#[test]
+fn checkouts_build_the_same_bytes() {
+    let build = || {
+        let s = Space::small();
+        s.edit("robin.toml", "speed = [\"-O2\"]", "speed = [\"-O2\"]\nflags = [\"-g\"]\nlto = \"thin\"");
+        s.edit("robin.toml", "flags = [\"-std=c++23\",", "cxx_flags = [\"-std=c++23\"]\nflags = [");
+        let python = "\n[tool.python]\nfind = [\"python3\", \"python\"]\n\n[command.gen]\nrun = [\"{python}\", \"gen.py\", \"{out}\"]\ninputs = [\"gen.py\"]\noutputs = [\"made.cpp\"]\n";
+        s.put("robin.toml", &(s.read("robin.toml") + python));
+        s.put("gen.py", "import sys\nopen(sys.argv[1] + '/made.cpp', 'w').write('int made() { return 1; }\\n')\n");
+        s.put(
+            "many/robin.toml",
+            "[library.many]\nsources = [\"*.cpp\", \"low.c\", \"big.S\", \"{gen}/made.cpp\"]\nunity = 2\n",
+        );
+        for name in ["a", "b", "c"] {
+            s.put(&format!("many/{name}.cpp"), &format!("const char* {name}() {{ return __FILE__; }}\n"));
+        }
+        s.put("many/low.c", "const char* low(void) { return __FILE__; }\n");
+        s.put("many/big.S", ".data\n.globl big\nbig: .long 1\n");
+        // Robin links nothing on Windows, and a Mac's linker signs what it makes.
+        if cfg!(target_os = "linux") {
+            s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\ndeps = [\"many\"]\n");
+            s.put("prog/main.cpp", "int made();\nint main() { return made(); }\n");
+        }
+        s.build(&["debug", "release"]);
+        s
+    };
+    let (first, second) = (build(), build());
+    let (all, others) = (first.outputs(), second.outputs());
+    assert!(all.keys().eq(others.keys()) && all.len() >= 6, "{:?}", all.keys());
+    for (path, bytes) in &all {
+        assert!(*bytes == others[path], "{path} differs");
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(Command::new(second.root.join(".robin/out/release/prog")).status().unwrap().code(), Some(1));
 }
 
 /// Flags that Robin lets a BMI and its importer differ in. Clang must agree, and the object must not depend on it.

@@ -148,7 +148,8 @@ fn what_is_embedded_is_not_read_as_assembly() {
         ("b.s", ".data\nb_data: .incbin \"low/manual.txt\"\n"),
     ]);
     s.put("low/manual.txt", "To embed a file:\n.incbin \\name\n");
-    s.build(&["debug:low"]);
+    let out = s.try_build(&["debug:low"]);
+    assert!(out.status.success() && !stderr(&out).contains("manual.txt"), "{}", stderr(&out));
 }
 
 #[test]

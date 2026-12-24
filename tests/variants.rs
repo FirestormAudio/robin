@@ -57,6 +57,33 @@ fn a_file_that_a_variant_includes_reaches_its_own_modules() {
     assert_eq!((run(&s, "plain"), run(&s, "fast")), ("math 1 100\n".into(), "math 2 200\n".into()));
 }
 
+/// The batches of both have the same names and sources, so nothing but the flags tells them apart.
+#[test]
+fn a_variant_has_batches_of_its_own() {
+    let s = space();
+    s.edit("math/robin.toml", "public.", "unity = 2\npublic.");
+    s.put("math/fast.h", "#define FAST 1\n");
+    s.edit("math/robin.toml", "\"-DFAST=1\"", "\"-include\", \"math/fast.h\"");
+    for name in ["one", "two", "three"] {
+        s.put(
+            &format!("math/{name}.cpp"),
+            &format!("#ifdef FAST\nint {name}() {{ return 2; }}\n#else\nint {name}() {{ return 1; }}\n#endif\n"),
+        );
+    }
+    let sum = "int one();\nint two();\nint three();\nint main() { return one() + two() + three(); }\n";
+    let status = |program: &str| Command::new(s.root.join(".robin/out/debug").join(program)).status().unwrap().code();
+    for program in ["plain", "fast"] {
+        s.put(&format!("{program}/main.cpp"), sum);
+    }
+    let list = s.build(&["debug"]).list();
+    // Two of the three sources, and the third.
+    assert_eq!(list.iter().filter(|ran| ran.contains("_unity_")).count(), 4, "{list:?}");
+    assert_eq!((status("plain"), status("fast")), (Some(3), Some(6)));
+    s.edit("math/three.cpp", "return 2", "return 3");
+    s.build(&["debug"]);
+    assert_eq!((status("plain"), status("fast")), (Some(3), Some(7)));
+}
+
 #[test]
 fn other_programs_keep_the_original() {
     let s = space();

@@ -8,7 +8,7 @@ impl Runner<'_> {
         let toolchain = toolchain::open(self.ws, &resolved.toolchain, &self.files, self.cache)?;
         let pool: BTreeSet<String> =
             graph::reachable(&resolved, &request.targets).into_iter().map(String::from).collect();
-        resolved.libraries.retain(|l| pool.contains(&l.name) || request.targets.is_empty() || !uses_commands(l));
+        resolved.libraries.retain(|l| pool.contains(&l.name) || !uses_commands(l));
 
         // Commands run first: their outputs may be sources, headers, or `std` itself.
         let mut commands = Commands {
