@@ -535,3 +535,34 @@ fn a_profile_that_optimises_says_what_targets_get_by_default() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("profile `dev`") && stderr(&out).contains("`speed`"), "{}", stderr(&out));
 }
+
+/// So many that the flags which name them do not fit on a command line of Windows. Here, the tools say if one is longer.
+#[test]
+fn a_source_can_import_very_many_modules() {
+    const COUNT: usize = 130;
+    let s = with_extra("sources = [\"*.cppm\", \"use.cpp\"]\n", "use.cpp", "");
+    let name = |i: usize| format!("m{i}_{}", "long".repeat(40));
+    for i in 0..COUNT {
+        s.put(&format!("extra/m{i}.cppm"), &format!("export module {};\nexport constexpr int v{i} = 1;\n", name(i)));
+    }
+    let imports: String = (0..COUNT).map(|i| format!("export import {};\n", name(i))).collect();
+    s.put("extra/all.cppm", &format!("export module all;\n{imports}"));
+    let sum: String = (0..COUNT).map(|i| format!(" + v{i}")).collect();
+    s.put("extra/use.cpp", &format!("import all;\nstatic_assert(0{sum} == {COUNT});\n"));
+    let mut command = s.command(&["debug:extra"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = s.dir.path().join("llvm/bin");
+        fs::create_dir_all(&tools).unwrap();
+        for tool in ["clang++", "clang-scan-deps", "llvm-ar"] {
+            let path = tools.join(tool);
+            let limit = "all=\"$*\"\nif [ ${#all} -gt 32767 ]; then echo too long >&2; exit 1; fi";
+            fs::write(&path, format!("#!/bin/sh\n{limit}\nexec {} \"$@\"\n", llvm(tool).display())).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        command.env("ROBIN_TEST_LLVM", tools.parent().unwrap());
+    }
+    let out = command.output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+}
