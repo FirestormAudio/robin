@@ -18,12 +18,12 @@ jobs:
     with:
       runner: ubuntu-latest
       container: ubuntu:26.04 # with clang 23, the oldest that Robin supports
-      toolchain: linux-x86_64.tar.gz
-      builds: device-debug device-release host
+      jobs: >-
+        ["lint", "a build with nothing to do", "small standard library",
+        "tests 1 of 4", "tests 2 of 4", "tests 3 of 4", "tests 4 of 4"]
   # There, Robin only cross-compiles.
   windows:
     uses: ./.github/workflows/check.yml
     with:
       runner: windows-latest
-      toolchain: win32-x86_64.zip
-      builds: device-debug device-release
+      jobs: '["lint", "a build with nothing to do", "tests 1 of 2", "tests 2 of 2"]'

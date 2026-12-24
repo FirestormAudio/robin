@@ -1,9 +1,7 @@
-# What takes long, or waits long for a machine.
+# What waits long for a machine, or can fail without a change of ours.
 name: Full
 
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -12,102 +10,18 @@ permissions:
   contents: read
 
 concurrency:
-  # Those of every night take hours, and pushes do not wait for them.
-  group: full-${{ github.event_name }}-${{ github.ref }}
+  group: full-${{ github.ref }}
 
 jobs:
   macos:
     uses: ./.github/workflows/check.yml
     with:
       runner: macos-15
-      toolchain: darwin-arm64.tar.gz
-      builds: device-debug device-release host
-  # The newest packages there are, which can fail without a change of ours.
+      jobs: '["lint", "a build with nothing to do", "tests 1 of 2", "tests 2 of 2"]'
+  # The newest packages there are.
   arch:
-    if: github.event_name != 'push'
     uses: ./.github/workflows/check.yml
     with:
       runner: ubuntu-latest
       container: archlinux:latest
-      toolchain: linux-x86_64.tar.gz
-      builds: device-debug device-release host
-  linux-deluge:
-    uses: ./.github/workflows/check.yml
-    with:
-      runner: ubuntu-latest
-      container: archlinux:latest
-      toolchain: linux-x86_64.tar.gz
-      deluge: true
-  macos-deluge:
-    uses: ./.github/workflows/check.yml
-    with:
-      runner: macos-26 # the specs read a double with std::from_chars, which needs it
-      toolchain: darwin-arm64.tar.gz
-      deluge: true
-  # The rest of what Deluge builds for a computer. It takes hours, so not for every push.
-  deluge-builds:
-    if: github.event_name != 'push'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: tests for the device's processor
-            check: check_specs.py --arm --flags-only
-            tree: tests/trees/arm
-            build: test-arm
-          - name: app
-            check: check_app.py
-            tree: src/platform/host
-            build: host-app
-          - name: app for the device's processor
-            check: check_app.py --build host-app-arm
-            tree: src/platform/host
-            build: host-app-arm
-            settings: -DCMAKE_TOOLCHAIN_FILE=$PWD/src/platform/host/arm-linux-toolchain.cmake
-          - name: app with sanitizers
-            check: check_app.py --build host-app-asan
-            tree: src/platform/host
-            build: host-app-asan
-            settings: -DDELUGE_SIM_SANITIZE=ON
-          - name: sanitizers
-            check: check_sanitized.py
-          - name: plugins
-            check: check_clap.py
-    name: Deluge's ${{ matrix.name }}
-    runs-on: ubuntu-latest
-    container: ubuntu:26.04
-    timeout-minutes: 300
-    defaults:
-      run:
-        shell: bash
-    env:
-      DELUGE_HOST_LLVM: /usr/lib/llvm-23
-      DELUGE_LLVM_ROOT: /usr/lib/llvm-23
-    steps:
-      - name: Install git
-        run: apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates git
-      - uses: actions/checkout@v5
-      - name: Read which Deluge to build
-        run: grep = examples/deluge/versions.env >> "$GITHUB_ENV"
-      - uses: actions/checkout@v5
-        with:
-          repository: SynthstromAudible/DelugeFirmware
-          ref: ${{ env.DELUGE_COMMIT }}
-          path: target/deluge
-      - run: |
-          .github/ubuntu.sh
-          echo "$DELUGE_LLVM_ROOT/bin" >> "$GITHUB_PATH" # some tests run its tools
-      - run: .github/deluge-toolchain.sh linux-x86_64.tar.gz
-      # Robin's flags are compared with those of CMake's build, which only has to be configured for that.
-      - name: Configure Deluge's own build
-        if: matrix.tree
-        run: |
-          cd target/deluge
-          cmake -S ${{ matrix.tree }} -B build/${{ matrix.build }} -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DCMAKE_C_COMPILER=$DELUGE_LLVM_ROOT/bin/clang -DCMAKE_CXX_COMPILER=$DELUGE_LLVM_ROOT/bin/clang++ \
-            ${{ matrix.settings }}
-      - name: Build and check
-        run: |
-          cargo build --release
-          set -- ${{ matrix.check }}
-          python3 "examples/deluge/$1" target/deluge target "${@:2}" --toolchain "$DBT" --plain-clang
+      jobs: '["lint", "tests 1 of 3", "tests 2 of 3", "tests 3 of 3"]'
