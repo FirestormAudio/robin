@@ -90,6 +90,8 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
             .map(String::from)
             .into();
     base_flags.push("-fdebug-compilation-dir=.".into());
+    // Objects for Windows hold the time otherwise. It means nothing for others.
+    base_flags.push("-mno-incremental-linker-compatible".into());
     let folder = |text: &str| expand(text, |n| (n == "root" || spec.links.contains_key(n)).then(|| link(name, n)));
     match spec.sysroot.as_deref() {
         None => {}
