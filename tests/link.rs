@@ -4,6 +4,11 @@ mod common;
 use common::{Space, stderr};
 use std::process::Command;
 
+/// The library that stands in for the real one on Windows has too little to print with.
+fn small_std() -> bool {
+    std::env::var_os("ROBIN_TEST_SMALL_STD").is_some()
+}
+
 /// The fixture, with a program `hello` that uses its two libraries.
 fn hello() -> Space {
     let s = Space::small();
@@ -24,6 +29,9 @@ fn links(s: &Space, args: &[&str]) -> Vec<String> {
 
 #[test]
 fn hello_with_import_std_runs() {
+    if small_std() {
+        return;
+    }
     let s = hello();
     let list = s.build(&["debug:hello"]).list();
     assert!(list.contains(&"link hello".into()) && list.contains(&"archive text".into()), "{list:?}");
@@ -84,6 +92,9 @@ fn only_a_changed_object_relinks() {
 
 #[test]
 fn second_checkout_links_nothing() {
+    if small_std() {
+        return;
+    }
     let first = hello();
     let mut second = hello();
     second.cache = first.cache.clone();

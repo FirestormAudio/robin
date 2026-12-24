@@ -74,7 +74,10 @@ pub fn find(
         serde_json::from_slice(&text).map_err(|e| Error(format!("cannot read the std manifest {path}: {e}")))?;
     let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
     for module in manifest.modules {
-        let from_manifest = |p: &str| files::normal(&format!("{folder}/{p}"));
+        let from_manifest = |p: &str| match Path::new(p).is_absolute() {
+            true => files::normal(p),
+            false => files::normal(&format!("{folder}/{p}")),
+        };
         let folders = module.local_arguments.system_include_directories.iter().map(|d| from_manifest(d)).collect();
         add(&module.logical_name, from_manifest(&module.source_path), folders);
     }

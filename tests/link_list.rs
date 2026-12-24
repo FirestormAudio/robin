@@ -78,7 +78,10 @@ fn changes_only_if_an_archive_does() {
 #[test]
 fn has_the_objects_of_std() {
     let s = space();
-    s.put("two/two.cpp", "import std;\nint one();\nextern \"C\" int two() { return std::max(one(), 2); }\n");
+    s.put(
+        "two/two.cpp",
+        "import std;\nint one();\nextern \"C\" int two() { return one() + (sizeof(std::string) > 0); }\n",
+    );
     s.build(&["debug:bundle"]);
     let list = list(&s, "debug");
     let paths = texts(&list["objects"], "path");

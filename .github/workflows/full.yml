@@ -22,6 +22,15 @@ jobs:
       runner: macos-15
       toolchain: dbt-toolchain-30-darwin-arm64.tar.gz
       builds: device-debug device-release host
+  # The newest packages there are, which can fail without a change of ours.
+  arch:
+    if: github.event_name != 'push'
+    uses: ./.github/workflows/check.yml
+    with:
+      runner: ubuntu-latest
+      container: archlinux:latest
+      toolchain: dbt-toolchain-30-linux-x86_64.tar.gz
+      builds: device-debug device-release host
   linux-deluge:
     uses: ./.github/workflows/check.yml
     with:
