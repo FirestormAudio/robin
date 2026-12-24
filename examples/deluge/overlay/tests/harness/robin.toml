@@ -1,4 +1,0 @@
-[library.level3]
-sources = ["level3/host_script.c", "level3/host_script_tables.c", "level3/host_snapshot.c", "ui_script.cpp"]
-public.include_dirs = ["..", "../../include"]
-deps = ["containers"]

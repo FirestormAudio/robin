@@ -1,7 +1,0 @@
-# The headers of others, by <gsl/gsl> and <clap/...>.
-[library.third_party]
-public.system_include_dirs = [".", "clap"]
-
-[library.eyalroz_printf]
-sources = ["printf/printf.c"]
-public.include_dirs = ["printf"]

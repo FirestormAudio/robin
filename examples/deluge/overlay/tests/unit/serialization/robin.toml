@@ -1,5 +1,0 @@
-[specs.serialization_specs]
-sources = ["**/*_spec.cpp"]
-support = ["schema/allocation_count.cpp"]
-defines = ['DELUGE_TESTS_ROOT="tests"']
-deps = ["serialization"]
