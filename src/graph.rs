@@ -473,6 +473,7 @@ mod tests {
         }
         let resolved = Resolved {
             build: "b".into(),
+            profile: "debug".into(),
             toolchain: "t".into(),
             platform: "p".into(),
             emulator: vec![],

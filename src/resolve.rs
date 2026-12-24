@@ -95,6 +95,7 @@ pub struct Cargo {
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub build: String,
+    pub profile: String,
     pub toolchain: String,
     /// Every option's value.
     pub options: BTreeMap<String, String>,
@@ -291,6 +292,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     let resolved = Resolved {
         tests,
         build: build.into(),
+        profile: chosen.profile.clone(),
         toolchain: platform.toolchain.clone(),
         options: active.options.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(),
         libraries,

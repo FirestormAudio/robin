@@ -56,6 +56,23 @@ fn lists_what_a_program_would_be_linked_with() {
 }
 
 #[test]
+fn says_how_it_was_built() {
+    let s = space();
+    let root = s.read("robin.toml") + "\n[option.bench]\nvalues = [\"off\", \"on\"]\ndefault = \"off\"\n";
+    s.put("robin.toml", &root);
+    s.build(&["release:bundle"]);
+    let first = list(&s, "release");
+    assert_eq!((&first["platform"], &first["profile"]), (&"host".into(), &"opt".into()));
+    assert_eq!(first["options"], serde_json::json!({ "bench": "off", "greeting": "hello" }));
+    let compiler = first["compiler"].as_str().unwrap();
+    assert!(s.root.join(compiler).is_file(), "{compiler}");
+    // Whoever links it goes by the file, so it changes though no archive does.
+    s.build(&["release:bundle", "--option", "bench=on"]);
+    let second = list(&s, "release");
+    assert_eq!((&second["options"]["bench"], &second["archives"]), (&"on".into(), &first["archives"]));
+}
+
+#[test]
 fn changes_only_if_an_archive_does() {
     let s = space();
     s.build(&["release:bundle"]);
