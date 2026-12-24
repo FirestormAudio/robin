@@ -1,4 +1,0 @@
-[specs.log_specs]
-only = ["native", "mac"]
-sources = ["**/*_spec.cpp"]
-deps = ["app_for_specs", "midi", "site"]

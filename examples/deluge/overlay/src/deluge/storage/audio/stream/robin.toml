@@ -1,6 +1,0 @@
-# deluge_storage_audio_stream_kernels in tests/support/cmake/libs.cmake. The app compiles these sources itself.
-[library.audio_stream_kernels]
-public.include_dirs = ["../../../../../include", "../../../..", "../../.."]
-deps = ["crate_headers", "gfx_oled", "dsp_vector", "argon", "dsp_core"]
-private_deps = ["neon"]
-when.with_app.no.sources = ["convert.cpp", "stitch.cpp", "../../../util/audio_format_helpers.cpp"]

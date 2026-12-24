@@ -1,7 +1,0 @@
-[specs.instruments_classic_specs]
-use = ["app_warnings"]
-sources = ["**/*_spec.cpp"]
-shared_names = ["naming_spec", "params_spec", "voice_pool_spec"]
-include_dirs = ["../../../../tests/support/mocks"]
-defines = ['DELUGE_INSTRUMENT_FIXTURES="tests/unit/instruments/classic/fixtures"']
-deps = ["instruments_classic"]

@@ -1,3 +1,0 @@
-[specs.plugin_clap_specs]
-sources = ["**/*_spec.cpp"]
-deps = ["plugin", "serialization"]
