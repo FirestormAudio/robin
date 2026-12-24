@@ -375,8 +375,14 @@ fn list(args: &ListArgs) -> Result<()> {
         text.push_str("\nOptions\n");
     }
     for (name, option) in &options {
-        let mark = |value: &String| if *value == option.default { format!("{value} (default)") } else { value.clone() };
-        let values = option.values.iter().map(mark).collect::<Vec<_>>().join(", ");
+        let default = &option.default;
+        let mark = |v: &String| if option.is(default, v) { format!("{v} (default)") } else { v.clone() };
+        let kind = if matches!(default, manifest::Value::List(_)) { "a list" } else { "any text" };
+        let values = match &option.values {
+            Some(values) => values.iter().map(mark).collect::<Vec<_>>().join(", "),
+            None if default.is_empty() => kind.into(),
+            None => format!("{kind} (default: {default})"),
+        };
         text.push_str(&format!("  {name:width$}  {values}\n"));
     }
     print(&text)

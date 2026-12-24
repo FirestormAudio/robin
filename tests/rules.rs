@@ -225,6 +225,11 @@ each = rule(implementation = _each, attrs = {"option": attr.option(), "sources":
     s.put("use_it/a.cpp", "#ifndef CHOSEN_goodbye\n#error wrong\n#endif\n");
     s.build(&["debug:lib", "--option", "greeting=goodbye"]);
     assert!(!s.try_build(&["debug:lib"]).status.success());
+    s.edit("robin.toml", "[option.greeting]", "[option.only]\ndefault = \"\"\n[option.greeting]");
+    s.edit("use_it/robin.toml", "\"greeting\"", "\"only\"");
+    let out = s.try_build(&["debug:lib"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("each `lib`") && said.contains("option `only` has no list of `values`"), "{said}");
 }
 
 #[test]
@@ -352,4 +357,28 @@ fn a_rule_can_make_a_test_of_a_tool_that_keeps_what_it_prints() {
     let out = command.args(["test", "-C"]).arg(&s.root).arg("debug").env("ROBIN_CACHE", &s.cache).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(s.read(".robin/out/debug/greeting.txt"), "hello\n");
+}
+
+#[test]
+fn an_excluded_file_is_not_claimed() {
+    let rule = r#"
+def _checks(ctx):
+    ctx.library(ctx.name, sources = ctx.attrs.sources)
+
+checks = rule(implementation = _checks, attrs = {"sources": attr.sources()}, must_be_claimed = ["**/*_check.cpp"])
+"#;
+    let s = space(rule, "[checks.lib]\nsources = [\"a_check.cpp\"]\n");
+    s.put("use_it/a_check.cpp", "int a;\n");
+    s.put("elsewhere/b_check.cpp", "int b;\n");
+    s.put("elsewhere/c.cpp", "int c;\n");
+    let root = s.read("robin.toml");
+    s.put("elsewhere/robin.toml", "[library.other]\nsources = [\"*.cpp\"]\nexclude = [\"b_check.cpp\"]\n");
+    let said = fails(&s, &["debug:lib"]);
+    assert!(said.contains("elsewhere/b_check.cpp") && said.contains("`checks`"), "{said}");
+    // Nor if it is a preset's preset that excludes it.
+    let presets = "[preset.less]\nexclude = [\"elsewhere/b_check.cpp\"]\n[preset.more]\nuse = [\"less\"]\n";
+    s.put("robin.toml", &format!("{root}\n{presets}"));
+    s.put("elsewhere/robin.toml", "[library.other]\nuse = [\"more\"]\nsources = [\"*.cpp\"]\n");
+    let said = fails(&s, &["debug:lib"]);
+    assert!(said.contains("elsewhere/b_check.cpp") && said.contains("`checks`"), "{said}");
 }

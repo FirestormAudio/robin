@@ -238,6 +238,40 @@ fn a_newer_robin_can_be_asked_for() {
 }
 
 #[test]
+fn options_say_what_is_wrong_with_them() {
+    for (option, wanted) in [
+        ("values = [\"a\"]\ndefault = [\"a\"]", "one of its `values`"),
+        ("default = 1", "a string or a list of strings"),
+        ("default = \"{x}\"", "braces"),
+        ("default = [\"a;b\"]", "`a;b`"),
+        ("default = [\"a,b\"]", "`a,b`"),
+        ("default = [\"\"]", "empty"),
+    ] {
+        let said = complaint(&format!("[option.x]\n{option}\n"), "");
+        assert!(said.contains(wanted), "{option}: {said}");
+    }
+    let free = "[option.text]\ndefault = \"\"\n[option.list]\ndefault = []\n";
+    let build = |options: &str| {
+        complaint(
+            &format!("{free}[build.b]\nplatform = \"host\"\nprofile = \"debug\"\noptions = {{ {options} }}\n"),
+            "",
+        )
+    };
+    for (options, wanted) in [
+        ("text = [\"a\"]", "option `text` takes a text"),
+        ("list = \"a\"", "option `list` takes a list"),
+        ("sink = [\"host\"]", "option `sink` takes one of its `values`"),
+    ] {
+        let said = build(options);
+        assert!(said.contains("build `b`") && said.contains(wanted), "{said}");
+    }
+    for option in ["text", "list"] {
+        let said = complaint(free, &format!("[library.a]\nwhen.{option}.on.flags = [\"-x\"]\n"));
+        assert!(said.contains(&format!("only `when.{option}.set`")), "{said}");
+    }
+}
+
+#[test]
 fn profiles_and_platforms_only_take_flags_from_presets() {
     for owner in ["[profile.p]\n", "[platform.p]\ntoolchain = \"t\"\n"] {
         let what = if owner.contains("profile") { "profile `p`" } else { "platform `p`" };

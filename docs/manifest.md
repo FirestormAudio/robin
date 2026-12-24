@@ -148,11 +148,31 @@ default = "errors"
 
 | Field | Meaning |
 |---|---|
-| `values` | All the values there are |
-| `default` | The one it has if nobody chooses |
+| `values` | All the values there are. Without it, the option takes any text, or a list if `default` is one |
+| `default` | What it is if nobody chooses |
 
 `{log}` stands for its value, and `{log.index}` for the value's place in the list, from 0. A target can also have
 [settings for one value](#settings-for-some-builds).
+
+Options without `values` are for what cannot be foreseen:
+
+```toml
+[option.song]
+default = ""
+
+[option.checked]
+default = ["memory", "util"]
+
+[library.engine]
+sources = ["**/*.cpp"]
+when.song.set.defines = ['SONG="{song}"']
+files."{checked}/**/*.cpp".flags = ["-fsanitize=undefined"]
+```
+
+`when.song.set` applies if the option is not empty. Texts and items cannot have braces. `--option` separates the items
+of a list with `;` or `,`, as in `--option checked=memory,gui`. Only patterns of `files` can use a list: the pattern
+stands for one with each item, in which `*` and the like mean themselves. Several targets can share such an option. An
+item that matches the sources of none of them is an error.
 
 ## Presets
 
@@ -262,7 +282,8 @@ with a single value, the last one counts.
 | `use` | all | presets | Presets to take settings from |
 | `only` | all |  | The platforms, profiles and builds that have the target. All others leave it out |
 | `variant_of` | libraries |  | The library that this one is, compiled again with other flags |
-| `sources` | libraries, executables and plugins | presets, `when` | Files and patterns. Patterns skip headers |
+| `sources` | libraries, executables and plugins | presets, `when` | Files, patterns and [lists](#lists-of-sources). Patterns skip headers |
+| `exclude` | libraries, executables and plugins | presets, `when` | The same, for those of its sources that it is not to have, wherever they come from |
 | `flags` | libraries, executables and plugins | presets, `when`, variants | Flags for all of its sources |
 | `cxx_flags` | libraries, executables and plugins | presets, `when`, variants | Flags for its C++ sources |
 | `c_flags` | libraries, executables and plugins | presets, `when`, variants | Flags for its C sources |
@@ -348,6 +369,35 @@ public.include_dirs = ["include"]      # its C headers
 A library or executable lists it in `deps` like any other. Cargo decides whether there is anything to compile, and
 programs are linked again only if the library has changed. Robin's cache does not hold the results of Cargo.
 
+## Lists of sources
+
+In `sources` and `exclude`, `"@cold.txt"` stands for what the file `cold.txt` lists, one entry on each line:
+
+```
+# Code that seldom runs
+menu/
+about.cpp
+settings/*.cpp
+```
+
+A line is a path, a pattern, or a folder, which ends in `/` and stands for all sources in it and in the folders below.
+All of them start from the folder that the list is in. As patterns do, a folder leaves out those below it that have a
+`robin.toml` of their own. Empty lines and those that start with `#` do not count.
+
+With two targets, a list can split a folder:
+
+```toml
+[library.app]
+sources = ["**/*.cpp"]
+exclude = ["@cold.txt"]
+
+[library.cold]
+sources = ["@cold.txt"]
+optimize = "size"
+```
+
+An entry of `exclude` that takes nothing away is an error, and so is one that leaves a target without sources.
+
 ## Settings of single sources
 
 ```toml
@@ -429,8 +479,8 @@ args = ["scripts/check_size.py", "{hello}"]
 
 | Text | Stands for | Where |
 |---|---|---|
-| `{option}` | The value of the option | Everywhere |
-| `{option.index}` | The place of that value in the option's list | Everywhere |
+| `{option}` | The value of the option | Everywhere but in patterns. If it is a list, only in patterns of `files` |
+| `{option.index}` | The place of that value in the option's `values` | Everywhere |
 | `{root}` | The folder of the build's toolchain | Everywhere |
 | `{link}` | One of the toolchain's `links` | Everywhere |
 | `{dependency}` | The folder of a fetched dependency | Everywhere |

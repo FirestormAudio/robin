@@ -10,6 +10,11 @@ struct List<'a> {
     version: u32,
     name: &'a str,
     build: &'a str,
+    platform: &'a str,
+    profile: &'a str,
+    options: &'a BTreeMap<String, crate::manifest::Value>,
+    /// For what needs a program that comes with it.
+    compiler: String,
     archives: Vec<Archive>,
     objects: Vec<Named>,
     files: Vec<Named>,
@@ -76,6 +81,10 @@ impl Runner<'_> {
             version: VERSION,
             name,
             build: &plan.build,
+            platform: &plan.resolved.platform,
+            profile: &plan.resolved.profile,
+            options: &plan.resolved.options,
+            compiler: plan.toolchain.clang.display().to_string().replace('\\', "/"),
             archives,
             objects,
             files,
@@ -88,6 +97,10 @@ impl Runner<'_> {
         let id = self.id(plan, "list", node);
         let mut about = why::Parts::new(&list.link_flags);
         about.add("the list of system libraries", list.system_libs.join(" "));
+        about.add("the platform", list.platform);
+        about.add("the profile", list.profile);
+        about.add("the path of the compiler", &list.compiler);
+        about.add("the options", serde_json::json!(list.options));
         self.add_inputs(&mut about, plan, node, inputs);
         for path in self.flag_files(&list.link_flags) {
             about.file(&path, self.files.hash(&path)?);

@@ -1,6 +1,6 @@
 //! Describes a build to other programs. `docs/query.md` has the format.
 use super::*;
-use crate::manifest::Test;
+use crate::manifest::{Test, Value};
 
 /// Changes when a program that reads the document would have to.
 const VERSION: u32 = 1;
@@ -9,7 +9,7 @@ const VERSION: u32 = 1;
 pub struct Document {
     version: u32,
     build: String,
-    options: BTreeMap<String, String>,
+    options: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     emulator: Vec<String>,
     targets: BTreeMap<String, Target>,

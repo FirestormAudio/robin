@@ -2,6 +2,7 @@
 use super::Map;
 use crate::{Result, fail};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use toml::Spanned;
 
 /// What becomes of a target's objects.
@@ -103,6 +104,11 @@ pub struct Settings {
     /// The platforms, profiles and builds that have this target. Empty for all.
     pub only: Vec<String>,
     pub sources: Vec<String>,
+    /// Which of the sources it does not have after all, as written.
+    pub exclude: Vec<String>,
+    /// The files that each entry of `exclude` stands for.
+    #[serde(skip)]
+    pub excluded: Vec<Found>,
     pub flags: Vec<String>,
     pub cxx_flags: Vec<String>,
     pub c_flags: Vec<String>,
@@ -136,6 +142,14 @@ pub struct Settings {
     pub(super) raw_when: Map<Spanned<toml::Table>>,
     #[serde(skip)]
     pub when: Vec<(When, Settings)>,
+}
+
+/// What an entry in a list of files stands for.
+#[derive(Debug, Clone)]
+pub struct Found {
+    /// The entry, for messages.
+    pub entry: String,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -191,7 +205,7 @@ struct Setting {
 }
 
 /// Every setting that a target can have but `when`, which only groups others.
-const SETTINGS: [Setting; 28] = {
+const SETTINGS: [Setting; 29] = {
     use Reach::{Preset, Target, Variant, When};
     const ALL: &[Kind] = &Kind::ALL;
     const fn of(kinds: &'static [Kind], name: &'static str, reach: Reach, is_given: fn(&Settings) -> bool) -> Setting {
@@ -202,6 +216,7 @@ const SETTINGS: [Setting; 28] = {
         of(&[Kind::Library], "variant_of", Target, |s| s.variant_of.is_some()),
         of(ALL, "only", Target, |s| !s.only.is_empty()),
         of(COMPILED, "sources", When, |s| !s.sources.is_empty()),
+        of(COMPILED, "exclude", When, |s| !s.exclude.is_empty()),
         of(COMPILED, "flags", Variant, |s| !s.flags.is_empty()),
         of(COMPILED, "cxx_flags", Variant, |s| !s.cxx_flags.is_empty()),
         of(COMPILED, "c_flags", Variant, |s| !s.c_flags.is_empty()),
@@ -261,6 +276,11 @@ impl Settings {
     /// These settings, and then those of each `when`.
     pub fn blocks(&self) -> impl Iterator<Item = &Settings> + Clone {
         std::iter::once(self).chain(self.when.iter().map(|(_, block)| block))
+    }
+
+    /// The sources that it leaves out itself, whatever its `when` blocks say.
+    pub fn left_out(&self) -> BTreeSet<&String> {
+        self.excluded.iter().flat_map(|found| &found.files).collect()
     }
 
     fn given(&self) -> impl Iterator<Item = &'static Setting> {

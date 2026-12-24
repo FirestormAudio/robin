@@ -1,9 +1,11 @@
 //! Turns the manifests and a build name into compile units with their flags.
 use crate::flags::{TAKES_VALUE, includes_file};
 use crate::manifest::{
-    BUILT_IN, Command, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, When, Workspace, glob,
+    BUILT_IN, Command, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, Value, When, Workspace, glob,
+    lists,
 };
 use crate::{Error, Result, fail, files, layout};
+use globset::GlobMatcher;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a source is written in.
@@ -95,9 +97,10 @@ pub struct Cargo {
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub build: String,
+    pub profile: String,
     pub toolchain: String,
     /// Every option's value.
-    pub options: BTreeMap<String, String>,
+    pub options: BTreeMap<String, Value>,
     /// Dependencies come before the libraries that use them.
     pub libraries: Vec<Library>,
     /// The targets that this build does not have, and which names do.
@@ -183,12 +186,11 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         let known = ws.builds.keys().cloned().collect::<Vec<_>>().join(", ");
         fail!("there is no build `{build}` (there is {known})");
     };
-    let mut options: BTreeMap<&str, &str> =
-        ws.options.iter().map(|(name, o)| (name.as_str(), o.default.as_str())).collect();
-    options.extend(chosen.options.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let mut options: BTreeMap<String, Value> =
+        ws.options.iter().map(|(name, o)| (name.clone(), o.default.clone())).collect();
+    options.extend(chosen.options.clone());
     for (name, value) in overrides {
-        ws.check_option(name, value)?;
-        options.insert(name, value);
+        options.insert(name.clone(), ws.option(name)?.read(name, value)?);
     }
     let platform = &ws.platforms[&chosen.platform];
     let profile = &ws.profiles[&chosen.profile];
@@ -229,6 +231,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         let flags = if ws.libraries[name].fetched { &platform_flags } else { &own_flags };
         libraries.push(active.library(name, flags)?);
     }
+    active.check_items(&libraries)?;
     let mut commands = BTreeMap::new();
     for (name, command) in &ws.commands {
         let expanded = || -> Result<Command> {
@@ -270,6 +273,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         };
         let kept = |name: &str| is_program(name).then(|| format!("{{{name}}}"));
         let fill = |text: &String| {
+            active.check_braces(text)?;
             let text = expand(text, |name| kept(name).or_else(|| active.expand(&format!("{{{name}}}")).ok()))?;
             let text = expand(&text, kept)?;
             for name in names(&text) {
@@ -291,8 +295,9 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     let resolved = Resolved {
         tests,
         build: build.into(),
+        profile: chosen.profile.clone(),
         toolchain: platform.toolchain.clone(),
-        options: active.options.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(),
+        options: active.options.clone(),
         libraries,
         elsewhere: ws
             .libraries
@@ -386,13 +391,16 @@ fn in_file(file: &str, what: &str, e: Error) -> Error {
     Error(format!("{file}: {what}: {e}"))
 }
 
+/// An option that is a list, and one of its items.
+type Item = (String, String);
+
 /// The choices one build makes.
 struct Active<'a> {
     ws: &'a Workspace,
     build: &'a str,
     platform: &'a str,
     profile: &'a str,
-    options: BTreeMap<&'a str, &'a str>,
+    options: BTreeMap<String, Value>,
     toolchain: &'a str,
 }
 
@@ -400,7 +408,7 @@ impl<'a> Active<'a> {
     fn applies(&self, when: &When) -> bool {
         match when {
             When::Name(name) => [self.build, self.platform, self.profile].contains(&name.as_str()),
-            When::Option { name, value } => self.options.get(name.as_str()) == Some(&value.as_str()),
+            When::Option { name, value } => self.ws.options[name].is(&self.options[name], value),
         }
     }
 
@@ -462,19 +470,27 @@ impl<'a> Active<'a> {
             local.add(&public.defines, &public.include_dirs, &public.system_include_dirs);
         }
 
+        let excluded: BTreeSet<&String> = blocks.iter().flat_map(|b| b.left_out()).collect();
+        if !excluded.is_empty() && blocks.iter().flat_map(|b| &b.sources).all(|source| excluded.contains(source)) {
+            fail!("exclude: in build `{}`, that takes all of its sources away", self.build);
+        }
         let mut sources = Vec::new();
-        for source in blocks.iter().flat_map(|b| &b.sources) {
+        for source in blocks.iter().flat_map(|b| &b.sources).filter(|source| !excluded.contains(source)) {
             if !sources.contains(source) {
                 sources.push(source.clone());
             }
+        }
+        let mut files = Vec::new();
+        for (pattern, file) in blocks.iter().flat_map(|b| &b.files) {
+            files.push((self.globs(pattern)?.into_iter().map(|(_, glob)| glob).collect::<Vec<_>>(), file));
         }
         let mut units = Vec::new();
         for source in sources {
             let mut intent = intent;
             let mut special = false;
             let (mut file_flags, mut file_defines) = (Vec::new(), Vec::new());
-            for (pattern, file) in blocks.iter().flat_map(|b| &b.files) {
-                if glob(pattern)?.is_match(&source) {
+            for (globs, file) in &files {
+                if globs.iter().any(|glob| glob.is_match(&source)) {
                     special = true;
                     intent = file.optimize.or(intent);
                     file_flags.extend(file.flags.iter().cloned());
@@ -653,6 +669,74 @@ impl<'a> Active<'a> {
         Ok(found)
     }
 
+    /// What a pattern of `files` stands for: one for each item of an option that is a list, with those options and items.
+    fn globs(&self, pattern: &str) -> Result<Vec<(Vec<Item>, GlobMatcher)>> {
+        let mut patterns = vec![(vec![], pattern.to_string())];
+        for (name, braces) in lists(&self.ws.options, pattern) {
+            let Value::List(items) = &self.options[name] else { continue };
+            let filled = patterns.iter().flat_map(|(from, pattern)| {
+                items.iter().map(|item| {
+                    let from = from.iter().cloned().chain([(name.clone(), item.clone())]).collect();
+                    (from, pattern.replace(&braces, &literal(&item.replace('\\', "/"))))
+                })
+            });
+            patterns = filled.collect();
+        }
+        let mut globs = Vec::new();
+        for (from, filled) in patterns {
+            let Some(path) = files::join("", &filled) else {
+                fail!("files.\"{pattern}\": `{filled}` is outside the workspace");
+            };
+            globs.push((from, glob(&path)?));
+        }
+        Ok(globs)
+    }
+
+    /// Fails if some item of an option that is a list chooses none of the sources. Several targets can share the
+    /// option, and then it is enough that one has some.
+    fn check_items(&self, libraries: &[Library]) -> Result<()> {
+        let mut unused: BTreeMap<Item, &str> = BTreeMap::new();
+        let mut used = BTreeSet::new();
+        for library in libraries {
+            let blocks = self.target_blocks(&library.name)?;
+            let has_list = |pattern: &&String| lists(&self.ws.options, pattern).next().is_some();
+            for pattern in blocks.iter().flat_map(|b| b.files.keys()).filter(has_list) {
+                for (from, glob) in self.globs(pattern)? {
+                    let matches = !from.is_empty() && library.units.iter().any(|unit| glob.is_match(&unit.source));
+                    for item in from {
+                        if matches {
+                            used.insert(item);
+                        } else {
+                            unused.entry(item).or_insert(&library.name);
+                        }
+                    }
+                }
+            }
+        }
+        match unused.iter().find(|(item, _)| !used.contains(*item)) {
+            None => Ok(()),
+            Some(((option, item), name)) => {
+                let library = &self.ws.libraries[*name];
+                let what = format!("{} `{name}`", library.kind);
+                let why = format!("option `{option}`: `{item}` matches none of the sources that `files` is about");
+                Err(in_file(&library.file, &what, Error(why)))
+            }
+        }
+    }
+
+    /// Fails if `text` has an option in braces that cannot be there.
+    fn check_braces(&self, text: &str) -> Result<()> {
+        if let Some((name, braces)) = lists(&self.ws.options, text).next() {
+            fail!("`{text}`: option `{name}` is a list, so `{braces}` can only be in a pattern of `files`");
+        }
+        for (name, option) in self.ws.options.iter().filter(|(_, o)| o.values.is_none()) {
+            if text.contains(&format!("{{{name}.index}}")) {
+                option.values(name).map_err(|e| Error(format!("`{text}`: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
     fn expand_all(&self, texts: &[String]) -> Result<Vec<String>> {
         texts.iter().map(|t| self.expand(t)).collect()
     }
@@ -660,13 +744,16 @@ impl<'a> Active<'a> {
     /// Fills in `{option}`, `{option.index}` and the toolchain's folders. Braces around anything that is not a plain
     /// name are left alone.
     fn expand(&self, text: &str) -> Result<String> {
+        if text.contains('{') {
+            self.check_braces(text)?;
+        }
         expand(text, |name| {
             if let Some(value) = self.options.get(name) {
                 return Some(value.to_string());
             }
             if let Some(option) = name.strip_suffix(".index") {
-                let value = self.options.get(option)?;
-                return Some(self.ws.options[option].values.iter().position(|v| v == value)?.to_string());
+                let (now, option) = (self.options.get(option)?, &self.ws.options[option]);
+                return Some(option.values.as_ref()?.iter().position(|v| option.is(now, v))?.to_string());
             }
             if name == "root" || self.ws.toolchains[self.toolchain].links.contains_key(name) {
                 return Some(link(self.toolchain, name));
@@ -750,6 +837,11 @@ impl Local {
         flags.extend(self.system_include_dirs.iter().flat_map(|d| ["-isystem".to_string(), d.clone()]));
         flags
     }
+}
+
+/// A pattern that matches `text` alone.
+fn literal(text: &str) -> String {
+    text.chars().map(|c| if "*?[]{}".contains(c) { format!("[{c}]") } else { c.into() }).collect()
 }
 
 /// Every library, dependencies first.
@@ -879,6 +971,113 @@ flags = ["-second"]
             "[library.a]\nsources = [\"a.cpp\"]\ndefines = [\"F={log_floor.index}\", \"N={log_floor}\", \"X={1,2}\"]\n";
         assert_eq!(unit(&build(text, "fw").unwrap(), "a.cpp").local_flags, ["-DF=5", "-DN=off", "-DX={1,2}"]);
         assert_eq!(unit(&build(text, "dev").unwrap(), "a.cpp").local_flags, ["-DF=1", "-DN=debug", "-DX={1,2}"]);
+    }
+
+    const FREE: &str = "[option.only]\ndefault = \"\"\n[option.dirs]\ndefault = [\"one\", \"two\"]\n\
+        [build.chosen]\nplatform = \"device\"\nprofile = \"debug\"\noptions = { only = \"x y\", dirs = [] }\n";
+
+    /// Resolves target `a`, which has a source in each of three folders, and other files beside it.
+    fn free(target: &str, build: &str, options: &[(&str, &str)]) -> Result<Resolved> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("robin.toml"), format!("{ROOT}{FREE}")).unwrap();
+        for f in ["src/one/a.cpp", "src/two/b.cpp", "src/three/c.cpp", "src/other/d.cpp"] {
+            std::fs::create_dir_all(dir.path().join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        let sources = "sources = [\"one/*.cpp\", \"two/*.cpp\", \"three/*.cpp\"]";
+        std::fs::write(dir.path().join("src/robin.toml"), format!("[library.a]\n{sources}\n{target}\n")).unwrap();
+        let options = options.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+        resolve(&load(dir.path())?, build, &options)
+    }
+
+    #[test]
+    fn a_text_option_takes_any_text() {
+        let target = "defines = [\"ONLY={only}\"]\nwhen.only.set.defines = [\"SOME\"]";
+        let flags = |build, options: &[_]| unit(&free(target, build, options).unwrap(), "src/one/a.cpp").local_flags;
+        assert_eq!(flags("dev", &[]), ["-DONLY="]);
+        assert_eq!(flags("chosen", &[]), ["-DONLY=x y", "-DSOME"]);
+        assert_eq!(flags("dev", &[("only", "a;b=c")]), ["-DONLY=a;b=c", "-DSOME"]);
+        assert_eq!(flags("chosen", &[("only", "")]), ["-DONLY="]);
+        for wrong in ["{out}", "a}"] {
+            let said = free(target, "dev", &[("only", wrong)]).unwrap_err().to_string();
+            assert!(said.contains("option `only`") && said.contains("braces"), "{said}");
+        }
+        let said = free("defines = [\"N={only.index}\"]", "dev", &[]).unwrap_err().to_string();
+        assert!(said.contains("library `a`") && said.contains("`only` has no list of `values`"), "{said}");
+    }
+
+    #[test]
+    fn a_list_option_chooses_files() {
+        let target = "files.\"{dirs}/**/*.cpp\".flags = [\"-checked\"]\nwhen.dirs.set.defines = [\"CHECKS\"]";
+        let checked = |build, options: &[_]| {
+            let resolved = free(target, build, options).unwrap();
+            let units = &resolved.libraries[0].units;
+            let on = units.iter().filter(|u| u.context_flags.contains(&"-checked".to_string()));
+            assert_eq!(units[0].local_flags.is_empty(), on.clone().count() == 0);
+            on.map(|u| u.source.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(checked("dev", &[]), ["src/one/a.cpp", "src/two/b.cpp"]);
+        assert_eq!(checked("chosen", &[]), Vec::<String>::new());
+        assert_eq!(checked("chosen", &[("dirs", "three/;one")]), ["src/one/a.cpp", "src/three/c.cpp"]);
+        assert_eq!(checked("dev", &[("dirs", "./three,two")]), ["src/two/b.cpp", "src/three/c.cpp"]);
+        assert_eq!(checked("dev", &[("dirs", "")]), Vec::<String>::new());
+        // One is not there, and the other has no source of the target.
+        for wrong in ["tow", "other"] {
+            let said = free(target, "dev", &[("dirs", &format!("one;{wrong}"))]).unwrap_err().to_string();
+            assert!(said.contains(&format!("option `dirs`: `{wrong}`")) && said.contains("library `a`"), "{said}");
+        }
+        // Several targets can share it.
+        let shared = format!("{target}\n[library.b]\nsources = [\"other/*.cpp\"]\n{target}");
+        let resolved = free(&shared, "dev", &[("dirs", "one;other")]).unwrap();
+        assert!(unit(&resolved, "src/other/d.cpp").context_flags.contains(&"-checked".to_string()));
+        let said = free(target, "dev", &[("dirs", "../..")]).unwrap_err().to_string();
+        assert!(said.contains("outside the workspace"), "{said}");
+    }
+
+    #[test]
+    fn an_item_of_a_list_option_is_no_pattern() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = "[library.a]\nsources = [\"**/*.cpp\"]\nfiles.\"{dirs}/*.cpp\".flags = [\"-checked\"]\n";
+        let root = format!("{ROOT}[option.dirs]\ndefault = []\n{target}");
+        std::fs::write(dir.path().join("robin.toml"), root).unwrap();
+        for f in ["br[1]/a.cpp", "br1/b.cpp"] {
+            std::fs::create_dir(dir.path().join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        let ws = load(dir.path()).unwrap();
+        let resolved = |items: &str| resolve(&ws, "dev", &[("dirs".to_string(), items.to_string())].into());
+        let units = resolved("br[1]").unwrap().libraries.remove(0).units;
+        let on = units.iter().filter(|u| u.context_flags.contains(&"-checked".to_string()));
+        assert_eq!(on.map(|u| u.source.as_str()).collect::<Vec<_>>(), ["br[1]/a.cpp"]);
+        assert!(resolved("br*").unwrap_err().to_string().contains("`br*`"));
+    }
+
+    #[test]
+    fn a_preset_can_use_a_list_option_for_some_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let checks = "[preset.checks]\nwhen.log_floor.off.files.\"{dirs}/*.cpp\".flags = [\"-checked\"]\n";
+        let target = "[library.a]\nuse = [\"checks\"]\nsources = [\"one/a.cpp\", \"b.cpp\"]\n";
+        let options = "[option.dirs]\ndefault = [\"one\"]\n";
+        std::fs::write(dir.path().join("robin.toml"), format!("{ROOT}{options}{checks}{target}")).unwrap();
+        std::fs::create_dir(dir.path().join("one")).unwrap();
+        for f in ["one/a.cpp", "b.cpp"] {
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        let ws = load(dir.path()).unwrap();
+        for (build, wanted) in [("fw", vec!["one/a.cpp"]), ("dev", vec![])] {
+            let resolved = resolve(&ws, build, &BTreeMap::new()).unwrap();
+            let units = resolved.libraries[0].units.iter();
+            let checked = units.filter(|u| u.context_flags.contains(&"-checked".to_string()));
+            assert_eq!(checked.map(|u| u.source.as_str()).collect::<Vec<_>>(), wanted);
+        }
+    }
+
+    #[test]
+    fn a_list_option_is_for_files_alone() {
+        for setting in ["defines", "flags", "include_dirs", "link_flags"] {
+            let said = free(&format!("{setting} = [\"-x{{dirs}}\"]"), "dev", &[]).unwrap_err().to_string();
+            assert!(said.contains("library `a`") && said.contains("option `dirs` is a list"), "{said}");
+        }
     }
 
     #[test]
