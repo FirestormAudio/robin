@@ -1,4 +1,5 @@
 //! `robin.toml`: its types, and loading every one in a workspace.
+use crate::resolve::Language;
 use crate::rules::{Call, Rule, Rules, Type};
 use crate::{Error, Result, fail, files, layout};
 use globset::GlobBuilder;
@@ -11,7 +12,7 @@ use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
 mod target;
-pub use target::{FileSettings, Intent, Kind, Library, Public, Settings, When};
+pub use target::{FileSettings, Found, Intent, Kind, Library, Public, Settings, When};
 
 type Map<T> = BTreeMap<String, T>;
 
@@ -517,8 +518,17 @@ impl<'a> Mentions<'a> {
         }
         self.deps.extend(s.variant_of.as_deref());
         let folders = [&s.include_dirs, &s.system_include_dirs, &s.public.include_dirs, &s.public.system_include_dirs];
-        let flags =
-            [&s.sources, &s.features, &s.flags, &s.cxx_flags, &s.c_flags, &s.defines, &s.public.defines, &s.link_flags];
+        let flags = [
+            &s.sources,
+            &s.exclude,
+            &s.features,
+            &s.flags,
+            &s.cxx_flags,
+            &s.c_flags,
+            &s.defines,
+            &s.public.defines,
+            &s.link_flags,
+        ];
         for texts in folders.into_iter().chain(flags) {
             self.texts.extend(texts.iter().map(|t| t.as_str()));
         }
@@ -890,9 +900,10 @@ impl Workspace {
         });
         settings.when = when;
         let blocks = || settings.blocks();
+        let left_out = settings.left_out();
         for pattern in blocks().flat_map(|s| s.files.keys()) {
             let matcher = glob(pattern).map_err(|e| place.error(e))?;
-            if !blocks().flat_map(|s| &s.sources).any(|s| matcher.is_match(s)) {
+            if !blocks().flat_map(|s| &s.sources).any(|s| matcher.is_match(s) && !left_out.contains(s)) {
                 return Err(place.error(format!("files.\"{pattern}\" matches none of its sources")));
             }
         }
@@ -965,9 +976,12 @@ impl Workspace {
 
     /// Whether some target has each file that a rule wants to see used.
     fn check_claims(&self, rules: &Rules, files: &[String]) -> Result<()> {
-        let settings = self.libraries.values().map(|l| &l.settings);
-        let blocks = settings.flat_map(|s| s.blocks());
-        let claimed: BTreeSet<&String> = blocks.flat_map(|s| &s.sources).collect();
+        let mut claimed: BTreeSet<&String> = BTreeSet::new();
+        for library in self.libraries.values() {
+            let left_out = library.settings.left_out();
+            let all = library.settings.blocks().flat_map(|s| &s.sources);
+            claimed.extend(all.filter(|source| !left_out.contains(source)));
+        }
         for (name, rule) in &rules.all {
             for pattern in &rule.must_be_claimed {
                 let matcher = glob(pattern).map_err(|e| Error(format!("rule `{name}`: {e}")))?;
@@ -977,6 +991,27 @@ impl Workspace {
             }
         }
         Ok(())
+    }
+
+    /// Whether all that a target excludes would be among its sources otherwise. Those may come from its presets, and so
+    /// may an `exclude`.
+    fn check_excludes(&self, settings: &Settings) -> Result<()> {
+        let mut all = vec![settings];
+        let mut seen = BTreeSet::new();
+        let mut next = 0;
+        while let Some(settings) = all.get(next).copied() {
+            all.extend(settings.use_.iter().filter(|name| seen.insert(*name)).map(|name| &self.presets[name]));
+            next += 1;
+        }
+        let blocks = || all.iter().flat_map(|s| s.blocks());
+        if blocks().all(|block| block.excluded.is_empty()) {
+            return Ok(());
+        }
+        let sources: BTreeSet<&String> = blocks().flat_map(|block| &block.sources).collect();
+        match blocks().flat_map(|b| &b.excluded).find(|e| !e.files.iter().any(|file| sources.contains(file))) {
+            Some(found) => fail!("exclude: {} takes none of its sources away", found.entry),
+            None => Ok(()),
+        }
     }
 
     fn check_references(&self) -> Result<()> {
@@ -1047,7 +1082,9 @@ impl Workspace {
             }
         }
         for (name, library) in &self.libraries {
-            let checked = self.check_uses(&library.settings.use_, |preset| preset.check_user(library.kind));
+            let checked = self
+                .check_uses(&library.settings.use_, |preset| preset.check_user(library.kind))
+                .and_then(|()| self.check_excludes(&library.settings));
             checked.map_err(|e| Error(format!("{}: {} `{name}`: {e}", library.file, library.kind)))?;
         }
         let owners = self.presets.iter().map(|(n, s)| (NAME, format!("preset `{n}`"), s));
@@ -1113,13 +1150,17 @@ fn known<T>(names: &Map<T>, kind: &str, name: &str, file: &str, what: &str) -> R
 
 fn finish_paths(tree: &Tree, place: &Place, settings: &mut Settings) -> Result<()> {
     let mut sources = Vec::new();
-    for pattern in std::mem::take(&mut settings.sources) {
-        let found = tree.expand(place.dir, std::slice::from_ref(&pattern)).map_err(|e| place.error(e))?;
-        if found.iter().all(|file| files::is_header(file)) {
-            let why = "a header is compiled as a part of what includes it";
-            return Err(place.error(format!("sources: `{pattern}` finds only headers; {why}")));
+    for entry in std::mem::take(&mut settings.sources) {
+        for Found { entry, files } in tree.found(place.dir, &entry).map_err(|e| place.error(format!("sources: {e}")))? {
+            if files.iter().all(|file| files::is_header(file)) {
+                let why = "a header is compiled as a part of what includes it";
+                return Err(place.error(format!("sources: {entry} finds only headers; {why}")));
+            }
+            sources.extend(files);
         }
-        sources.extend(found);
+    }
+    for entry in &settings.exclude {
+        settings.excluded.extend(tree.found(place.dir, entry).map_err(|e| place.error(format!("exclude: {e}")))?);
     }
     let mut seen = BTreeSet::new();
     sources.retain(|file| seen.insert(file.clone()));
@@ -1173,34 +1214,83 @@ impl Tree {
         Tree { root: root.into(), files, manifests }
     }
 
+    /// What an entry of a target's `sources` or `exclude` stands for, which are several if it is a list.
+    fn found(&self, dir: &str, entry: &str) -> Result<Vec<Found>> {
+        let Some(list) = entry.strip_prefix('@') else {
+            let files = self.expand(dir, &[entry.to_string()])?;
+            return Ok(vec![Found { entry: format!("`{entry}`"), files }]);
+        };
+        let file = inside(dir, list)?;
+        let text = read(&self.root, &file)?;
+        let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let mut all = Vec::new();
+        for (number, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let at = format!("{file}:{}: ", number + 1);
+            let files = self.listed(folder, self.owner(&file), line).map_err(|e| Error(format!("{at}{e}")))?;
+            all.push(Found { entry: format!("{at}`{line}`"), files });
+        }
+        if all.is_empty() {
+            fail!("`{entry}` lists nothing");
+        }
+        Ok(all)
+    }
+
+    /// The files that a line of a list in `folder` stands for. `owner` is where the robin.toml for that folder is.
+    fn listed(&self, folder: &str, owner: &str, line: &str) -> Result<Vec<String>> {
+        if line.starts_with('@') {
+            fail!("`{line}`: a list cannot name another");
+        }
+        let Some(below) = line.strip_suffix(['/', '\\']) else { return self.search(folder, owner, line) };
+        let below = format!("{}/", inside(folder, below)?);
+        let is_source = |file: &&String| Language::of(file).is_some() && self.owner(file) == owner;
+        let files: Vec<_> = self.files.iter().filter(|f| f.starts_with(&below)).filter(is_source).cloned().collect();
+        if files.is_empty() {
+            fail!("`{line}` has no sources{}", self.why_none(&below));
+        }
+        Ok(files)
+    }
+
     /// The files `patterns` name, in the order listed. A glob stops at folders with a robin.toml of their own; a plain
     /// path may go anywhere in the workspace.
     fn expand(&self, dir: &str, patterns: &[String]) -> Result<Vec<String>> {
         let mut found = Vec::new();
         for pattern in patterns {
-            let path = inside(dir, pattern)?;
-            if path.starts_with('{') {
-                found.push(path);
-                continue;
-            }
-            // The list leaves out hidden folders, but a path that names one is meant.
-            if self.files.binary_search(&path).is_ok() || self.root.join(&path).is_file() {
-                found.push(path);
-                continue;
-            }
-            let matcher = glob(&path)?;
-            let before = found.len();
-            found.extend(self.files.iter().filter(|f| matcher.is_match(f) && self.owner(f) == dir).cloned());
-            if found.len() == before {
-                let skipped = path.split('/').any(|part| part.starts_with('.') || part == "target");
-                let why =
-                    if skipped { " (patterns do not search hidden folders or Cargo's `target` folders)" } else { "" };
-                fail!("`{pattern}` matches no file{why}");
-            }
+            found.extend(self.search(dir, dir, pattern)?);
         }
         let mut seen = BTreeSet::new();
         found.retain(|f| seen.insert(f.clone()));
         Ok(found)
+    }
+
+    /// The files that `pattern`, which starts from `dir`, names in the part of the workspace that is `owner`'s.
+    fn search(&self, dir: &str, owner: &str, pattern: &str) -> Result<Vec<String>> {
+        let path = inside(dir, pattern)?;
+        // The list leaves out hidden folders, but a path that names one is meant.
+        if path.starts_with('{') || self.files.binary_search(&path).is_ok() || self.root.join(&path).is_file() {
+            return Ok(vec![path]);
+        }
+        let matcher = glob(&path)?;
+        let found: Vec<_> =
+            self.files.iter().filter(|f| matcher.is_match(f) && self.owner(f) == owner).cloned().collect();
+        if found.is_empty() {
+            fail!("`{pattern}` matches no file{}", self.why_none(&path));
+        }
+        Ok(found)
+    }
+
+    /// The reason why nothing is found at `path`, if it is one of Robin's own.
+    fn why_none(&self, path: &str) -> &'static str {
+        if path.split('/').any(|part| part.starts_with('.') || part == "target") {
+            " (patterns do not search hidden folders or Cargo's `target` folders)"
+        } else if self.manifests.contains(path.trim_end_matches('/')) {
+            " (patterns do not search folders with a robin.toml of their own)"
+        } else {
+            ""
+        }
     }
 
     /// The nearest folder above `file` that has a robin.toml.

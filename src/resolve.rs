@@ -464,8 +464,9 @@ impl<'a> Active<'a> {
             local.add(&public.defines, &public.include_dirs, &public.system_include_dirs);
         }
 
+        let excluded: BTreeSet<&String> = blocks.iter().flat_map(|b| b.left_out()).collect();
         let mut sources = Vec::new();
-        for source in blocks.iter().flat_map(|b| &b.sources) {
+        for source in blocks.iter().flat_map(|b| &b.sources).filter(|source| !excluded.contains(source)) {
             if !sources.contains(source) {
                 sources.push(source.clone());
             }
