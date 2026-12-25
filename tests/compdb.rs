@@ -25,8 +25,10 @@ fn name(entry: &Value) -> &str {
     file.strip_prefix(folder).map_or(file, |rest| &rest[1..])
 }
 
+/// The files of the entries. Those of GCC's builds have the standard library's modules too, which are left out here.
 fn sources(all: &[Value]) -> Vec<&str> {
-    let mut found: Vec<&str> = all.iter().map(name).collect();
+    let is_std = |file: &str| file.rsplit('/').next().is_some_and(|f| f.starts_with("std."));
+    let mut found: Vec<&str> = all.iter().map(name).filter(|file| !common::gcc() || !is_std(file)).collect();
     found.sort();
     found
 }
@@ -47,6 +49,9 @@ fn bmis(s: &Space) -> usize {
     files(&s.root.join(".robin/bmi")).len()
 }
 
+/// Why some tests are for Clang only: the commands of GCC's builds are for editors, which make the modules themselves.
+const NO_BMIS: &str = "its compile commands name no BMIs, and `robin compdb` builds none";
+
 /// The modules are there twice, since `app` imports them without RTTI.
 const ALL: [&str; 7] = [
     "app/app.cpp",
@@ -60,6 +65,9 @@ const ALL: [&str; 7] = [
 
 #[test]
 fn every_command_runs_as_written() {
+    if common::only_clang(NO_BMIS) {
+        return;
+    }
     let s = Space::small();
     s.put("prog/main.cpp", "import std;\nint main() {}\n");
     s.put("prog/plain.c", "int plain(void) { return sizeof 'a' == sizeof(int); }\n");
@@ -112,6 +120,9 @@ fn a_source_in_a_unity_batch_has_its_own_entry() {
     s.edit("app/robin.toml", "[library.app]", "[library.app]\nunity = 8");
     let all = write(&s, &["debug"]);
     assert_eq!(sources(&all), ALL);
+    if common::only_clang(NO_BMIS) {
+        return;
+    }
     let out = run(entry(&all, "app/app.cpp"));
     assert!(out.status.success(), "{}", stderr(&out));
 }
@@ -124,6 +135,9 @@ fn naming_a_file_builds_only_the_modules_it_needs() {
     s.put("more/robin.toml", "[library.more]\nsources = [\"*.cpp*\"]\n");
     let all = write(&s, &["debug", "app/other.cpp"]);
     assert_eq!((sources(&all), bmis(&s)), (vec!["app/other.cpp"], 0));
+    if common::only_clang(NO_BMIS) {
+        return;
+    }
     let all = write(&s, &["debug", "more/use.cpp"]);
     assert_eq!((sources(&all), bmis(&s)), (vec!["app/other.cpp", "more/use.cpp"], 1));
     let out = run(entry(&all, "more/use.cpp"));
@@ -169,6 +183,9 @@ fn other_entries_survive_when_files_are_named() {
 
 #[test]
 fn a_broken_module_does_not_stop_the_rest() {
+    if common::only_clang(NO_BMIS) {
+        return;
+    }
     let s = Space::small();
     let good = write(&s, &["debug"]);
     // One module does not compile, and what is included in another file is not there.
@@ -247,7 +264,9 @@ fn clice_follows_imports() {
     let clice = std::env::var_os("ROBIN_TEST_CLICE").expect("ROBIN_TEST_CLICE is the path of clice");
     let s = Space::small();
     write(&s, &["debug"]);
-    std::fs::remove_dir_all(s.root.join(".robin/bmi")).unwrap();
+    if !common::gcc() {
+        std::fs::remove_dir_all(s.root.join(".robin/bmi")).unwrap();
+    }
     let lint = || {
         let mut command = Command::new(&clice);
         command.args(["lint", "--workspace"]).arg(&s.root).current_dir(&s.root);

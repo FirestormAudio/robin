@@ -228,6 +228,9 @@ cargo test
 The tests use the Clang in `/usr`. Set `ROBIN_TEST_LLVM` to use another. With `ROBIN_TEST_SMALL_STD=1` they take the
 small standard library that they use on Windows.
 
+With `ROBIN_TEST_COMPILER=gcc` they use the `g++` in `/usr`, and leave out what is only about Clang. Set
+`ROBIN_TEST_GCC` if it has another name, such as `g++-16`, and `ROBIN_TEST_GCC_ROOT` if it is in another folder.
+
 One test needs clice: `ROBIN_TEST_CLICE=/path/to/clice cargo test --test compdb -- --ignored`.
 
 ## License

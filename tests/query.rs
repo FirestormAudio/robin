@@ -75,7 +75,7 @@ fn query_compiles_nothing() {
     let report: common::Report = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
     assert_eq!(report.list(), ["command make"]);
     assert!(!s.root.join(".robin/out").exists());
-    assert!(!files(&s.root.join(".robin")).iter().any(|f| f.extension().is_some_and(|e| e == "pcm")));
+    assert!(!files(&s.root.join(".robin")).iter().any(|f| f.extension().is_some_and(|e| e == "pcm" || e == "gcm")));
 
     // It leaves what is built alone.
     s.build(&["debug"]);

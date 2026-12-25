@@ -76,7 +76,7 @@ def _made(ctx):
 
 made = rule(implementation = _made, attrs = {"source": attr.source()})
 "#;
-    let s = space(rule, "[made.lib]\nsource = \"in.txt\"\n");
+    let s = space(&rule.replace("{clang}", common::compiler_in_braces()), "[made.lib]\nsource = \"in.txt\"\n");
     s.put("use_it/in.txt", "#define NAME made\nint NAME() { return 1; }\n");
     let list = s.build(&["debug:lib"]).list();
     assert!(list.iter().any(|r| r.starts_with("compile ") && r.ends_with("/made.cpp")), "{list:?}");

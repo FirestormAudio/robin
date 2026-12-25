@@ -20,7 +20,8 @@ jobs:
       container: ubuntu:26.04 # with clang 23, the oldest that Robin supports
       jobs: >-
         ["lint", "a build with nothing to do", "small standard library",
-        "tests 1 of 4", "tests 2 of 4", "tests 3 of 4", "tests 4 of 4"]
+        "tests 1 of 4", "tests 2 of 4", "tests 3 of 4", "tests 4 of 4",
+        "gcc tests 1 of 4", "gcc tests 2 of 4", "gcc tests 3 of 4", "gcc tests 4 of 4"]
   # There, Robin only cross-compiles.
   windows:
     uses: ./.github/workflows/check.yml

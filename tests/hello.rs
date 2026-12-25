@@ -11,6 +11,9 @@ fn the_example_builds_and_passes() {
     }
     let s = Space::empty();
     copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello"), &s.root);
+    if common::gcc() {
+        s.edit("robin.toml", "root = [\"$HELLO_LLVM\", \"/usr\"]", &common::toolchain());
+    }
     let run = |args: &[&str]| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_robin"));
         command.args(args).arg("-C").arg(&s.root).env("ROBIN_CACHE", &s.cache);

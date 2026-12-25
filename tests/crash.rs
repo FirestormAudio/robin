@@ -141,7 +141,7 @@ fn edit_during_a_build() -> bool {
     let mut child = start(&s, &["debug", "-v"]);
     // The first compile starts after every scan, and app.cpp has to wait for `std`.
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines().map_while(|l| l.ok());
-    assert!(lines.any(|l| l.contains(common::CLANG)));
+    assert!(lines.any(|l| l.contains(&common::shown_compiler())));
     s.edit("app/app.cpp", "{} {} {}", "{} {}, {}");
     let said: Vec<String> = lines.collect();
     let noticed = !child.wait().unwrap().success();

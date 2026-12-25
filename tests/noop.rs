@@ -11,7 +11,10 @@ fn noop_on_3000_units_is_under_a_second() {
     let s = Space::empty();
     s.put(
         "robin.toml",
-        "[toolchain.host]\nroot = [\"$ROBIN_TEST_LLVM\", \"/usr\"]\n\n[platform.host]\ntoolchain = \"host\"\nflags = [\"-std=c++23\"]\n\n[profile.dev]\n\n[build.debug]\nplatform = \"host\"\nprofile = \"dev\"\n",
+        &format!(
+            "[toolchain.host]\n{}\n\n[platform.host]\ntoolchain = \"host\"\nflags = [\"-std=c++23\"]\n\n[profile.dev]\n\n[build.debug]\nplatform = \"host\"\nprofile = \"dev\"\n",
+            common::toolchain()
+        ),
     );
     for h in 0..40 {
         s.put(&format!("include/h{h}.h"), &format!("#pragma once\n#define H{h} {h}\n"));

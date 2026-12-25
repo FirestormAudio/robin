@@ -51,6 +51,9 @@ jobs:
               cargo test --release --test noop -- --ignored --nocapture ;;
             "small standard library")
               ROBIN_TEST_SMALL_STD=1 cargo test --no-fail-fast ;;
+            "gcc tests "*)
+              read -r _ _ part _ parts <<< "$RUN" # as in: gcc tests 1 of 4
+              ROBIN_TEST_COMPILER=gcc ROBIN_TEST_GCC=g++-16 .github/tests.sh "$part" "$parts" ;;
             "tests "*)
               read -r _ part _ parts <<< "$RUN" # as in: tests 1 of 3
               .github/tests.sh "$part" "$parts" ;;

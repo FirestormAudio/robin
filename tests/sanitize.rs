@@ -6,7 +6,7 @@ use std::process::Output;
 
 const MANIFEST: &str = r#"
 [toolchain.host]
-root = ["$ROBIN_TEST_LLVM", "/usr"]
+TOOLCHAIN
 sysroot = "xcrun"
 
 [toolchain.host.std]
@@ -20,7 +20,7 @@ cxx_flags = ["-std=c++23"]
 
 [profile.ub]
 sanitize = ["undefined"]
-sanitize_ignore = "ignore.txt"
+IGNORE
 flags = ["-fno-sanitize-recover=all"]
 
 [profile.all-ub]
@@ -84,7 +84,10 @@ fn space() -> Space {
     git(&["init", "-q"]);
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "one"]);
-    let manifest = MANIFEST.replace("DEP", &dep.display().to_string());
+    let manifest = MANIFEST.replace("TOOLCHAIN", &common::toolchain()).replace("DEP", &dep.display().to_string());
+    // GCC has no such lists. This one is empty but in the test that is about them.
+    let ignore = if common::gcc() { "" } else { "sanitize_ignore = \"ignore.txt\"\n" };
+    let manifest = manifest.replace("IGNORE\n", ignore);
     s.put("robin.toml", &manifest.replace("COMMIT", &git(&["rev-parse", "HEAD"])));
     s.put("dep.toml", "[library.dep]\nsources = [\"dep.cppm\", \"dep.cpp\"]\n");
     s.put("ignore.txt", "# nothing yet\n");
@@ -139,6 +142,9 @@ fn fetched_code_and_std_are_left_out_unless_the_profile_says_all() {
 
 #[test]
 fn changing_the_ignore_list_rebuilds() {
+    if common::only_clang("GCC has no `sanitize_ignore`") {
+        return;
+    }
     let s = space();
     assert!(!test(&s, &["checked"]).status.success());
     s.put("ignore.txt", "[signed-integer-overflow]\nfun:*sum*\n");
