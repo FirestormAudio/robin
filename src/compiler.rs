@@ -15,11 +15,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod clang;
+mod gcc;
 pub mod gcm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compiler {
     Clang,
+    Gcc,
 }
 
 /// What a compiler needs to know to open a toolchain.
@@ -115,6 +117,7 @@ impl Compiler {
     pub fn open(self, what: &Opening) -> Result<Toolchain> {
         match self {
             Compiler::Clang => clang::open(what),
+            Compiler::Gcc => gcc::open(what),
         }
     }
 
@@ -122,6 +125,7 @@ impl Compiler {
     pub fn std_flags(self) -> &'static [&'static str] {
         match self {
             Compiler::Clang => &["-Wno-reserved-module-identifier"],
+            Compiler::Gcc => &[],
         }
     }
 
@@ -133,6 +137,15 @@ impl Compiler {
     pub fn bmi_ending(self) -> &'static str {
         match self {
             Compiler::Clang => clang::BMI,
+            Compiler::Gcc => gcc::BMI,
+        }
+    }
+
+    /// Fails if a scan found imports, which it `requires`, that no build of Robin's can have.
+    pub fn check_requires(self, requires: &[String]) -> Result<()> {
+        match self {
+            Compiler::Clang => Ok(()),
+            Compiler::Gcc => gcc::check_requires(requires),
         }
     }
 
@@ -140,6 +153,7 @@ impl Compiler {
     pub fn scan_hint(self, said: &str) -> Option<&'static str> {
         match self {
             Compiler::Clang => clang::scan_hint(said),
+            Compiler::Gcc => gcc::scan_hint(said),
         }
     }
 }
@@ -170,6 +184,7 @@ impl Toolchain {
     pub fn std_manifest(&self, platform_flags: &[String], root: &Path, cache: &Cache) -> Result<String> {
         match self.compiler {
             Compiler::Clang => clang::std_manifest(self, platform_flags, root, cache),
+            Compiler::Gcc => gcc::std_manifest(self, platform_flags, root, cache),
         }
     }
 
@@ -177,6 +192,7 @@ impl Toolchain {
     pub fn arguments(&self, language: Language, mut flags: Vec<String>) -> Vec<String> {
         let own = match self.compiler {
             Compiler::Clang => clang::language_flags(language),
+            Compiler::Gcc => gcc::language_flags(language),
         };
         flags.extend(own.iter().map(|flag| flag.to_string()));
         flags
@@ -186,6 +202,7 @@ impl Toolchain {
     pub fn scan(&self, args: &[String], source: &str, aside: &Path, root: &Path) -> Scanning {
         match self.compiler {
             Compiler::Clang => clang::scan(self, args, source, aside, root),
+            Compiler::Gcc => gcc::scan(self, args, source, aside, root),
         }
     }
 
@@ -193,13 +210,15 @@ impl Toolchain {
     pub fn compile(&self, what: &Compile, aside: &str, root: &Path) -> Result<Compiling> {
         match self.compiler {
             Compiler::Clang => Ok(clang::compile(self, what, aside, root)),
+            Compiler::Gcc => gcc::compile(self, what, aside, root),
         }
     }
 
     /// Works on a new BMI before it is stored.
-    pub fn finish_bmi(&self, _file: &Path) -> Result<()> {
+    pub fn finish_bmi(&self, file: &Path) -> Result<()> {
         match self.compiler {
             Compiler::Clang => Ok(()),
+            Compiler::Gcc => gcc::finish_bmi(file),
         }
     }
 
@@ -207,6 +226,7 @@ impl Toolchain {
     pub fn archive(&self, members: &[&str], output: &str, folder: &Path) -> Cmd {
         match self.compiler {
             Compiler::Clang => clang::archive(self, members, output, folder),
+            Compiler::Gcc => gcc::archive(self, members, output, folder),
         }
     }
 
@@ -214,6 +234,7 @@ impl Toolchain {
     pub fn linker_name(&self, _flags: &[String]) -> &str {
         match self.compiler {
             Compiler::Clang => clang::LINKER,
+            Compiler::Gcc => gcc::LINKER,
         }
     }
 
@@ -221,12 +242,14 @@ impl Toolchain {
     pub fn linker(&self, name: &str, root: &Path, files: &Files, cache: &Cache) -> Result<Linker> {
         match self.compiler {
             Compiler::Clang => clang::linker(self, name, root, files, cache),
+            Compiler::Gcc => gcc::linker(self, name, root, files),
         }
     }
 
     pub fn link_arguments(&self, what: &Link, linker: &Linker) -> LinkArguments {
         match self.compiler {
             Compiler::Clang => clang::link_arguments(self, what, linker),
+            Compiler::Gcc => gcc::link_arguments(self, what),
         }
     }
 
@@ -234,6 +257,7 @@ impl Toolchain {
     pub fn link(&self, args: &[String], aside: &str, root: &Path) -> Linking {
         match self.compiler {
             Compiler::Clang => clang::link(self, args, aside, root),
+            Compiler::Gcc => gcc::link(self, args, aside, root),
         }
     }
 
@@ -241,6 +265,7 @@ impl Toolchain {
     pub fn read_link_list(&self, list: &[u8]) -> Vec<String> {
         match self.compiler {
             Compiler::Clang => clang::read_link_list(list),
+            Compiler::Gcc => gcc::read_link_list(list),
         }
     }
 
@@ -248,6 +273,7 @@ impl Toolchain {
     pub fn database_entry(&self, what: &Compile, output: &str) -> Vec<String> {
         match self.compiler {
             Compiler::Clang => clang::database_entry(self, what, output),
+            Compiler::Gcc => gcc::database_entry(self, what, output),
         }
     }
 }

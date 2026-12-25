@@ -206,6 +206,8 @@ impl Scanner<'_> {
         let mut requires: Vec<String> = rule.requires.into_iter().map(|m| m.logical_name).collect();
         requires.sort();
         requires.dedup();
+        let checked = self.toolchain.compiler.check_requires(&requires);
+        checked.map_err(|e| Error(format!("cannot scan {source}: {e}")))?;
         let provides = rule.provides.into_iter().next().map(|m| m.logical_name);
         Ok(Some(Scan { deps, provides, requires, said: String::new(), failed: None }))
     }

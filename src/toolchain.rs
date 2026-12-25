@@ -42,9 +42,7 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
 
     let compiler = match spec.compiler {
         CompilerName::Clang => Compiler::Clang,
-        CompilerName::Gcc { ref program } => {
-            fail!("its compiler `{program}` is GCC, which Robin cannot build with yet")
-        }
+        CompilerName::Gcc { .. } => Compiler::Gcc,
     };
     compiler.open(&Opening { ws, name, root: &root, files, cache })
 }
