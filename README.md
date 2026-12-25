@@ -15,7 +15,7 @@ ROBIN (Reusable Objectstore Build INfrastructure) is a build system for C++23 an
 ## Requirements
 
 - Clang 23.1 or newer, with `clang-scan-deps`, `llvm-ar` and `lld`, or, on Linux, [GCC](docs/manifest.md#gcc) 16.1 or
-  newer (tried with 16.2)
+  newer (tried with 16.2). The `g++-16` of Ubuntu 26.04 is 16.0.1, which is too old
 - Linux, macOS or Windows (on Windows, for cross-compiling only)
 - Rust 1.97 or newer, to build Robin itself
 
@@ -244,7 +244,7 @@ The tests use the Clang in `/usr`. Set `ROBIN_TEST_LLVM` to use another. With `R
 small standard library that they use on Windows.
 
 With `ROBIN_TEST_COMPILER=gcc` they use the `g++` in `/usr`, and leave out what is only about Clang. Set
-`ROBIN_TEST_GCC` if it has another name, such as `g++-16`, and `ROBIN_TEST_GCC_ROOT` if it is in another folder.
+`ROBIN_TEST_GCC` if it has another name, and `ROBIN_TEST_GCC_ROOT` if it is in another folder.
 
 One test needs clice: `ROBIN_TEST_CLICE=/path/to/clice cargo test --test compdb -- --ignored`.
 

@@ -83,6 +83,8 @@ What to know about it:
   time.
 - When run by hand, GCC puts modules in a folder `gcm.cache`. If that is in the workspace and has one made of a header
   that a source includes, the build fails and asks you to remove the folder.
+- In C sources, GCC takes a precompiled header `x.h.gch` for `x.h`, even if that has changed since. So the build fails
+  if there is one, and asks you to remove it.
 - A link with `-wrapper` is refused, since Robin could not tell which linker that starts.
 
 A change to GCC, to the programs that it starts, or to a specs file that it reads builds again what depends on it. That
@@ -91,6 +93,7 @@ includes the linker that `-fuse-ld=` names. Robin does not notice a change to th
 - The shared libraries that the compiler itself loads, such as GMP. Those of `as`, `ar` and the linker count only if
   they are in `lib` or `lib64` beside the `bin` of the program, where Debian does not have its `libbfd`.
 - A plugin that `-fplugin=` names without a path.
+- The profile `fbdata.afdo` that `-fauto-profile` reads if it names no other. Write `-fauto-profile=fbdata.afdo`.
 - In a [command](#commands), the programs in a folder that `-B` names, and what GCC's options name inside a string for a
   shell, such as `-specs=`. List those files in the command's `inputs`.
 
@@ -310,6 +313,9 @@ include_dirs = ["{tables}"]
 `{tables}` stands for the folder of its outputs, so `"{tables}/tables.cpp"` can be one of a target's `sources`. A
 command runs again when an input, a file that `run` names, a tool or its arguments change. What it says is shown, and it
 fails if it does not exit with 0. `robin build --check-inputs` finds inputs that are missing here.
+
+If a command links with `{cxx}`, neither the linker nor the libraries that it finds count by themselves. List them in
+`inputs` or the `depfile`.
 
 ## Targets
 
