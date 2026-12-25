@@ -24,7 +24,7 @@ enum Command {
     Test(TestArgs),
     /// Print what a build consists of, as JSON
     Query(QueryArgs),
-    /// Write compile_commands.json, for editors and other tools, and build the modules it needs
+    /// Write compile_commands.json, for editors and other tools, and with Clang build the modules it needs
     Compdb(CompdbArgs),
     /// Say what the last run that did anything for a build did, and why
     Why(WhyArgs),
