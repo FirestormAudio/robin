@@ -1116,3 +1116,69 @@ fn odd_paths_and_partitions_compile() {
     s.put("odd/a b/in $x/h #1$.h", "#define ONE 2\n");
     assert_eq!(s.build(&["debug:odd"]).list(), ["archive odd", "compile odd/a b/face #1$.cppm"]);
 }
+
+/// Builds `prog` of `s` before and after `define` changes a specs file, which has to change the program.
+fn links_another(s: &Space, define: impl Fn(u32)) {
+    define(1);
+    s.build(&["debug:prog"]);
+    let first = s.outputs();
+    assert_eq!(s.build(&["debug:prog"]).list(), [""; 0]);
+    define(2);
+    assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"]);
+    assert!(first != s.outputs());
+}
+
+/// GCC reads these when it links, though no flag names a file.
+#[test]
+fn the_specs_files_of_a_link_by_itself_count() {
+    if !gcc() {
+        return;
+    }
+    for (flag, file, name) in [("-fopenmp", "libgomp.spec", "link_gomp"), ("-fgnu-tm", "libitm.spec", "link_itm")] {
+        let s = checkout("w");
+        s.edit("robin.toml", "[toolchain.host]\n", "[toolchain.host]\nflags = [\"-Bown\"]\n");
+        s.edit("prog/robin.toml", "deps =", &format!("link_flags = [\"{flag}\"]\ndeps ="));
+        println!("{flag}");
+        links_another(&s, |value| s.put(&format!("own/{file}"), &format!("*{name}:\n--defsym=more={value}\n\n")));
+    }
+}
+
+#[test]
+fn a_specs_file_of_a_link_in_a_sysroot_counts() {
+    if !gcc() {
+        return;
+    }
+    let s = checkout("w");
+    s.edit(
+        "prog/robin.toml",
+        "deps =",
+        "link_flags = [\"--sysroot=sysroot\", \"-specs=my.specs\", \"-Wl,--sysroot=/\"]\ndeps =",
+    );
+    // It is not the one that counts.
+    s.put("my.specs", "*lib:\n+ --defsym=more=3\n\n");
+    links_another(&s, |value| s.put("sysroot/lib/my.specs", &format!("*lib:\n+ --defsym=more={value}\n\n")));
+}
+
+/// Each has a toolchain in it, so that GCC names all that it finds by paths of the checkout, if it can.
+#[test]
+fn checkouts_with_toolchains_of_their_own_share_links() {
+    if !gcc() {
+        return;
+    }
+    let (first, mut second) = (checkout("w"), checkout("a-checkout-with-a-much-longer-path"));
+    second.cache = first.cache.clone();
+    for s in [&first, &second] {
+        let tools = s.root.join("tools");
+        copy_toolchain(&tools);
+        // Its folders are links to one system otherwise.
+        own_cc1plus(&tools);
+        script(&tools.join("own/ld"), &format!("exec {} \"$@\"\n", program("ld").canonicalize().unwrap().display()));
+        fs::write(tools.join("own/libgomp.spec"), "*link_gomp:\n--defsym=more=1\n\n").unwrap();
+        use_toolchain(s, Path::new("tools"));
+        s.edit("robin.toml", "[toolchain.host]\n", "[toolchain.host]\nflags = [\"-B{root}/own\"]\n");
+        s.edit("prog/robin.toml", "deps =", "link_flags = [\"-fopenmp\"]\ndeps =");
+    }
+    assert!(first.build(&["debug:prog"]).list().contains(&"link prog".into()));
+    assert_eq!(second.build(&["debug:prog"]).list(), [""; 0]);
+    same(&first.outputs(), &second.outputs());
+}

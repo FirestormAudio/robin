@@ -1,5 +1,5 @@
 //! GCC, which scans by itself. `g++` is only a driver: it starts the programs that do the work.
-use super::{Compile, Compiler, Compiling, Link, LinkArguments, Linker, Linking, Opening, Scanning, gcm};
+use super::{AboutLink, Compile, Compiler, Compiling, Link, LinkArguments, Linker, Linking, Opening, Scanning, gcm};
 use crate::files::{self, Files, Hash};
 use crate::flags::{TAKES_VALUE, refuse_indirect};
 use crate::process::{Cmd, Done, Long, run};
@@ -320,7 +320,7 @@ pub fn archive(toolchain: &Toolchain, members: &[&str], output: &str, folder: &P
 }
 
 /// What GCC says of a link with `flags`: what it reads, where it looks and the command that it would run.
-fn about_link(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<String> {
+fn ask_of_link(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<String> {
     // With the first it runs nothing. The object does not have to be there.
     let args = [ABOUT].into_iter().chain(flags.iter().map(String::as_str)).chain(["x.o"]).map(String::from).collect();
     // If it got them in a file, it would pass some of them on in another, and not show them.
@@ -337,11 +337,16 @@ fn about_link(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<St
     Ok(said.into_owned())
 }
 
-/// Finds the linker that GCC starts for a link. GCC is asked in every build that links: the answer can change though the
-/// driver does not, as when a linker comes to be in a folder that it searches first.
-pub fn linker_name(toolchain: &Toolchain, what: &Link, root: &Path) -> Result<String> {
+/// Finds the linker that GCC starts for a link, and the specs files, of which it reads some only to link. GCC is asked in
+/// every build that links: the answer can change though the driver does not, as when a linker comes to be in a folder
+/// that it searches first.
+pub fn about_link(toolchain: &Toolchain, what: &Link, root: &Path) -> Result<AboutLink> {
     let flags = link_flags(toolchain, what);
-    let find = || find_linker(toolchain, &about_link(toolchain, &flags, root)?, root);
+    let find = || -> Result<AboutLink> {
+        let said = ask_of_link(toolchain, &flags, root)?;
+        let hidden_files = read_specs(&said).map(String::from).collect();
+        Ok(AboutLink { linker: find_linker(toolchain, &said, root)?, hidden_files })
+    };
     find().map_err(|e| Error(format!("toolchain `{}`: a link with the flags {}: {e}", toolchain.name, flags.join(" "))))
 }
 
@@ -426,7 +431,7 @@ fn shown_arguments(line: &str) -> Vec<String> {
     args
 }
 
-/// Reads the linker at `path`, which `linker_name` gave.
+/// Reads the linker at `path`, which `about_link` gave.
 pub fn linker(toolchain: &Toolchain, path: &str, root: &Path, files: &Files) -> Result<Linker> {
     let program = root.join(path);
     if !program.is_file() {

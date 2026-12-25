@@ -1,7 +1,7 @@
 //! Runs a build: commands, scans, compiles and archives, each only if the cache has no answer.
 use crate::budget::{Budget, Claims, Limits};
 use crate::cache::{Cache, Kind};
-use crate::compiler::{Link, Linker};
+use crate::compiler::{AboutLink, Link, Linker};
 use crate::files::{self, Files, Hash};
 use crate::flags::refuse_indirect;
 use crate::graph::{self, Action, Node, Wanted};
@@ -214,7 +214,9 @@ struct Planned {
     toolchain: Toolchain,
     common: Common,
     nodes: Vec<Node>,
-    /// By target, those that its links need.
+    /// By target, what the compiler says of its link.
+    links: BTreeMap<String, AboutLink>,
+    /// By name, those that the links need.
     linkers: BTreeMap<String, Linker>,
     resolved: Resolved,
     /// The targets asked for.
@@ -228,23 +230,24 @@ impl Planned {
         self.resolved.link_flags.iter().chain(parts.flat_map(|p| &p.link_flags)).cloned().collect()
     }
 
-    /// Finds the linker of each link. Links with the same flags have the same.
-    fn find_linkers(&mut self, root: &Path, files: &Files, cache: &Cache) -> Result<()> {
-        let (mut names, mut linkers) = (BTreeMap::new(), BTreeMap::new());
+    /// Asks about each link, and reads the linkers. It is the same for links with the same flags.
+    fn prepare_links(&mut self, root: &Path, files: &Files, cache: &Cache) -> Result<()> {
+        let mut known = BTreeMap::new();
         for node in self.nodes.iter().filter(|n| n.action == Action::Link) {
             let target = &node.subject;
             let is_plugin = self.resolved.library(target).kind == TargetKind::Plugin;
             let flags = (is_plugin, self.link_flags(target));
-            if !names.contains_key(&flags) {
+            if !known.contains_key(&flags) {
                 let platform_flags = &self.resolved.platform_flags;
                 let what = Link { is_plugin, platform_flags, link_flags: &flags.1, inputs: &[], system_libs: &[] };
-                names.insert(flags.clone(), self.toolchain.linker_name(&what, root)?);
+                known.insert(flags.clone(), self.toolchain.about_link(&what, root)?);
             }
-            let name = &names[&flags];
-            if !linkers.contains_key(name) {
-                linkers.insert(name.clone(), self.toolchain.linker(name, root, files, cache)?);
+            let about = known[&flags].clone();
+            if !self.linkers.contains_key(&about.linker) {
+                let linker = self.toolchain.linker(&about.linker, root, files, cache)?;
+                self.linkers.insert(about.linker.clone(), linker);
             }
-            self.linkers.insert(target.clone(), linkers[name].clone());
+            self.links.insert(target.clone(), about);
         }
         Ok(())
     }
@@ -294,7 +297,7 @@ impl Runner<'_> {
         for request in requests {
             let ready = || -> Result<Planned> {
                 let mut plan = self.plan(request)?;
-                plan.find_linkers(&self.ws.root, &self.files, self.cache)?;
+                plan.prepare_links(&self.ws.root, &self.files, self.cache)?;
                 Ok(plan)
             };
             match ready() {

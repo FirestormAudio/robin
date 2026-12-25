@@ -160,6 +160,7 @@ impl Runner<'_> {
             toolchain,
             common,
             nodes,
+            links: BTreeMap::new(),
             linkers: BTreeMap::new(),
             resolved,
             wanted: request.targets.clone(),
