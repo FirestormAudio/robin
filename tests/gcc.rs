@@ -1497,3 +1497,26 @@ fn a_linker_that_cannot_be_run_is_not_the_one_that_counts() {
         assert!(said.contains("there is no") && said.contains(what), "{said}");
     }
 }
+
+/// The second build finds the report of the first.
+#[test]
+fn reports_that_gcc_writes_are_no_inputs() {
+    if !gcc() {
+        return;
+    }
+    for flag in [
+        "-fopt-info-vec=report.txt",
+        "-fdump-tree-optimized=report.txt",
+        "-fdiagnostics-add-output=sarif:file=report.txt",
+    ] {
+        let s = Space::small();
+        s.put("one/robin.toml", &format!("[library.one]\nsources = [\"one.cpp\"]\nflags = [\"-O3\", \"{flag}\"]\n"));
+        for value in 1..4 {
+            let loops = "void one(int* a) { for (int i = 0; i < 1000; i++) a[i] += ";
+            s.put("one/one.cpp", &format!("{loops}{value}; }}\n"));
+            assert_eq!(s.build(&["debug:one"]).list(), ["archive one", "compile one/one.cpp"], "{flag}");
+            assert!(s.root.join("report.txt").is_file(), "{flag}");
+            assert_eq!(s.build(&["debug:one"]).list(), [""; 0], "{flag}");
+        }
+    }
+}

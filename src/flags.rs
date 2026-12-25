@@ -1,4 +1,4 @@
-//! What Robin has to know about clang's flags.
+//! What Robin has to know about the flags of compilers.
 use crate::{Result, fail};
 
 /// Flags whose value is the next argument, which must stay with them.
@@ -18,7 +18,7 @@ pub const TAKES_VALUE: [&str; 12] = [
 ];
 
 /// Whether a BMI may be built without `flag` though its importer has it, or the other way round. Every flag here is
-/// tried against clang by the test `ignorable_flags_are_safe`; any other flag counts.
+/// tried against each compiler by the test `ignorable_flags_are_safe`; any other flag counts.
 fn ignorable(flag: &str) -> bool {
     let passed_on = ["-Wp,", "-Wa,", "-Wl,"].iter().any(|p| flag.starts_with(p));
     (flag.starts_with("-W") && !passed_on)
@@ -84,13 +84,17 @@ pub fn may_read(args: &[String]) -> Vec<&str> {
         let is_value = std::mem::take(&mut writes);
         // `-DX=file` is only text, and `-Wx=y` takes no files.
         let is_text = ["-D", "-U", "-W", "-fmodule-file=", "-fmodule-output="].iter().any(|f| part.starts_with(f));
+        // GCC's flags for reports, of which there are many. Clang knows none of them.
+        let is_report = ["-fopt-info", "-fdump-", "-fdiagnostics-add-output=", "-fdiagnostics-set-output="]
+            .iter()
+            .any(|f| part.starts_with(f));
         let (flag, value) = part.split_once('=').map_or((part, None), |(flag, value)| (flag, Some(value)));
         let name = part.starts_with('-').then(|| flag.trim_start_matches('-'));
         if name.is_some_and(|name| WRITES.contains(&name)) {
             writes = value.is_none();
         } else if name.is_some_and(|name| MAY_WRITE.contains(&name)) {
             // It has all it wants.
-        } else if !is_value && !is_text {
+        } else if !is_value && !is_text && !is_report {
             found.push(part);
         }
     }
@@ -118,6 +122,11 @@ mod tests {
         assert_eq!(read(&["-ftime-trace", "-fprofile-use=a"]), ["-fprofile-use=a"]);
         assert_eq!(read(&["-ftime-trace=x", "-Wl,--time-trace,-Ta"]), ["-Ta"]);
         assert_eq!(read(&["-Wl,-Map,x,b.ld", "-o", "y", "-MF", "z"]), ["b.ld"]);
+        assert_eq!(
+            read(&["-fopt-info-vec=x", "-fopt-info=x", "-fdump-tree-all=x", "-fprofile-use=a"]),
+            ["-fprofile-use=a"]
+        );
+        assert_eq!(read(&["-fdiagnostics-add-output=sarif:file=x", "-fdiagnostics-set-output=text:file=x"]), [""; 0]);
         assert_eq!(read(&["-Wl,-Map=x", "-Wl,--thinlto-index-only", "c.o"]), ["c.o"]);
     }
 }
