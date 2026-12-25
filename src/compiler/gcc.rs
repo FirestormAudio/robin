@@ -156,15 +156,33 @@ pub fn names_specs(args: &[String]) -> bool {
     args.iter().any(|arg| starts.iter().any(|start| arg.starts_with(start)))
 }
 
+/// `args` without those that name specs files.
+pub fn without_specs(args: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-specs" || arg == "--specs" {
+            args.next();
+        } else if !arg.starts_with("-specs=") && !arg.starts_with("--specs=") {
+            kept.push(arg.clone());
+            if TAKES_VALUE.contains(&arg.as_str()) {
+                kept.extend(args.next().cloned());
+            }
+        }
+    }
+    kept
+}
+
 /// The specs files that the driver reads if it gets `args`, which have to be all that it will get except for inputs and
-/// outputs: `--sysroot` and `-B`, for two, say where it looks.
-pub fn specs_files(toolchain: &Toolchain, args: &[String], root: &Path) -> Result<Vec<String>> {
+/// outputs: `--sysroot` and `-B`, for two, say where it looks. Arguments that are too long go into a file in `scratch`.
+pub fn specs_files(toolchain: &Toolchain, args: &[String], root: &Path, scratch: &Path) -> Result<Vec<String>> {
     // First, since the last of the others may lack its value.
     let question = std::iter::once(ABOUT.to_string()).chain(args.iter().cloned()).collect();
-    let done = run(&command(toolchain, question, root), root)?;
+    let done = run(&command(toolchain, question, root), scratch)?;
     let about = String::from_utf8_lossy(&done.stderr);
-    // Without an input it can fail, but it has read them all by the time it tells its version.
-    if version(&about).is_none() {
+    // Without an input it can fail, but it has read them all by the time it tells its version. It does not tell that if
+    // `args` have a question of their own, such as `-print-file-name=`.
+    if !done.ok && version(&about).is_none() {
         fail!("{} cannot read its specs files:\n{}", toolchain.cxx.display(), about.trim_end());
     }
     Ok(read_specs(&about).map(String::from).collect())

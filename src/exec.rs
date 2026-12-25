@@ -463,7 +463,7 @@ impl Runner<'_> {
         if let Some(files) = known.get(&key) {
             return Ok(files.clone());
         }
-        let files = toolchain.hidden_files(&key[1..], &self.ws.root)?;
+        let files = toolchain.hidden_files(&key[1..], &self.ws.root, &self.ws.root.join(&self.scratch))?;
         known.insert(key, files.clone());
         Ok(files)
     }

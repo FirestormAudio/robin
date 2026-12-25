@@ -72,11 +72,7 @@ impl Runner<'_> {
         let parts: Vec<_> = std::iter::once(target).chain(plan.resolved.linked(name)).collect();
         let link_flags = plan.link_flags(name);
         let mut files = Vec::new();
-        let mut paths = self.named_files(flags::may_read(&link_flags));
-        if plan.toolchain.names_hidden_files(&link_flags) {
-            let all = [&plan.toolchain.base_flags[..], &plan.resolved.platform_flags, &link_flags].concat();
-            paths.extend(self.hidden_files(&plan.toolchain, &all)?);
-        }
+        let paths = self.files_of_link_flags(plan, &link_flags)?;
         for path in &paths {
             let hash = self.files.hash(path)?.to_string();
             files.push(Named { path: path.clone(), hash });
@@ -121,6 +117,26 @@ impl Runner<'_> {
         }
         self.journal.is(&id, key);
         Ok(Turn::Done(Made::default()))
+    }
+
+    /// The files that `link_flags` name, without those that only the flags for compiles name.
+    fn files_of_link_flags(&self, plan: &Planned, link_flags: &[String]) -> Result<Vec<String>> {
+        let toolchain = &plan.toolchain;
+        let mut paths = self.named_files(flags::may_read(&toolchain.without_hidden_files(link_flags)));
+        if toolchain.names_hidden_files(link_flags) {
+            // These can still say where the compiler looks.
+            let others = [&toolchain.base_flags[..], &plan.resolved.platform_flags].concat();
+            let others = toolchain.without_hidden_files(&others);
+            let (root, scratch) = (&self.ws.root, self.ws.root.join(&self.scratch));
+            // It reads some that no flag names.
+            let unnamed = toolchain.hidden_files(&others, root, &scratch)?;
+            for path in self.hidden_files(toolchain, &[&others[..], link_flags].concat())? {
+                if !unnamed.contains(&path) && !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        Ok(paths)
     }
 }
 
