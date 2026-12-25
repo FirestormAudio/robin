@@ -124,8 +124,10 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
     for ((question, is_needed), part) in PARTS.iter().zip(parts) {
         let part = String::from_utf8_lossy(&part?.stdout).trim().to_string();
         // Only a name means the program of that name on PATH. The others can be relative, by a relative `-B`.
-        let part = if part.contains('/') { ws.root.join(part) } else { bin.join(part) };
-        if part.is_file() {
+        let is_found = part.contains('/');
+        let part = if is_found { ws.root.join(part) } else { bin.join(part) };
+        // On PATH, one that cannot be run is passed over for the next.
+        if (is_found && part.is_file()) || can_run(&part) {
             id.extend([question.to_string(), hash(&part)?]);
             if BINUTILS.contains(question) {
                 binutils.push(part);
@@ -445,6 +447,11 @@ pub fn about_link(toolchain: &Toolchain, what: &Link, root: &Path) -> Result<Abo
     find().map_err(|e| Error(format!("toolchain `{}`: a link with the flags {}: {e}", toolchain.name, flags.join(" "))))
 }
 
+/// Whether GCC would start `program`. It passes over a file that cannot be run, and looks for another.
+fn can_run(program: &Path) -> bool {
+    program.is_file() && files::is_executable(program, true)
+}
+
 /// Which linker GCC starts, by what it `said` of the link.
 fn find_linker(toolchain: &Toolchain, said: &str, root: &Path) -> Result<String> {
     // It is not the driver that finds the linker, but `collect2`.
@@ -466,20 +473,20 @@ fn find_linker(toolchain: &Toolchain, said: &str, root: &Path) -> Result<String>
         Some(name) => format!("ld.{name}"),
     };
     let told = |start: &str| said.lines().find_map(|line| line.strip_prefix(start));
-    let is_file = |path: &String| root.join(path).is_file();
+    let is_there = |path: &String| can_run(&root.join(path));
 
     // One that GCC was built for comes before all others.
     let built_for = told("Configured with: ").and_then(|all| all.split(' ').find_map(|o| o.strip_prefix("--with-ld=")));
     if let Some(built_for) = built_for {
         let ending = name.strip_prefix("ld").unwrap_or_default();
-        if let Some(found) = [format!("{built_for}{ending}"), built_for.to_string()].into_iter().find(is_file) {
+        if let Some(found) = [format!("{built_for}{ending}"), built_for.to_string()].into_iter().find(is_there) {
             return Ok(found);
         }
     }
     let folders = told("COMPILER_PATH=").unwrap_or_default().split(':').filter(|folder| !folder.is_empty());
     let names = FIRST_LINKERS.into_iter().chain([name.as_str()]);
     let mut places = names.flat_map(|name| folders.clone().map(move |folder| format!("{folder}{name}")));
-    if let Some(found) = places.find(is_file) {
+    if let Some(found) = places.find(is_there) {
         return Ok(found);
     }
     // Then come the folders of PATH, where the toolchain's is first.
@@ -488,10 +495,10 @@ fn find_linker(toolchain: &Toolchain, said: &str, root: &Path) -> Result<String>
         && let Some(target) = told("Target: ")
     {
         let own = format!("{target}-{name}");
-        let is_there =
-            std::env::split_paths(&toolchain.env["PATH"]).any(|folder| root.join(folder).join(&own).is_file());
+        let is_on_path =
+            std::env::split_paths(&toolchain.env["PATH"]).any(|folder| can_run(&root.join(folder).join(&own)));
         // A compiler for the machine itself takes the other one, though this may be there too.
-        if is_there && ask(toolchain, vec!["-dumpspecs".into()], root)?.contains("*cross_compile:\n1") {
+        if is_on_path && ask(toolchain, vec!["-dumpspecs".into()], root)?.contains("*cross_compile:\n1") {
             return Ok(in_bin(&own));
         }
     }
@@ -529,8 +536,8 @@ fn shown_arguments(line: &str) -> Vec<String> {
 /// Reads the linker at `path`, which `about_link` gave.
 pub fn linker(toolchain: &Toolchain, path: &str, root: &Path, files: &Files) -> Result<Linker> {
     let program = root.join(path);
-    if !program.is_file() {
-        fail!("toolchain `{}`: there is no {path} to link with", toolchain.name);
+    if !can_run(&program) {
+        fail!("toolchain `{}`: there is no {path} to link with, or it cannot be run", toolchain.name);
     }
     let mut parts = vec![program];
     // Libraries that are not beside it do not count, such as Debian's libbfd.

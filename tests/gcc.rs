@@ -1467,3 +1467,33 @@ fn precompiled_headers_are_not_used() {
         }
     }
 }
+
+/// `collect2` passes over it.
+#[test]
+fn a_linker_that_cannot_be_run_is_not_the_one_that_counts() {
+    use std::os::unix::fs::PermissionsExt;
+    if !gcc() {
+        return;
+    }
+    let s = checkout("w");
+    s.edit("robin.toml", "[toolchain.host]\n", "[toolchain.host]\nflags = [\"-Bown\"]\n");
+    let own = s.root.canonicalize().unwrap().join("own/ld");
+    put_linker(&s, &own, 1);
+    let may = |mode: u32| fs::set_permissions(&own, fs::Permissions::from_mode(mode)).unwrap();
+    may(0o644);
+    s.build(&["debug:prog"]);
+    assert_eq!(linkers_that_ran(&s), Vec::<PathBuf>::new());
+    may(0o755);
+    assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"]);
+    assert_eq!(linkers_that_ran(&s), std::slice::from_ref(&own));
+
+    // In `bin`, GCC would pass over them too, and take others from PATH.
+    let (s, tools) = checkout_with_tools();
+    for (name, what) in [("ld", "bin/ld to link with"), ("as", "bin/as, which")] {
+        let place = tools.join("bin").join(name);
+        wrap(&place, &program(name).canonicalize().unwrap(), 1);
+        fs::set_permissions(&place, fs::Permissions::from_mode(0o644)).unwrap();
+        let said = stderr(&s.try_build(&["debug:prog"]));
+        assert!(said.contains("there is no") && said.contains(what), "{said}");
+    }
+}
