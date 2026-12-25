@@ -471,6 +471,7 @@ mod tests {
             build: "b".into(),
             profile: "debug".into(),
             toolchain: "t".into(),
+            compiler: Default::default(),
             platform: "p".into(),
             emulator: vec![],
             options: BTreeMap::new(),

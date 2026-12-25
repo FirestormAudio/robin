@@ -210,9 +210,26 @@ fn a_toolchain_folder_is_one_of_a_list() {
 }
 
 #[test]
+fn a_compiler_that_is_neither_clang_nor_gcc_is_an_error() {
+    let load_it = |compiler: &str| {
+        let dir = workspace(&[]);
+        let text = format!("[toolchain.u]\nroot = \"/usr\"\ncompiler = {compiler}\n{ROOT}");
+        write(dir.path(), "robin.toml", &text);
+        load(dir.path()).map(drop).map_err(|e| e.to_string())
+    };
+    for good in ["\"clang++\"", "\"g++\"", "\"arm-none-eabi-g++\""] {
+        load_it(good).unwrap();
+    }
+    for bad in ["\"clang++-23\"", "\"cl\"", "\"\"", "\"bin/g++\""] {
+        let said = load_it(bad).unwrap_err();
+        assert!(said.starts_with("robin.toml: toolchain `u`: ") && said.contains("compiler"), "{bad}: {said}");
+    }
+}
+
+#[test]
 fn names_in_braces_mean_one_thing() {
     let option = |name: &str| format!("[option.{name}]\nvalues = [\"x\"]\ndefault = \"x\"\n");
-    for name in ["out", "root", "clang", "flags"] {
+    for name in ["out", "root", "clang", "cxx", "flags"] {
         let said = complaint(&option(name), "");
         assert!(said.contains(&format!("`{name}`")) && said.contains("Robin's own"), "{said}");
     }
