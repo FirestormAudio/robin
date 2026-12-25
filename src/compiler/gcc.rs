@@ -58,8 +58,8 @@ const MAPPER: &str = "CXX_MODULE_MAPPER";
 const PLAIN_LIST: &str = "-Mno-modules";
 
 /// Keeps GCC from precompiled headers. It would take `x.h.gch` for `x.h` without a look at whether that has changed
-/// since, and list neither of them. It does so only for the first file that is included, so an empty one comes before all
-/// others, those of the user's own `-imacros` too. It leaves no trace but its name, and that only with `-g3`.
+/// since, and list neither of them. It does so only for the first file that is included, so an empty one comes before
+/// all others, those of the user's own `-imacros` too. It leaves no trace but its name, and that only with `-g3`.
 const NO_PRECOMPILED: [&str; 2] = ["-imacros", "/dev/null"];
 
 /// `system` is the one that Robin runs on.

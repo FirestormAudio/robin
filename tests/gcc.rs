@@ -367,8 +367,8 @@ fn use_toolchain(s: &Space, tools: &Path) {
     s.edit("robin.toml", &toolchain(), &toolchain_at(&format!("{:?}", tools.display().to_string())));
 }
 
-/// Where the driver in the toolchain `tools` finds `cc1plus`. Its folder of libraries, which can be another one, becomes
-/// the toolchain's own as well.
+/// Where the driver in the toolchain `tools` finds `cc1plus`. Its folder of libraries, which can be another one,
+/// becomes the toolchain's own as well.
 fn own_cc1plus(tools: &Path) -> PathBuf {
     own_specs(tools);
     own_part(tools, "-print-prog-name=cc1plus")
@@ -1562,7 +1562,8 @@ fn gcc_is_asked_about_links_side_by_side() {
     let (begin, end) = (note("+"), note("-"));
     let real = program(&compiler());
     let text = format!(
-        "case \"$*\" in *-###*x.o) {begin}; sleep 0.1; {0} \"$@\"; code=$?; {end}; exit $code;; esac\nexec {0} \"$@\"\n",
+        "case \"$*\" in *-###*x.o) {begin}; sleep 0.1; {0} \"$@\"; code=$?; {end}; exit $code;; esac\n\
+         exec {0} \"$@\"\n",
         real.display()
     );
     script(&tools.join("bin").join(compiler()), &text);
