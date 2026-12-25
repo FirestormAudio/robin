@@ -16,7 +16,8 @@ elif [ "$RUNNER_OS" = macOS ]; then
   brew install llvm lld
   llvm=$(brew --prefix llvm)
 elif command -v pacman > /dev/null; then
-  pacman -Syu --noconfirm --needed base-devel clang git lld llvm python rustup
+  # With GCC, for the machine itself and for Arm's boards.
+  pacman -Syu --noconfirm --needed base-devel arm-none-eabi-gcc arm-none-eabi-newlib clang git lld llvm python rustup
   llvm=/usr
 else
   export DEBIAN_FRONTEND=noninteractive
