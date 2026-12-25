@@ -138,8 +138,9 @@ pub(crate) fn linked_program(name: &str, root: &Path, program: &str) -> Result<O
     Ok(is_there.then(|| format!("{}/bin/{program}", link(name, "root")).into()))
 }
 
-/// The libraries in `folders` that `programs` load and whose names start with one of `names`. A distribution's clang is a small program around shared
-/// libraries, so those are part of what it is; but it can have several versions installed side by side.
+/// The libraries in `folders` that `programs` load and whose names start with one of `names`. A distribution's clang is
+/// a small program around shared libraries, so those are part of what it is; but it can have several versions installed
+/// side by side.
 pub(crate) fn libraries(names: &[&str], folders: &[PathBuf], programs: &[PathBuf]) -> Vec<PathBuf> {
     let is_library = |n: &str| names.iter().any(|l| n.starts_with(l)) && (n.contains(".so") || n.ends_with(".dylib"));
     // One of them is often a link to the other.

@@ -36,6 +36,10 @@ const PARTS: [(&str, bool); 8] = [
 /// Those of them that come with GNU binutils, which have shared libraries of their own.
 const BINUTILS: [&str; 2] = ["-print-prog-name=as", "-print-prog-name=ar"];
 
+/// Has the driver tell about itself and what it would start, and start nothing. `-v` would link, if there is a flag for
+/// the linker.
+const ABOUT: &str = "-###";
+
 /// The variable that names the file which says where modules are. As a flag, that would be written into every object
 /// with `-g`, and the file has another name in every run.
 const MAPPER: &str = "CXX_MODULE_MAPPER";
@@ -81,7 +85,7 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
     let (about, parts) = std::thread::scope(|scope| {
         let ask = &ask;
         let parts = PARTS.map(|(question, _)| scope.spawn(move || ask(question)));
-        (ask("-v"), parts.map(|part| part.join().expect("asking does not panic")))
+        (ask(ABOUT), parts.map(|part| part.join().expect("asking does not panic")))
     });
     let about = about?;
     let about = String::from_utf8_lossy(&about.stderr);
@@ -103,8 +107,12 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
             fail!("there is no {}, which {} starts", part.display(), driver.display());
         }
     }
-    for library in libraries(&["libbfd", "libopcodes"], &[root.join("lib"), root.join("lib64")], &binutils) {
-        id.push(hash(&library)?);
+    let folders = [root.join("lib"), root.join("lib64")];
+    let mut loaded = libraries(&["libbfd", "libopcodes"], &folders, &binutils);
+    // Those load one more.
+    loaded.extend(libraries(&["libsframe"], &folders, &loaded));
+    for library in &loaded {
+        id.push(hash(library)?);
     }
     for specs in read_specs(&about) {
         id.extend(["specs".to_string(), hash(&ws.root.join(specs))?]);
@@ -120,10 +128,13 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
     Ok(Toolchain { name: name.into(), compiler: Compiler::Gcc, id, scanner: cxx.clone(), cxx, ar, base_flags, env })
 }
 
+fn version(about: &str) -> Option<&str> {
+    about.lines().find_map(|line| line.strip_prefix("gcc version ")?.split(' ').next())
+}
+
 /// `about` is what the driver says of itself.
 fn check_version(about: &str) -> Result<()> {
-    let version = about.lines().find_map(|line| line.strip_prefix("gcc version ")?.split(' ').next());
-    let Some(version) = version else {
+    let Some(version) = version(about) else {
         fail!("no GCC:\n{}", about.trim_end());
     };
     let mut numbers = version.split('.').map(|number| number.parse::<u32>().unwrap_or(0));
@@ -133,38 +144,30 @@ fn check_version(about: &str) -> Result<()> {
     Ok(())
 }
 
-/// The specs files that the driver says it reads, those that others include among them.
-fn read_specs(about: &str) -> impl Iterator<Item = &str> {
+/// The specs files that the driver says it reads, those that others include among them. It says so if `ABOUT` is among
+/// its arguments. Those for a link, such as the one of `-fopenmp`, are only there if the arguments have an input.
+pub fn read_specs(about: &str) -> impl Iterator<Item = &str> {
     about.lines().filter_map(|line| line.strip_prefix("Reading specs from "))
 }
 
-/// The flags in `args` that name specs files, beyond the toolchain's own, whose files count for it.
-pub fn specs_flags(toolchain: &Toolchain, args: &[String]) -> Vec<String> {
-    let find = |args: &[String]| -> Vec<String> {
-        let mut found = Vec::new();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            if arg.starts_with("-specs=") || arg.starts_with("--specs=") {
-                found.push(arg.clone());
-            } else if arg == "-specs" || arg == "--specs" {
-                found.push(arg.clone());
-                found.extend(args.next().cloned());
-            } else if TAKES_VALUE.contains(&arg.as_str()) {
-                args.next();
-            }
-        }
-        found
-    };
-    let found = find(args);
-    // GCC cannot read every file twice.
-    found.strip_prefix(find(&toolchain.base_flags).as_slice()).map(<[String]>::to_vec).unwrap_or(found)
+/// Whether one of `args` names a specs file, or a file with more arguments, which can.
+pub fn names_specs(args: &[String]) -> bool {
+    let starts = ["-specs", "--specs", "@"];
+    args.iter().any(|arg| starts.iter().any(|start| arg.starts_with(start)))
 }
 
-/// The files that it reads for `specs_flags`. It finds them in folders of its own, so only it can tell.
-pub fn specs_files(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<Vec<String>> {
-    let question = [&toolchain.base_flags[..], flags, &["-v".to_string()]].concat();
-    let done = answer(&command(toolchain, question, root), root)?;
-    Ok(read_specs(&String::from_utf8_lossy(&done.stderr)).map(String::from).collect())
+/// The specs files that the driver reads if it gets `args`, which have to be all that it will get except for inputs and
+/// outputs: `--sysroot` and `-B`, for two, say where it looks.
+pub fn specs_files(toolchain: &Toolchain, args: &[String], root: &Path) -> Result<Vec<String>> {
+    // First, since the last of the others may lack its value.
+    let question = std::iter::once(ABOUT.to_string()).chain(args.iter().cloned()).collect();
+    let done = run(&command(toolchain, question, root), root)?;
+    let about = String::from_utf8_lossy(&done.stderr);
+    // Without an input it can fail, but it has read them all by the time it tells its version.
+    if version(&about).is_none() {
+        fail!("{} cannot read its specs files:\n{}", toolchain.cxx.display(), about.trim_end());
+    }
+    Ok(read_specs(&about).map(String::from).collect())
 }
 
 /// Refuses a flag that says where GCC's programs are, since those have to be known before anything else is.
@@ -241,8 +244,8 @@ pub fn scan(toolchain: &Toolchain, args: &[String], source: &str, aside: &Path, 
     Scanning { cmd: command(toolchain, all, root), answer: Some(answer), depfile }
 }
 
-/// A scan cannot have a map, since GCC wants every import in it. Without one, it takes a header for a module if it finds
-/// that in its own folder, and then does not list what the header reads.
+/// A scan cannot have a map, since GCC wants every import in it. Without one, it takes a header for a module if it
+/// finds that in its own folder, and then does not list what the header reads.
 pub fn check_requires(requires: &[String]) -> Result<()> {
     if let Some(header) = requires.iter().find(|name| name.contains('/')) {
         fail!("GCC takes the header {header} for a module, from the folder `gcm.cache`; remove that folder");

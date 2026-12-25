@@ -363,7 +363,8 @@ fn a_cross_compiler_builds_a_library() {
     s.put(
         "robin.toml",
         "[toolchain.arm]\nroot = \"/usr\"\ncompiler = \"arm-none-eabi-g++\"\n\
-         [platform.arm]\ntoolchain = \"arm\"\nflags = [\"-mcpu=cortex-m4\", \"-mthumb\"]\ncxx_flags = [\"-std=c++23\"]\n\
+         [platform.arm]\ntoolchain = \"arm\"\nflags = [\"-mcpu=cortex-m4\", \"-mthumb\"]\n\
+         cxx_flags = [\"-std=c++23\"]\n\
          [profile.dev]\nflags = [\"-g\"]\n\
          [build.board]\nplatform = \"arm\"\nprofile = \"dev\"\n\
          [library.board]\nsources = [\"board.cppm\", \"clock.c\", \"start.S\"]\n",
@@ -498,25 +499,35 @@ fn an_assembler_that_is_added_where_the_driver_looks_first_counts() {
     assert_eq!(s.build(&["debug:text"]).list(), all);
 }
 
+/// It loads libbfd, which loads libsframe.
 #[test]
 fn the_libraries_of_the_assembler_count() {
     if !gcc() {
         return;
     }
-    let s = Space::small();
-    let (tools, _) = own_toolchain(&s);
-    let all = fs::read_dir(tools.join("lib")).unwrap().flatten().map(|entry| entry.path());
-    let is_library = |path: &PathBuf| path.file_name().unwrap().to_str().is_some_and(|n| n.starts_with("libbfd-"));
-    let Some(library) = all.filter(|path| path.extension().is_some_and(|e| e == "so")).find(is_library) else {
-        return println!("skipped: the assembler has no libbfd of its own beside GCC");
-    };
-    let all = s.build(&["debug:text"]).list();
-    // The assembler itself still loads the system's.
-    let mut bytes = fs::read(&library).unwrap();
-    bytes.push(0);
-    fs::remove_file(&library).unwrap();
-    fs::write(&library, bytes).unwrap();
-    assert_eq!(s.build(&["debug:text"]).list(), all);
+    for name in ["libbfd-", "libsframe.so."] {
+        let s = Space::small();
+        let (tools, _) = own_toolchain(&s);
+        let all = fs::read_dir(tools.join("lib")).unwrap().flatten().map(|entry| entry.path());
+        let is_one = |path: &PathBuf| {
+            let file = path.file_name().unwrap().to_string_lossy();
+            file.starts_with(name) && file.contains(".so")
+        };
+        let libraries: Vec<PathBuf> = all.filter(is_one).collect();
+        if libraries.is_empty() {
+            println!("skipped: the assembler has no {name} of its own beside GCC");
+            continue;
+        }
+        let all = s.build(&["debug:text"]).list();
+        // The assembler itself still loads the system's.
+        for library in libraries {
+            let mut bytes = fs::read(&library).unwrap();
+            bytes.push(0);
+            fs::remove_file(&library).unwrap();
+            fs::write(&library, bytes).unwrap();
+        }
+        assert_eq!(s.build(&["debug:text"]).list(), all, "{name}");
+    }
 }
 
 #[test]
@@ -576,24 +587,70 @@ fn a_specs_file_of_a_link_counts() {
     assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"]);
 }
 
+/// Another flag can say where GCC looks for it before it looks in the workspace.
+#[test]
+fn a_specs_file_in_a_sysroot_counts() {
+    if !gcc() {
+        return;
+    }
+    // The flags of the toolchain and of the platform, and whether the workspace has a file of that name as well.
+    let cases = [
+        ("", "\"--sysroot=sysroot\", \"-specs=my.specs\"", false),
+        ("", "\"--sysroot=sysroot\", \"-specs=my.specs\"", true),
+        // The toolchain by itself takes the one in the workspace.
+        ("\"-specs=my.specs\"", "\"--sysroot=sysroot\"", true),
+    ];
+    for (toolchain, platform, has_another) in cases {
+        let s = Space::small();
+        put_more(&s, "");
+        s.edit("robin.toml", "[toolchain.host]\n", &format!("[toolchain.host]\nflags = [{toolchain}]\n"));
+        s.edit("robin.toml", "[\"-std=c++23\"", &format!("[{platform}, \"-std=c++23\""));
+        if has_another {
+            define_more(&s.root.join("my.specs"), 3);
+        }
+        let used = s.root.join("sysroot/lib/my.specs");
+        fs::create_dir_all(used.parent().unwrap()).unwrap();
+        define_more(&used, 1);
+        makes_another(&s, || define_more(&used, 2));
+    }
+}
+
+/// `-v` alone would have GCC link, if there is a flag for the linker.
+#[test]
+fn a_toolchain_can_have_flags_for_the_linker() {
+    if !gcc() {
+        return;
+    }
+    for flag in ["-static-libstdc++", "-Wl,-O1"] {
+        let s = Space::small();
+        s.edit("robin.toml", "[toolchain.host]\n", &format!("[toolchain.host]\nflags = [\"{flag}\"]\n"));
+        s.build(&["debug:text"]);
+        assert_eq!(s.build(&["debug:text"]).list(), [""; 0]);
+    }
+}
+
 #[test]
 fn a_specs_file_of_a_command_counts() {
     if !gcc() {
         return;
     }
-    let s = Space::small();
-    let (_, parts) = own_toolchain(&s);
-    let run = "[\"{cxx}\", \"-specs=my.specs\", \"-E\", \"-P\", \"in.cpp\", \"-o\", \"{out}/flags.h\"]";
-    let command = format!("\n[command.gen]\nrun = {run}\ninputs = [\"in.cpp\"]\noutputs = [\"flags.h\"]\n");
-    s.put("robin.toml", &(s.read("robin.toml") + &command));
-    s.put("in.cpp", "int made = MORE;\n");
-    s.put("more/more.cpp", "#include \"flags.h\"\n");
-    s.put("more/robin.toml", "[library.more]\nsources = [\"more.cpp\"]\ninclude_dirs = [\"{gen}\"]\n");
-    define_more(&parts.join("my.specs"), 1);
-    s.build(&["debug:more"]);
-    assert_eq!(s.build(&["debug:more"]).list(), [""; 0]);
-    define_more(&parts.join("my.specs"), 2);
-    assert!(s.build(&["debug:more"]).list().contains(&"command gen".into()));
+    for flags in ["\"-specs=my.specs\"", "\"-Bown\", \"-specs=my.specs\""] {
+        let s = Space::small();
+        let (_, parts) = own_toolchain(&s);
+        let run = format!("[\"{{cxx}}\", {flags}, \"-E\", \"-P\", \"in.cpp\", \"-o\", \"{{out}}/flags.h\"]");
+        let command = format!("\n[command.gen]\nrun = {run}\ninputs = [\"in.cpp\"]\noutputs = [\"flags.h\"]\n");
+        s.put("robin.toml", &(s.read("robin.toml") + &command));
+        s.put("in.cpp", "int made = MORE;\n");
+        s.put("more/more.cpp", "#include \"flags.h\"\n");
+        s.put("more/robin.toml", "[library.more]\nsources = [\"more.cpp\"]\ninclude_dirs = [\"{gen}\"]\n");
+        let specs = if flags.contains("own") { s.root.join("own/my.specs") } else { parts.join("my.specs") };
+        fs::create_dir_all(specs.parent().unwrap()).unwrap();
+        define_more(&specs, 1);
+        s.build(&["debug:more"]);
+        assert_eq!(s.build(&["debug:more"]).list(), [""; 0]);
+        define_more(&specs, 2);
+        assert!(s.build(&["debug:more"]).list().contains(&"command gen".into()));
+    }
 }
 
 #[test]

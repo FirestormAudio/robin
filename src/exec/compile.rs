@@ -87,7 +87,8 @@ impl Runner<'_> {
         };
         let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
         let compiling = toolchain.compile(&what, &aside, root)?;
-        let flag_files = self.flag_files(toolchain, &compiling.cmd.args)?;
+        let mut flag_files = self.named_files(flags::may_read(&compiling.cmd.args));
+        flag_files.extend(self.hidden_files(toolchain, args)?);
         let (done, said) =
             self.run(&compiling.cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
         self.check_reads(toolchain, &node.subject, &compiling, scan)?;
