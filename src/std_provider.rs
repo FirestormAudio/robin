@@ -91,7 +91,7 @@ fn ask(resolved: &Resolved, toolchain: &Toolchain, root: &Path, cache: &Cache) -
     args.extend(resolved.platform_flags.iter().cloned());
     args.push(format!("-print-file-name={name}"));
     let id = toolchain.id.to_string();
-    let clang = toolchain.clang.display().to_string();
+    let clang = toolchain.cxx.display().to_string();
     let mut parts = vec![b"std manifest".as_slice(), id.as_bytes(), clang.as_bytes()];
     parts.extend(args.iter().map(|a| a.as_bytes()));
     let key = Hash::of(&parts);
@@ -103,7 +103,7 @@ fn ask(resolved: &Resolved, toolchain: &Toolchain, root: &Path, cache: &Cache) -
     let question = args.len() - 1;
     let mut ask = |text: String| -> Result<String> {
         args[question] = text;
-        let (program, args) = (toolchain.clang.clone(), args.clone());
+        let (program, args) = (toolchain.cxx.clone(), args.clone());
         let cmd = Cmd { program, args, cwd: root.into(), env: Default::default(), long: Long::File };
         Ok(String::from_utf8_lossy(&run(&cmd, root)?.stdout).trim().to_string())
     };

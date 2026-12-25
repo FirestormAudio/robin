@@ -8,7 +8,7 @@ impl Runner<'_> {
         for input in inputs {
             modules.extend(input.modules.iter().map(|(name, bmi)| (name.clone(), *bmi)));
         }
-        let args = self.arguments(&plan.common, node.language, &node.subject, node.flags.iter())?;
+        let args = self.arguments(&plan.toolchain, &plan.common, node.language, &node.subject, node.flags.iter())?;
         let bmi_only = node.action == Action::Bmi;
         let kind = if bmi_only { "bmi" } else { "compile" };
 
@@ -94,7 +94,7 @@ impl Runner<'_> {
         if lists_files {
             args.extend(["-MD", "-MT", "x", "-MF", &depfile].map(String::from));
         }
-        let program = plan.toolchain.clang.clone();
+        let program = plan.toolchain.cxx.clone();
         let cmd = Cmd { program, args, cwd: self.ws.root.clone(), env: Default::default(), long: Long::File };
         let flag_files = self.flag_files(&cmd.args);
         let (done, said) = self.run(&cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;

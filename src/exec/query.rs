@@ -124,7 +124,7 @@ impl Runner<'_> {
                 Language::C => "c",
                 Language::Asm | Language::PreprocessedAsm => "assembly",
             },
-            flags: self.arguments(&plan.common, node.language, &node.subject, node.flags.iter())?,
+            flags: self.arguments(&plan.toolchain, &plan.common, node.language, &node.subject, node.flags.iter())?,
             reads: scan.deps.iter().map(|(path, _)| files::normal(path)).collect(),
             provides: scan.provides.clone(),
             imports: imports.collect(),

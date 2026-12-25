@@ -107,7 +107,7 @@ impl Runner<'_> {
             let one = |i: usize| -> Result<Turn<()>> {
                 let Unit { source, language, local_flags, .. } = wanted[i].unit;
                 let flags = wanted[i].context_flags.iter().chain(local_flags);
-                let args = self.arguments(&common, *language, source, flags)?;
+                let args = self.arguments(&toolchain, &common, *language, source, flags)?;
                 let key = self.with_flag_files(scanner.key(&args, source)?, &args)?;
                 let run = || {
                     let done = scanner.scan(key, &args, source)?;

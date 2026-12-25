@@ -248,7 +248,7 @@ impl Commands<'_> {
         for arg in args {
             full.push(expand(arg, |n| match n {
                 "out" => Some(out.into()),
-                "clang" => Some(self.toolchain.clang.display().to_string()),
+                "clang" => Some(self.toolchain.cxx.display().to_string()),
                 n => tools.get(n).map(|path| path.display().to_string()),
             })?);
         }
@@ -256,7 +256,7 @@ impl Commands<'_> {
             fail!("`run` is empty");
         }
         let program = PathBuf::from(full.remove(0));
-        let long = if program == self.toolchain.clang { Long::File } else { Long::Direct };
+        let long = if program == self.toolchain.cxx { Long::File } else { Long::Direct };
         let cmd = Cmd { program, args: full, cwd: root.into(), env: Default::default(), long };
         self.runner.run(&cmd, &format!("command {name}"))
     }

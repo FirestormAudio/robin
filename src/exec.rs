@@ -370,6 +370,7 @@ impl Runner<'_> {
     /// All that a compile or scan of `source` is given but the source itself, the BMIs and the outputs.
     fn arguments<'f>(
         &self,
+        toolchain: &Toolchain,
         common: &Common,
         language: Language,
         source: &str,
@@ -383,15 +384,7 @@ impl Runner<'_> {
         if language == Language::Cxx && self.is_module_unit(source)? {
             args.extend(common.module_unit.iter().cloned());
         }
-        // `clang++` would take C for C++. The assembler has no use for many flags, and that is no reason to warn.
-        let kind: &[&str] = match language {
-            Language::Cxx => &[],
-            Language::C => &["-x", "c"],
-            Language::Asm => &["-Wno-unused-command-line-argument", "-x", "assembler"],
-            Language::PreprocessedAsm => &["-Wno-unused-command-line-argument", "-x", "assembler-with-cpp"],
-        };
-        args.extend(kind.iter().map(|k| k.to_string()));
-        Ok(args)
+        Ok(toolchain.arguments(language, args))
     }
 
     /// Whether the cache has these contents.
@@ -422,7 +415,7 @@ impl Runner<'_> {
 
     /// What `toolchain::search_folders` says, asked once in a run. Builds often share their platform.
     fn search_folders(&self, toolchain: &Toolchain, flags: Vec<String>) -> Result<Vec<String>> {
-        let key: Vec<String> = std::iter::once(toolchain.clang.display().to_string()).chain(flags).collect();
+        let key: Vec<String> = std::iter::once(toolchain.cxx.display().to_string()).chain(flags).collect();
         let mut known = self.search_folders.lock().unwrap();
         if let Some(folders) = known.get(&key) {
             return Ok(folders.clone());

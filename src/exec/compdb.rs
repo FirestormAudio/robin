@@ -140,8 +140,14 @@ impl Runner<'_> {
         let mut entries = Vec::new();
         for i in listed {
             let node = &nodes[i];
-            let mut arguments = vec![plan.toolchain.clang.display().to_string()];
-            arguments.extend(self.arguments(&plan.common, node.language, &node.subject, node.flags.iter())?);
+            let mut arguments = vec![plan.toolchain.cxx.display().to_string()];
+            arguments.extend(self.arguments(
+                &plan.toolchain,
+                &plan.common,
+                node.language,
+                &node.subject,
+                node.flags.iter(),
+            )?);
             let modules: BTreeMap<String, Hash> = inputs(i).into_iter().flat_map(|made| made.modules).collect();
             for (name, bmi) in modules {
                 if placed.insert(bmi) {

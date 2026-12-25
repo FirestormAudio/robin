@@ -1,7 +1,8 @@
 //! What a source includes, provides and imports.
 use crate::cache::{Cache, Kind};
+use crate::compiler::Scanning;
 use crate::files::{self, Files, Hash};
-use crate::process::{Cmd, Done, Long, run};
+use crate::process::{Done, run};
 use crate::resolve::Language;
 use crate::toolchain::Toolchain;
 use crate::{Error, Result, fail, layout};
@@ -147,20 +148,14 @@ impl Scanner<'_> {
             }
             fail!("the files {source} reads keep changing; build again");
         }
-        let depfile = self.scratch.join(format!("{}.d", self.cache.scratch_name()));
-        let clang = self.toolchain.clang.display().to_string();
-        let mut all: Vec<String> = ["-format=p1689", "--", &clang].map(String::from).into();
-        all.extend(args.iter().cloned());
-        all.extend(["-c", source, "-o", "x", "-MD", "-MT", "x", "-MF"].map(String::from));
-        all.push(depfile.display().to_string());
-        let program = self.toolchain.scan_deps.clone();
-        let cmd = Cmd { program, args: all, cwd: self.root.into(), env: Default::default(), long: Long::File };
+        let aside = self.scratch.join(self.cache.scratch_name());
+        let scanning = self.toolchain.scan(args, source, &aside, self.root);
         // Again, if a file it read was being saved at the time.
         let mut tries = 0;
         loop {
             let start = SystemTime::now();
-            let done = run(&cmd, self.scratch)?;
-            match self.read(args, source, &depfile, &done, start)? {
+            let done = run(&scanning.cmd, self.scratch)?;
+            match self.read(args, source, &scanning, &done, start)? {
                 Some(scan) => return Ok((scan, done.peak_bytes)),
                 None if tries == 5 => fail!("the files {source} includes keep changing; build again"),
                 None => tries += 1,
@@ -169,26 +164,32 @@ impl Scanner<'_> {
         }
     }
 
-    /// The scan `done` printed, or None if a file changed while it ran.
+    /// The scan that `scanning` left once it was `done`, or None if a file changed while it ran.
     fn read(
         &self,
         args: &[String],
         source: &str,
-        depfile: &Path,
+        scanning: &Scanning,
         done: &Done,
         start: SystemTime,
     ) -> Result<Option<Scan>> {
-        let listed = std::fs::read_to_string(depfile);
-        let _ = std::fs::remove_file(depfile);
+        let listed = std::fs::read_to_string(&scanning.depfile);
+        let answer = match &scanning.answer {
+            Some(file) => std::fs::read(file),
+            None => Ok(done.stdout.clone()),
+        };
+        for file in std::iter::once(&scanning.depfile).chain(&scanning.answer) {
+            let _ = std::fs::remove_file(file);
+        }
         if !done.ok {
             let said = String::from_utf8_lossy(&done.stderr);
-            let hint =
-                if said.contains("not allowed with 'C'") { "\nput flags for C++ alone in `cxx_flags`" } else { "" };
+            let hint = self.toolchain.compiler.scan_hint(&said).map(|hint| format!("\n{hint}")).unwrap_or_default();
             fail!("cannot scan {source}:\n{}{hint}", said.trim_end());
         }
         let listed = listed.map_err(|e| Error(format!("the scan of {source} listed no files: {e}")))?;
-        let answer: P1689 = serde_json::from_slice(&done.stdout)
-            .map_err(|e| Error(format!("cannot read the scan of {source}: {e}")))?;
+        let unreadable = |e: String| Error(format!("cannot read the scan of {source}: {e}"));
+        let answer = answer.map_err(|e| unreadable(e.to_string()))?;
+        let answer: P1689 = serde_json::from_slice(&answer).map_err(|e| unreadable(e.to_string()))?;
         let rule = answer.rules.into_iter().next().unwrap_or_default();
 
         let mut deps = Vec::new();
@@ -532,7 +533,7 @@ fn include_folders(args: &[String]) -> Vec<String> {
     found
 }
 
-/// The parts Robin needs of the format clang-scan-deps writes.
+/// The parts Robin needs of a scan's answer.
 #[derive(Deserialize)]
 struct P1689 {
     rules: Vec<Rule>,

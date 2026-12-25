@@ -150,7 +150,7 @@ impl Runner<'_> {
         }
         args.extend(["-o".to_string(), out.clone()]);
         let start = SystemTime::now();
-        let program = plan.toolchain.clang.clone();
+        let program = plan.toolchain.cxx.clone();
         let cmd = Cmd { program, args, cwd: root.clone(), env: Default::default(), long: Long::File };
         let (done, said) = self.run(&cmd, &format!("link {name}"))?;
 

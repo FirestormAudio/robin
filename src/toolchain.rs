@@ -1,5 +1,6 @@
 //! Finds a toolchain and gives it a path that is the same in every checkout.
 use crate::cache::{Cache, Kind};
+use crate::compiler::Compiler;
 use crate::files::{Files, Hash};
 use crate::manifest::{Folder, Workspace};
 use crate::process::{Cmd, Long, run};
@@ -9,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Toolchain {
+    pub compiler: Compiler,
     /// What the compiler is, wherever it is installed.
     pub id: Hash,
-    /// By way of the workspace's own link if possible.
-    pub clang: PathBuf,
+    /// The compiler, by way of the workspace's own link if possible.
+    pub cxx: PathBuf,
     pub scan_deps: PathBuf,
     pub ar: PathBuf,
     /// Given to every compile.
@@ -113,7 +115,7 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
     } else {
         clang
     };
-    Ok(Toolchain { id, clang, scan_deps, ar, base_flags })
+    Ok(Toolchain { compiler: Compiler::Clang, id, cxx: clang, scan_deps, ar, base_flags })
 }
 
 /// The folders clang searches for headers when compiling with `flags`, those that do not exist included.
@@ -121,12 +123,12 @@ pub fn search_folders(toolchain: &Toolchain, flags: &[String], root: &Path) -> R
     let mut args = flags.to_vec();
     let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
     args.extend(["-v", "-fsyntax-only", "-x", "c++", nothing].map(String::from));
-    let program = toolchain.clang.clone();
+    let program = toolchain.cxx.clone();
     let cmd = Cmd { program, args, cwd: root.into(), env: Default::default(), long: Long::File };
     let done = run(&cmd, root)?;
     let said = String::from_utf8_lossy(&done.stderr);
     if !done.ok {
-        fail!("{} -v failed: {said}", toolchain.clang.display());
+        fail!("{} -v failed: {said}", toolchain.cxx.display());
     }
     let missing = said.lines().filter_map(|l| l.strip_prefix("ignoring nonexistent directory \"")?.strip_suffix('"'));
     let listed =

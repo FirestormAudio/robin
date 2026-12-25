@@ -84,7 +84,7 @@ impl Runner<'_> {
             platform: &plan.resolved.platform,
             profile: &plan.resolved.profile,
             options: &plan.resolved.options,
-            compiler: plan.toolchain.clang.display().to_string().replace('\\', "/"),
+            compiler: plan.toolchain.cxx.display().to_string().replace('\\', "/"),
             archives,
             objects,
             files,
