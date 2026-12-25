@@ -104,6 +104,13 @@ impl Toolchain {
         }
     }
 
+    /// Puts `members` in the new archive `output`. All of them are in `folder`. They are all that counts.
+    pub fn archive(&self, members: &[&str], output: &str, folder: &Path) -> Cmd {
+        match self.compiler {
+            Compiler::Clang => clang::archive(self, members, output, folder),
+        }
+    }
+
     /// The command that a compilation database has for a source, with the compiler first.
     pub fn database_entry(&self, what: &Compile, output: &str) -> Vec<String> {
         match self.compiler {

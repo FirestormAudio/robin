@@ -59,6 +59,14 @@ pub fn compile(toolchain: &Toolchain, what: &Compile, aside: &str, root: &Path) 
     Compiling { cmd, object, bmi, depfile, own: vec![] }
 }
 
+pub fn archive(toolchain: &Toolchain, members: &[&str], output: &str, folder: &Path) -> Cmd {
+    // `q` adds without looking for members to replace, and `D` leaves out times and owners.
+    let args = ["qcsD", output].iter().chain(members).map(|arg| arg.to_string()).collect();
+    // On Windows, it would otherwise read the file by the rules there.
+    let long = Long::FileAfter("--rsp-quoting=posix");
+    Cmd { program: toolchain.ar.clone(), args, cwd: folder.into(), env: Default::default(), long }
+}
+
 pub fn database_entry(toolchain: &Toolchain, what: &Compile, output: &str) -> Vec<String> {
     let mut args = vec![toolchain.cxx.display().to_string()];
     args.extend(with_modules(what));
