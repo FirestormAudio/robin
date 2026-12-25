@@ -72,9 +72,14 @@ impl Runner<'_> {
         let parts: Vec<_> = std::iter::once(target).chain(plan.resolved.linked(name)).collect();
         let link_flags = plan.link_flags(name);
         let mut files = Vec::new();
-        for path in self.flag_files(&link_flags) {
-            let hash = self.files.hash(&path)?.to_string();
-            files.push(Named { path, hash });
+        let mut paths = self.named_files(flags::may_read(&link_flags));
+        if plan.toolchain.names_hidden_files(&link_flags) {
+            let all = [&plan.toolchain.base_flags[..], &plan.resolved.platform_flags, &link_flags].concat();
+            paths.extend(self.hidden_files(&plan.toolchain, &all)?);
+        }
+        for path in &paths {
+            let hash = self.files.hash(path)?.to_string();
+            files.push(Named { path: path.clone(), hash });
         }
         let list = List {
             version: VERSION,
@@ -101,8 +106,8 @@ impl Runner<'_> {
         about.add("the path of the compiler", &list.compiler);
         about.add("the options", serde_json::json!(list.options));
         self.add_inputs(&mut about, plan, node, inputs);
-        for path in self.flag_files(&list.link_flags) {
-            about.file(&path, self.files.hash(&path)?);
+        for path in &paths {
+            about.file(path, self.files.hash(path)?);
         }
         let key = Hash::of(&[b"list", path.as_bytes(), &text]);
         // Whoever reads it goes by its time.

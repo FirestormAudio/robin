@@ -144,6 +144,7 @@ fn session<T>(
         failed_commands: Mutex::default(),
         shown: Mutex::default(),
         flag_files: Mutex::default(),
+        hidden_files: Mutex::default(),
         search_folders: Mutex::default(),
         programs: Mutex::default(),
         placed: Mutex::default(),
@@ -196,6 +197,8 @@ struct Runner<'a> {
     shown: Mutex<HashSet<Hash>>,
     /// The file that each flag names, if it names one.
     flag_files: Mutex<HashMap<String, Option<String>>>,
+    /// The files that only a compiler can find, by the toolchain and all arguments.
+    hidden_files: Mutex<HashMap<Vec<String>, Vec<String>>>,
     /// The folders clang searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
@@ -453,8 +456,26 @@ impl Runner<'_> {
     }
 
     /// The files that `args`, which are for a compiler or a linker, have it read.
-    fn flag_files(&self, args: &[String]) -> Vec<String> {
-        self.named_files(flags::may_read(args))
+    fn flag_files(&self, toolchain: &Toolchain, args: &[String]) -> Result<Vec<String>> {
+        let mut found = self.named_files(flags::may_read(args));
+        found.extend(self.hidden_files(toolchain, args)?);
+        Ok(found)
+    }
+
+    /// Those files that only the compiler can find. Any of `args` can say where it looks, so they have to be all that
+    /// it gets, but without what is another for each source: it is asked once for the same ones.
+    fn hidden_files(&self, toolchain: &Toolchain, args: &[String]) -> Result<Vec<String>> {
+        if !toolchain.names_hidden_files(args) {
+            return Ok(vec![]);
+        }
+        let key: Vec<String> = std::iter::once(&toolchain.name).chain(args).cloned().collect();
+        let mut known = self.hidden_files.lock().unwrap();
+        if let Some(files) = known.get(&key) {
+            return Ok(files.clone());
+        }
+        let files = toolchain.hidden_files(&key[1..], &self.ws.root)?;
+        known.insert(key, files.clone());
+        Ok(files)
     }
 
     /// The files that `parts` name.
@@ -479,8 +500,8 @@ impl Runner<'_> {
     }
 
     /// `key`, with the contents of the files that `args` name.
-    fn with_flag_files(&self, key: Hash, args: &[String]) -> Result<Hash> {
-        self.with_files(key, &self.flag_files(args))
+    fn with_flag_files(&self, toolchain: &Toolchain, key: Hash, args: &[String]) -> Result<Hash> {
+        self.with_files(key, &self.flag_files(toolchain, args)?)
     }
 
     /// `key`, with the contents of `files`.

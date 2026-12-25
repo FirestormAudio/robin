@@ -143,6 +143,9 @@ pub(crate) fn linked_program(name: &str, root: &Path, program: &str) -> Result<O
 /// versions installed side by side.
 pub(crate) fn libraries(names: &[&str], folders: &[PathBuf], programs: &[PathBuf]) -> Vec<PathBuf> {
     let is_library = |n: &str| names.iter().any(|l| n.starts_with(l)) && (n.contains(".so") || n.ends_with(".dylib"));
+    // One of them is often a link to the other.
+    let mut folders: Vec<PathBuf> = folders.iter().filter_map(|folder| real(folder).ok()).collect();
+    folders.dedup();
     let mut all: Vec<(String, PathBuf)> = Vec::new();
     for entry in folders.iter().flat_map(std::fs::read_dir).flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();

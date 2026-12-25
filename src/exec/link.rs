@@ -46,7 +46,7 @@ impl Runner<'_> {
         key.add(linker.id);
         key.add(name);
         args.iter().for_each(|a| key.add(a));
-        let key = self.with_flag_files(key.finish(), &flags)?;
+        let key = self.with_flag_files(&plan.toolchain, key.finish(), &flags)?;
         let what = format!("link {name}");
         // Apple's debugger finds the debug information in them, whoever linked the program.
         if cfg!(target_os = "macos") {
@@ -67,7 +67,7 @@ impl Runner<'_> {
             about.add("the linker", linker.id);
             about.add("the list of system libraries", system.join(" "));
             self.add_inputs(&mut about, plan, node, inputs);
-            for path in self.flag_files(&flags) {
+            for path in self.flag_files(&plan.toolchain, &flags)? {
                 about.file(&path, self.files.hash(&path)?);
             }
             self.begin(&id, &about);
@@ -81,7 +81,7 @@ impl Runner<'_> {
                 }
                 std::thread::sleep(Duration::from_millis(30));
             };
-            self.check_unchanged(self.flag_files(&flags).iter())?;
+            self.check_unchanged(self.flag_files(&plan.toolchain, &flags)?.iter())?;
             self.show(key, &what, &made.said);
             self.record(key, made.clone())?;
             about.found(&made.deps, &made.absent);

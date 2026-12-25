@@ -6,6 +6,9 @@ impl Runner<'_> {
     pub(super) fn plan(&self, request: &Request) -> Result<Planned> {
         let mut resolved = request.resolved.clone();
         let toolchain = toolchain::open(self.ws, &resolved.toolchain, &self.files, self.cache)?;
+        for flags in [&resolved.platform_flags, &resolved.link_flags] {
+            toolchain.refuse_flags(flags).map_err(|e| Error(format!("build `{}`: {e}", resolved.build)))?;
+        }
         let pool: BTreeSet<String> =
             graph::reachable(&resolved, &request.targets).into_iter().map(String::from).collect();
         resolved.libraries.retain(|l| pool.contains(&l.name) || !uses_commands(l));
@@ -30,7 +33,9 @@ impl Runner<'_> {
                     *flag = commands.fill(flag)?;
                     refuse_indirect(flag).map_err(|e| Error(format!("library `{}`: {e}", unit.library)))?;
                 }
-                Ok(())
+                let refused = [&unit.context_flags, &unit.local_flags].map(|flags| toolchain.refuse_flags(flags));
+                let refused = refused.into_iter().collect::<Result<()>>();
+                refused.map_err(|e| Error(format!("library `{}`: {e}", unit.library)))
             };
             if let Err(e) = fill() {
                 self.go_on_without(e)?;
@@ -61,7 +66,8 @@ impl Runner<'_> {
                     *flag = commands.fill(flag)?;
                     refuse_indirect(flag).map_err(|e| Error(format!("{} `{}`: {e}", library.kind, library.name)))?;
                 }
-                Ok(())
+                let refused = toolchain.refuse_flags(&library.link_flags);
+                refused.map_err(|e| Error(format!("{} `{}`: {e}", library.kind, library.name)))
             };
             if let Err(e) = fill() {
                 self.go_on_without(e)?;
@@ -108,7 +114,7 @@ impl Runner<'_> {
                 let Unit { source, language, local_flags, .. } = wanted[i].unit;
                 let flags = wanted[i].context_flags.iter().chain(local_flags);
                 let args = self.arguments(&toolchain, &common, *language, source, flags)?;
-                let key = self.with_flag_files(scanner.key(&args, source)?, &args)?;
+                let key = self.with_flag_files(&toolchain, scanner.key(&args, source)?, &args)?;
                 let run = || {
                     let done = scanner.scan(key, &args, source)?;
                     self.scans.fetch_add(1, Ordering::Relaxed);
