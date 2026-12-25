@@ -175,8 +175,7 @@ modules are for editors, and do not run as they are.
 
 - clice needs nothing more.
 - clangd needs the option `--experimental-modules-support`.
-- clang-tidy does not know all the flags of such a build, and cannot follow imports. `clice lint` runs its checks, and
-  can.
+- clang-tidy cannot check sources that import modules. `clice lint` runs the same checks, and can.
 
 The file then also lists the modules of the standard library that your sources need. After a change of flags or of the
 toolchain, run `robin compdb` without files. Otherwise old commands for those modules stay in the file.

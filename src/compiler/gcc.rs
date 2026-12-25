@@ -564,8 +564,10 @@ pub fn read_link_list(list: &[u8]) -> Vec<String> {
 /// do that with Clang, so the flags are such that it can.
 pub fn database_entry(toolchain: &Toolchain, what: &Compile, output: &str) -> Vec<String> {
     let mut args = vec![toolchain.cxx.display().to_string()];
-    // To Clang, this flag asks for modules made of headers, which fails for the C library's. It needs none for others.
-    args.extend(what.args.iter().filter(|arg| *arg != "-fmodules").cloned());
+    // To Clang, the first asks for modules made of headers, which fails for the C library's. It needs none for others.
+    // It does not know the second, for which clang-tidy fails.
+    let left_out = ["-fmodules", "-fno-canonical-system-headers"];
+    args.extend(what.args.iter().filter(|arg| !left_out.contains(&arg.as_str())).cloned());
     if what.provides.is_some_and(|module| module == "std" || module.starts_with("std.")) {
         // With `-Werror`, clangd would give up on the module. GCC does not mind a `-Wno-` that it does not know.
         args.extend(Compiler::Clang.std_flags().iter().map(|flag| flag.to_string()));

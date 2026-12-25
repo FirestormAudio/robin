@@ -134,7 +134,7 @@ This is what the two do in them:
 | Compile: a BMI | `--precompile-reduced-bmi`, or `-fmodule-output` | `-fmodule-only`, or a line in the map |
 | Archive, if long | `--rsp-quoting=posix @file` | `@file` |
 | Link | `--ld-path` | GCC finds its linker itself, and Robin asks which |
-| Database entry | With `-fmodule-file=` | Without modules and `-fmodules`, and `std` has entries |
+| Database entry | With `-fmodule-file=` | Without modules and two flags, and `std` has entries |
 
 `Toolchain.clang` becomes `cxx`, and `scan_deps` becomes `scanner`, which is `cxx` with GCC. `Toolchain.env` has the
 variables for its programs. `--sysroot` and `toolchain.flags` work as they do now. BMIs end in `.pcm` or `.gcm`.
@@ -227,14 +227,15 @@ the sources that the database lists. Tried with clice 1.3.2026122108 and clangd 
 |---|---|---|---|
 | Clang, as Robin writes it today | Works | Works | Works, but logs that it found no source for `std` |
 | GCC, sources only | Works; it finds `std` by the toolchain | `import` fails | `import std` fails |
-| GCC, with an entry for `std` and the two changes below | Works | `import` fails | Works |
+| GCC, with an entry for `std` and the changes below | Works | `import` fails | Works |
 
 So for a GCC build, `robin compdb` writes the commands without map files, builds no modules, and adds an entry for each
-module of the standard library that a listed source needs, `std` among them. For clangd's sake, the commands differ from
-those of the build in two ways:
+module of the standard library that a listed source needs, `std` among them. The commands differ from those of the build
+in three ways:
 
 - No entry has `-fmodules`. To Clang it asks for modules made of headers, and clangd fails to build those of the C
   library. So GCC cannot run the commands of sources that use modules. It could not without a map either.
+- No entry has `-fno-canonical-system-headers`. Clang does not know it, and clang-tidy fails for that.
 - The entries of `std` and `std.compat` have `-Wno-reserved-module-identifier`, as in Clang's builds. With `-Werror`,
   clangd would otherwise give up on them.
 
@@ -249,7 +250,7 @@ and holds for GCC too, `std` included. The own entry of `std` has all of the bui
 named and whether or not a program is built.
 
 The README says that clangd needs that option with GCC and clice needs nothing. clang-tidy cannot follow imports of a
-GCC build, and takes `-fno-canonical-system-headers` for an error; `clice lint` runs the same checks and can.
+GCC build; `clice lint` runs the same checks and can.
 
 ## Around it
 

@@ -239,6 +239,8 @@ fn a_gcc_build_gets_commands_without_modules() {
         assert!(!text.contains(".gcm") && !text.contains("module-mapper"), "{entry:#}");
         // For Clang, which reads the commands in every editor, this is about modules made of headers.
         assert!(!has_arg(entry, "-fmodules"), "{entry:#}");
+        // clang-tidy fails for a flag that Clang does not know.
+        assert!(!has_arg(entry, "-fno-canonical-system-headers"), "{entry:#}");
     }
     // Those without modules still run as they are.
     for file in ["app/other.cpp", "prog/plain.c"] {
