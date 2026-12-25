@@ -199,7 +199,7 @@ struct Runner<'a> {
     flag_files: Mutex<HashMap<String, Option<String>>>,
     /// The files that only a compiler can find, by the toolchain and all arguments.
     hidden_files: Mutex<HashMap<Vec<String>, Vec<String>>>,
-    /// The folders clang searches, by its path and flags.
+    /// The folders a compiler searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
     placed: Mutex<AllPlaced>,

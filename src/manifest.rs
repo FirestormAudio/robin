@@ -105,7 +105,7 @@ impl CompilerName {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Std {
-    /// A `*.modules.json`, or `auto` to ask clang for the library's own.
+    /// A `*.modules.json`, or `auto` to ask the compiler for the library's own.
     pub manifest: Option<String>,
     /// A command target whose outputs include `std.cppm` and `std.compat.cppm`.
     pub command: Option<String>,
