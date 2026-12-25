@@ -8,6 +8,9 @@ const SECTION: usize = 40;
 /// Every section and the section table begin at a multiple of this.
 const ALIGN: usize = 16;
 // Where fields are, in the header.
+const IDENT_VERSION: usize = 6;
+const FILE_VERSION: usize = 20;
+const HEADER_SIZE: usize = 40;
 const SECTION_TABLE: usize = 32;
 const SECTION_SIZE: usize = 46;
 const SECTION_COUNT: usize = 48;
@@ -44,6 +47,18 @@ pub fn without_readme(gcm: &[u8]) -> Result<Vec<u8>> {
     }
     if usize::from(half(header, SECTION_SIZE)) != SECTION {
         return Err(unknown("its section headers have another size"));
+    }
+    // All else that GCC writes is the same in every file: both versions are 1, then the size of this header, and the
+    // rest is zero. The checked bytes, and where the section table is and its counts, are taken as they are.
+    let mut written = [0; HEADER];
+    written[..IDENT_VERSION].copy_from_slice(&header[..IDENT_VERSION]);
+    written[IDENT_VERSION] = 1;
+    written[FILE_VERSION..FILE_VERSION + 4].copy_from_slice(&1u32.to_ne_bytes());
+    written[SECTION_TABLE..SECTION_TABLE + 4].copy_from_slice(&header[SECTION_TABLE..SECTION_TABLE + 4]);
+    written[HEADER_SIZE..HEADER_SIZE + 2].copy_from_slice(&(HEADER as u16).to_ne_bytes());
+    written[SECTION_SIZE..].copy_from_slice(&header[SECTION_SIZE..]);
+    if header != written {
+        return Err(unknown("its header is not the one GCC writes"));
     }
 
     let table_at = word(header, SECTION_TABLE) as usize;
@@ -91,16 +106,25 @@ pub fn without_readme(gcm: &[u8]) -> Result<Vec<u8>> {
     if start < HEADER {
         return Err(unknown("the README section is inside the header"));
     }
+    if !start.is_multiple_of(ALIGN) {
+        return Err(unknown("the README section is not aligned"));
+    }
 
     // Only what is moved may follow the README: the rest is cut off behind it.
     for (index, section) in table.chunks_exact(SECTION).enumerate().skip(1) {
-        if index != readme && index != names && word(section, OFFSET) as usize + contents(section)?.len() > start {
+        let (at, length) = (word(section, OFFSET) as usize, contents(section)?.len());
+        if length > 0 && at < HEADER {
+            return Err(unknown("a section is inside the header"));
+        }
+        if index != readme && index != names && at + length > start {
             return Err(unknown("a section comes after the README"));
         }
     }
+    // Each follows at the next multiple, so that no bytes which no section describes are cut off. All three ends are
+    // inside the file, so rounding them up cannot overflow.
     let strings_at = word(string_table, OFFSET) as usize;
-    if strings_at < end || table_at < strings_at + strings.len() {
-        return Err(unknown("the string table and section table do not come after the README"));
+    if strings_at != end.next_multiple_of(ALIGN) || table_at != (strings_at + strings.len()).next_multiple_of(ALIGN) {
+        return Err(unknown("the string table and section table do not come directly after the README"));
     }
 
     let align = |file: &mut Vec<u8>| file.resize(file.len().next_multiple_of(ALIGN), 0);
@@ -197,7 +221,9 @@ mod tests {
         file.extend(table.iter().flatten().flat_map(|word| word.to_ne_bytes()));
         align(&mut file);
         file[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, if cfg!(target_endian = "little") { 1 } else { 2 }, 1]);
+        set(&mut file, 20, 1);
         set(&mut file, 32, at);
+        set_half(&mut file, 40, 52);
         set_half(&mut file, 46, 40);
         set_half(&mut file, 48, table.len() as u16);
         set_half(&mut file, 50, table.len() as u16 - 1);
@@ -248,12 +274,24 @@ mod tests {
 
     #[test]
     fn writes_padding_as_zeros() {
-        let mut file = valid(&long_readme());
-        let strings = get(&file, field(&file, 3, OFFSET)) + get(&file, field(&file, 3, SIZE));
-        let table = get(&file, 32);
-        assert!(strings < table);
-        file[strings as usize..table as usize].fill(0xaa);
-        assert_eq!(without_readme(&file).unwrap(), valid(b"\0"));
+        // With five entries, the section table is padded too.
+        fn file(readme: &[u8]) -> Vec<u8> {
+            module_file(&[(".gnu.c++.cfg", b"config"), (".gnu.c++.pnd", b"more"), (README, readme)])
+        }
+        let mut padded = file(&long_readme());
+        let end = |section| {
+            (get(&padded, field(&padded, section, OFFSET)) + get(&padded, field(&padded, section, SIZE))) as usize
+        };
+        let paddings = [
+            end(3)..get(&padded, field(&padded, 4, OFFSET)) as usize,
+            end(4)..get(&padded, 32) as usize,
+            field(&padded, 5, 0)..padded.len(),
+        ];
+        for padding in paddings {
+            assert!(!padding.is_empty());
+            padded[padding].fill(0xaa);
+        }
+        assert_eq!(without_readme(&padded).unwrap(), file(b"\0"));
     }
 
     #[test]
@@ -272,6 +310,16 @@ mod tests {
         let mut file = valid(&long_readme());
         file[5] ^= 3;
         refused(&file, "byte order");
+    }
+
+    #[test]
+    fn refuses_a_header_with_another_constant() {
+        // Each field that GCC leaves zero, and each that it sets to a fixed value.
+        for at in [6, 7, 8, 9, 15, 16, 18, 20, 24, 28, 36, 40, 42, 44] {
+            let mut file = valid(&long_readme());
+            file[at] ^= 2;
+            refused(&file, "header");
+        }
     }
 
     #[test]
@@ -321,9 +369,24 @@ mod tests {
         let copy = get(&file, field(&file, 1, OFFSET));
         let at = field(&file, 3, OFFSET);
         set(&mut file, at, copy);
-        refused(&file, "do not come after");
+        refused(&file, "do not come directly after");
         // A string table that runs into the section table.
-        refused(&with(3, SIZE, 64), "do not come after");
+        refused(&with(3, SIZE, 64), "do not come directly after");
+        // Bytes that no section describes, between the README and the string table, and between that and the section
+        // table.
+        let file = valid(&long_readme());
+        for (at, strings_move) in [(get(&file, field(&file, 3, OFFSET)), 4096), (get(&file, 32), 0)] {
+            let mut wider = file.clone();
+            let strings_at = field(&wider, 3, OFFSET);
+            set(&mut wider, strings_at, get(&file, strings_at) + strings_move);
+            set(&mut wider, 32, get(&file, 32) + 4096);
+            wider.splice(at as usize..at as usize, [0xab; 4096]);
+            refused(&wider, "do not come directly after");
+        }
+        // A README that does not begin at a multiple of 16, and a section that begins in the header.
+        let readme_at = get(&file, field(&file, 2, OFFSET));
+        refused(&with(2, OFFSET, readme_at + 1), "aligned");
+        refused(&with(1, OFFSET, 36), "header");
         let mut file = valid(&long_readme());
         file.extend([0; 16]);
         refused(&file, "end of the file");
