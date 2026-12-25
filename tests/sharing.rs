@@ -460,11 +460,12 @@ fn ignorable_flags_are_safe() {
         };
         compile(&[&base[..], flag, how].concat(), out);
     };
-    let object = |flag: &[&str], bmi: &str| {
+    let object_with = |base: &[&str], flag: &[&str], bmi: &str| {
         let how = if gcc { "-fmodules" } else { &format!("-fmodule-file=m={bmi}") };
-        compile(&[&base[..], flag, &[how, "-c", "u.cpp", "-o", "u.o"]].concat(), bmi);
+        compile(&[base, flag, &[how, "-c", "u.cpp", "-o", "u.o"]].concat(), bmi);
         std::fs::read(dir.path().join("u.o")).unwrap()
     };
+    let object = |flag: &[&str], bmi: &str| object_with(&base, flag, bmi);
     bmi(&[], "plain.pcm");
     let wanted = object(&[], "plain.pcm");
     for flag in [
@@ -490,8 +491,14 @@ fn ignorable_flags_are_safe() {
         let flag: &[&str] = if flag == "-Weverything" { &[flag, "-Wno-error"] } else { &[flag] };
         bmi(flag, "with.pcm");
         assert!(object(&[], "with.pcm") == wanted, "{flag:?} on the BMI");
-        // With -g, GCC's objects name the flags they were made with.
-        assert!(object(flag, "plain.pcm").len() == wanted.len() || gcc, "{flag:?} on the importer");
+        if gcc {
+            // With -g, its objects name the flags they were made with.
+            let base = base.map(|f| if f == "-g" { "-g0" } else { f });
+            let [without, with] = [&[], flag].map(|flag| object_with(&base, flag, "plain.pcm"));
+            assert!(without == with, "{flag:?} on the importer");
+        } else {
+            assert!(object(flag, "plain.pcm").len() == wanted.len(), "{flag:?} on the importer");
+        }
     }
 }
 

@@ -272,16 +272,18 @@ fn with_extra(manifest: &str, source: &str, text: &str) -> Space {
 
 #[test]
 fn a_file_a_flag_names_is_an_input() {
-    if common::only_clang("-fprofile-sample-use is a flag of Clang's") {
-        return;
-    }
-    let manifest = "sources = [\"a.cpp\"]\nflags = [\"-fprofile-sample-use=extra/profile.txt\"]\n";
-    let s = with_extra(manifest, "a.cpp", "int a;\n");
-    s.put("extra/profile.txt", "f:100:0\n 0: 100\n");
+    let (flag, file, before, after) = if common::gcc() {
+        ("-specs", "extra/my.specs", "*cc1plus:\n+ -DX=1\n", "*cc1plus:\n+ -DX=2\n")
+    } else {
+        ("-fprofile-sample-use", "extra/profile.txt", "f:100:0\n 0: 100\n", "f:200:0\n 0: 200\n")
+    };
+    let manifest = format!("sources = [\"a.cpp\"]\nflags = [\"{flag}={file}\"]\n");
+    let s = with_extra(&manifest, "a.cpp", "int a;\n");
+    s.put(file, before);
     s.build(&["debug:extra"]);
     assert_eq!(s.build(&["debug:extra"]).list(), [""; 0]);
-    // Clang does not say that it read this.
-    s.put("extra/profile.txt", "f:200:0\n 0: 200\n");
+    // The compiler does not say that it read this.
+    s.put(file, after);
     assert_eq!(s.build(&["debug:extra"]).list(), ["compile extra/a.cpp"]);
 }
 

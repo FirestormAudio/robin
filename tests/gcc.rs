@@ -85,11 +85,10 @@ fn what_gcc_cannot_do_is_refused_before_anything_is_compiled() {
         let s = checkout("w");
         s.put("ignore.txt", "");
         s.edit("robin.toml", "[profile.dev]", &format!("[profile.dev]\n{settings}"));
-        let out = s.try_build(&["debug"]);
+        let out = s.try_build(&["debug", "-v"]);
         let said = stderr(&out);
-        assert!(!out.status.success(), "{name}: {said}");
+        assert!(!out.status.success() && !said.contains(" -c "), "{name}: {said}");
         assert!(said.contains(&format!("`{name}`")) && said.contains("toolchain `host`"), "{name}: {said}");
-        assert!(!s.root.join(".robin/bmi").exists(), "{name}");
     }
 }
 
