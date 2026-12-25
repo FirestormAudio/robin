@@ -46,6 +46,7 @@ Tried with GCC 16.2.1 on x86-64, and read in `gcc/cp/module.cc` of the branch `r
 | With `PWD=/proc/self/cwd` and `-ffile-prefix-map=/proc/self/cwd=.`, objects with `-g` do not name the checkout | No real path in the arguments |
 | `-no-canonical-prefixes` through Robin's link gives header paths through the link, but GCC resolves the path of a system header if that makes it shorter | `-fno-canonical-system-headers` too |
 | Without a map, GCC takes a header for a module if its own folder `gcm.cache` has one made of it, and then does not list what the header reads | Every compile gets a map, an empty one too. A scan cannot have one, as GCC then wants every import in it, so a scan that took a header for a module is an error |
+| In C sources, GCC takes a precompiled header `x.h.gch` for `x.h` without a look at whether that has changed, and lists neither as read | Such a file is refused, with a message that says to remove it |
 | `-###` says which specs files GCC reads, where it looks for programs and what it would run, and starts nothing | Robin asks that, and does not work it out itself |
 | `g++` is only a driver; `cc1plus` compiles | The identity covers the programs it starts |
 | BMIs are checked against major and minor versions only | Robin's identity has to tell builds apart |
@@ -160,9 +161,11 @@ The identity also has:
 `-B` names a folder with other programs, so only the toolchain's `flags` can have it. Elsewhere it is refused, and so is
 `--prefix`, its other name.
 
-Some things do not count: a plugin that `-fplugin=` names without a path, the programs that a `-B` in a command's own
-`run` brings in, and options inside a string for a shell there. A script that gets `{cxx}` as an argument starts GCC
-with the user's own `PATH` and `PWD`, since that `PWD` would break a script that changes its folder.
+Some things do not count: a plugin that `-fplugin=` names without a path, the `fbdata.afdo` that `-fauto-profile` reads
+by itself, the programs that a `-B` in a command's own `run` brings in, and options inside a string for a shell there.
+Neither do the linker and the libraries of a command that links with `{cxx}`, with Clang too. A script that gets `{cxx}`
+as an argument starts GCC with the user's own `PATH` and `PWD`, since that `PWD` would break a script that changes its
+folder.
 
 **Scans.** `-E -M -MF <d> -MT x -Mno-modules -fdeps-format=p1689r5 -fdeps-file=<json> -fdeps-target=x -o /dev/null`.
 Both files are in the scratch folder and are read as today. `-Mno-modules` is for C++ only, since `cc1` warns of it. The
@@ -279,7 +282,7 @@ GCC build, and takes `-fno-canonical-system-headers` for an error; `clice lint` 
    - The database of a GCC build lists `std`, and each of its commands has no map file. Where clice or clangd is there,
      it finds no error in the fixture, and does find one that is put there.
    - A cross-compile with `arm-none-eabi-g++`, skipped where there is none.
-4. **CI:** one more set of Linux jobs with `g++-16`, which `llvm.sh` installs already.
+4. **CI:** one more set of Linux jobs, on Arch, as the `g++-16` of Ubuntu 26.04 is 16.0.1 and too old.
 
 ## Order
 
@@ -293,9 +296,9 @@ that Robin's builds share.
 
 ## Risks
 
-- **GCC changes its BMI format.** The checks above fail loudly, and CI runs the oldest supported version. An option for
-  this in GCC itself, which a comment in its source wishes for, would remove the need. It should be proposed there; the
-  rewrite then stays for older versions only.
+- **GCC changes its BMI format.** The checks above fail loudly. CI does not run the oldest supported version, only the
+  one that Arch has. An option for this in GCC itself, which a comment in its source wishes for, would remove the need.
+  It should be proposed there; the rewrite then stays for older versions only.
 - **`/proc/self/cwd` in a process without `/proc`.** Containers have it as a rule. Without it, GCC falls back to the
   real path, and only sharing between checkouts suffers.
 - **GCC's modules are younger than Clang's.** Compiler bugs will look like Robin's. The documentation says what is
