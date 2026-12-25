@@ -12,6 +12,50 @@ const TRIES: usize = 5;
 const LINKED: Duration = Duration::from_secs(1_000_000_000);
 
 impl Runner<'_> {
+    /// Asks about each link, and reads the linkers. It is the same for links with the same flags. A link of which that
+    /// cannot be told is broken, if this run goes on without what is wrong.
+    pub(super) fn prepare_links(&self, plan: &mut Planned) -> Result<()> {
+        let mut nodes: BTreeMap<(bool, Vec<String>), Vec<usize>> = BTreeMap::new();
+        for (i, node) in plan.nodes.iter().enumerate().filter(|(_, n)| n.action == Action::Link && !n.broken) {
+            let is_plugin = plan.resolved.library(&node.subject).kind == manifest::Kind::Plugin;
+            nodes.entry((is_plugin, plan.link_flags(&node.subject))).or_default().push(i);
+        }
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        // Side by side, since a compiler may have to run for each.
+        let found: Vec<Mutex<Option<Result<AboutLink>>>> = nodes.iter().map(|_| Mutex::new(None)).collect();
+        let ask = |i: usize| {
+            let (is_plugin, link_flags) = &nodes[i].0;
+            let platform_flags = &plan.resolved.platform_flags;
+            let what = Link { is_plugin: *is_plugin, platform_flags, link_flags, inputs: &[], system_libs: &[] };
+            *found[i].lock().unwrap() = Some(plan.toolchain.about_link(&what, &self.ws.root));
+            Ok(Turn::Done(()))
+        };
+        if let Some(e) = schedule(&vec![vec![]; nodes.len()], self.options.jobs, false, ask).into_iter().next() {
+            return Err(e);
+        }
+        for ((_, nodes), about) in nodes.into_iter().zip(found) {
+            let about = about.into_inner().unwrap().expect("it was asked").and_then(|about| {
+                if !plan.linkers.contains_key(&about.linker) {
+                    let linker = plan.toolchain.linker(&about.linker, &self.ws.root, &self.files, self.cache)?;
+                    plan.linkers.insert(about.linker.clone(), linker);
+                }
+                Ok(about)
+            });
+            match about {
+                Ok(about) => {
+                    for i in nodes {
+                        plan.links.insert(plan.nodes[i].subject.clone(), about.clone());
+                    }
+                }
+                Err(e) => {
+                    self.go_on_without(e)?;
+                    nodes.into_iter().for_each(|i| plan.nodes[i].broken = true);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Links `node`'s inputs, in their order, into an executable or a plugin.
     pub(super) fn link(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
         let name = &node.subject;

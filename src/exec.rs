@@ -5,7 +5,7 @@ use crate::compiler::{AboutLink, Link, Linker};
 use crate::files::{self, Files, Hash};
 use crate::flags::refuse_indirect;
 use crate::graph::{self, Action, Node, Wanted};
-use crate::manifest::{Kind as TargetKind, Workspace};
+use crate::manifest::Workspace;
 use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, has_import, imports, is_module_unit, parse_depfile};
@@ -229,28 +229,6 @@ impl Planned {
         let parts = std::iter::once(self.resolved.library(target)).chain(self.resolved.linked(target));
         self.resolved.link_flags.iter().chain(parts.flat_map(|p| &p.link_flags)).cloned().collect()
     }
-
-    /// Asks about each link, and reads the linkers. It is the same for links with the same flags.
-    fn prepare_links(&mut self, root: &Path, files: &Files, cache: &Cache) -> Result<()> {
-        let mut known = BTreeMap::new();
-        for node in self.nodes.iter().filter(|n| n.action == Action::Link) {
-            let target = &node.subject;
-            let is_plugin = self.resolved.library(target).kind == TargetKind::Plugin;
-            let flags = (is_plugin, self.link_flags(target));
-            if !known.contains_key(&flags) {
-                let platform_flags = &self.resolved.platform_flags;
-                let what = Link { is_plugin, platform_flags, link_flags: &flags.1, inputs: &[], system_libs: &[] };
-                known.insert(flags.clone(), self.toolchain.about_link(&what, root)?);
-            }
-            let about = known[&flags].clone();
-            if !self.linkers.contains_key(&about.linker) {
-                let linker = self.toolchain.linker(&about.linker, root, files, cache)?;
-                self.linkers.insert(about.linker.clone(), linker);
-            }
-            self.links.insert(target.clone(), about);
-        }
-        Ok(())
-    }
 }
 
 /// The flags that a build gives every compile.
@@ -304,7 +282,7 @@ impl Runner<'_> {
         for request in requests {
             let ready = || -> Result<Planned> {
                 let mut plan = self.plan(request)?;
-                plan.prepare_links(&self.ws.root, &self.files, self.cache)?;
+                self.prepare_links(&mut plan)?;
                 Ok(plan)
             };
             match ready() {

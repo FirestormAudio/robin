@@ -1520,3 +1520,69 @@ fn reports_that_gcc_writes_are_no_inputs() {
         }
     }
 }
+
+#[test]
+fn a_link_that_cannot_be_prepared_stops_no_others() {
+    if !gcc() {
+        return;
+    }
+    let s = checkout("w");
+    s.put("robin.toml", &(s.read("robin.toml") + "\n[command.gen]\nrun = [\"/bin/false\"]\noutputs = [\"x.specs\"]\n"));
+    s.put("good/robin.toml", "[library.good]\nsources = [\"good.cpp\"]\n");
+    s.put("good/good.cpp", "int good;\n");
+    s.put("bad/bad.cpp", "int main() {}\n");
+    for (kind, flag) in
+        [("executable", "-specs={gen}/x.specs"), ("plugin", "-specs={gen}/x.specs"), ("executable", "-fuse-ld=nothere")]
+    {
+        s.put("bad/robin.toml", &format!("[{kind}.bad]\nsources = [\"bad.cpp\"]\nlink_flags = [\"{flag}\"]\n"));
+        let _ = fs::remove_dir_all(s.root.join(".robin/out"));
+        let out = s.try_build(&["debug", "-k"]);
+        let said = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains(": 1 error\n") && !said.contains("cannot read spec file"), "{kind} {flag}: {said}");
+        let made = s.outputs();
+        assert!(made.contains_key("debug/libgood.a") && made.contains_key("debug/prog"), "{:?}", made.keys());
+        assert!(!made.keys().any(|path| path.contains("bad")), "{:?}", made.keys());
+    }
+    // Without `-k`, it fails before anything is compiled.
+    s.put("good/good.cpp", "int good = 2;\n");
+    let said = stderr(&s.try_build(&["debug", "-v"]));
+    assert!(said.contains("nothere") && !said.contains(" -c "), "{said}");
+}
+
+/// How many questions about links run at once, at most, if GCC takes a while for each.
+#[test]
+fn gcc_is_asked_about_links_side_by_side() {
+    if !gcc() {
+        return;
+    }
+    let (s, tools) = checkout_with_tools();
+    let log = s.dir.path().join("asked");
+    let note = |sign: &str| format!("echo {sign} >> {}", log.display());
+    let (begin, end) = (note("+"), note("-"));
+    let real = program(&compiler());
+    let text = format!(
+        "case \"$*\" in *-###*x.o) {begin}; sleep 0.1; {0} \"$@\"; code=$?; {end}; exit $code;; esac\nexec {0} \"$@\"\n",
+        real.display()
+    );
+    script(&tools.join("bin").join(compiler()), &text);
+    let program = |i: usize| {
+        let flags = format!("link_flags = [\"-Wl,--defsym=more={}\"]", i % 8);
+        format!("[executable.p{i}]\nsources = [\"main.cpp\"]\n{flags}\n")
+    };
+    s.put("all/robin.toml", &(0..16).map(program).collect::<String>());
+    s.put("all/main.cpp", "int main() {}\n");
+    let targets: Vec<String> = (0..16).map(|i| format!("debug:p{i}")).collect();
+    let mut args: Vec<&str> = targets.iter().map(String::as_str).collect();
+    args.extend(["-j", "3"]);
+    s.build(&args);
+    let _ = fs::remove_file(&log);
+    assert_eq!(s.build(&args).list(), [""; 0]);
+    let (mut now, mut most, mut asked) = (0, 0, 0);
+    for line in fs::read_to_string(&log).unwrap().lines() {
+        now += if line == "+" { 1 } else { -1 };
+        most = most.max(now);
+        asked += usize::from(line == "+");
+    }
+    assert_eq!((asked, most), (8, 3), "questions, and how many at once");
+}
