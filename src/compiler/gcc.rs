@@ -130,8 +130,11 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
         }
     }
     let folders = [root.join("lib"), root.join("lib64")];
-    for library in loaded(&["libbfd", "libopcodes", "libsframe"], &folders, binutils) {
-        id.push(hash(&library)?);
+    let mut loaded = libraries(&["libbfd", "libopcodes"], &folders, &binutils);
+    // Those load one more. To search them for its name takes longer than to count each version that is there.
+    loaded.extend(libraries(&["libsframe"], &folders, &[]));
+    for library in &loaded {
+        id.push(hash(library)?);
     }
     for specs in read_specs(&about) {
         id.extend(["specs".to_string(), hash(&ws.root.join(specs))?]);
