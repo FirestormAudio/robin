@@ -15,6 +15,8 @@ struct List<'a> {
     options: &'a BTreeMap<String, crate::manifest::Value>,
     /// For what needs a program that comes with it.
     compiler: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archiver: Option<String>,
     archives: Vec<Archive>,
     objects: Vec<Named>,
     files: Vec<Named>,
@@ -76,6 +78,7 @@ impl Runner<'_> {
             let hash = self.files.hash(&path)?.to_string();
             files.push(Named { path, hash });
         }
+        let shown = |path: &Path| path.display().to_string().replace('\\', "/");
         let list = List {
             version: VERSION,
             name,
@@ -83,7 +86,8 @@ impl Runner<'_> {
             platform: &plan.resolved.platform,
             profile: &plan.resolved.profile,
             options: &plan.resolved.options,
-            compiler: plan.toolchain.cxx.display().to_string().replace('\\', "/"),
+            compiler: shown(&plan.toolchain.cxx),
+            archiver: plan.toolchain.listed_archiver().as_deref().map(shown),
             archives,
             objects,
             files,

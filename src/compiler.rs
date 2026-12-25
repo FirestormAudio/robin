@@ -230,6 +230,15 @@ impl Toolchain {
         }
     }
 
+    /// The archiver as a link list names it, beside the compiler. None for Clang: its lists stay as they were before there
+    /// was another compiler, since tools link again when a list changes.
+    pub fn listed_archiver(&self) -> Option<PathBuf> {
+        match self.compiler {
+            Compiler::Clang => None,
+            Compiler::Gcc => Some(self.cxx.with_file_name(self.ar.file_name()?)),
+        }
+    }
+
     /// The name of the linker for a link with these `flags`, the platform's among them. Links with one name share it.
     pub fn linker_name(&self, _flags: &[String]) -> &str {
         match self.compiler {
