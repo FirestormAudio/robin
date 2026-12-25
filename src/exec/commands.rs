@@ -44,6 +44,7 @@ impl Commands<'_> {
     }
 
     fn run(&mut self, name: &str) -> Result<String> {
+        self.resolved.check_command(name)?;
         let command = &self.resolved.commands[name];
         let runner = self.runner;
         let mut args = Vec::new();
@@ -76,7 +77,7 @@ impl Commands<'_> {
         for path in tools.values() {
             key.add(runner.files.hash(&path.display().to_string())?);
         }
-        if args.iter().any(|a| a.contains("{clang}") || a.contains(layout::TOOLCHAINS)) {
+        if args.iter().any(|a| ["{cxx}", "{clang}", layout::TOOLCHAINS].iter().any(|n| a.contains(n))) {
             key.add(self.toolchain.id);
             self.toolchain.base_flags.iter().for_each(|f| key.add(f));
         }
@@ -248,7 +249,7 @@ impl Commands<'_> {
         for arg in args {
             full.push(expand(arg, |n| match n {
                 "out" => Some(out.into()),
-                "clang" => Some(self.toolchain.cxx.display().to_string()),
+                "cxx" | "clang" => Some(self.toolchain.cxx.display().to_string()),
                 n => tools.get(n).map(|path| path.display().to_string()),
             })?);
         }

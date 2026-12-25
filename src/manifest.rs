@@ -42,12 +42,55 @@ pub struct Workspace {
 #[serde(deny_unknown_fields)]
 pub struct Toolchain {
     pub root: Folder,
+    /// `compiler` as it is written, and what that means. It is read after the file, to name the toolchain if it is wrong.
+    #[serde(rename = "compiler")]
+    program: Option<String>,
+    #[serde(skip)]
+    pub compiler: CompilerName,
     #[serde(default)]
     pub links: Map<Folder>,
     pub sysroot: Option<String>,
     #[serde(default)]
     pub flags: Vec<String>,
     pub std: Option<Std>,
+}
+
+/// The compiler of a toolchain, as its program's name in `bin` tells.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CompilerName {
+    #[default]
+    Clang,
+    Gcc {
+        program: String,
+    },
+}
+
+impl CompilerName {
+    pub fn new(program: &str) -> Result<CompilerName> {
+        if program.is_empty() || program.contains(['/', '\\']) {
+            fail!("`compiler` is the name of a program in `bin`, without a folder, not `{program}`");
+        }
+        if program == "clang++" {
+            Ok(CompilerName::Clang)
+        } else if program.contains("clang") {
+            fail!("`compiler` cannot be `{program}`: Clang is `clang++`, and which one is chosen by its `root`");
+        } else if program.contains("g++") {
+            Ok(CompilerName::Gcc { program: program.into() })
+        } else {
+            fail!("`compiler` is `clang++` or a GCC with `g++` in its name, not `{program}`");
+        }
+    }
+
+    /// The archiver beside it. GCC's has the same prefix and suffix as the compiler.
+    pub fn archiver(&self) -> String {
+        match self {
+            CompilerName::Clang => "llvm-ar".into(),
+            CompilerName::Gcc { program } => {
+                let (before, after) = program.rsplit_once("g++").expect("GCC has `g++` in its name");
+                format!("{before}gcc-ar{after}")
+            }
+        }
+    }
 }
 
 /// Where `import std` comes from.
@@ -272,6 +315,12 @@ pub fn load_with(
         let Parsed { top: own, targets, instances: made_by_rules } = parse(&file, &text, dir.is_empty())?;
         if dir.is_empty() {
             top = own;
+            for (name, toolchain) in &mut top.toolchain {
+                if let Some(program) = &toolchain.program {
+                    let compiler = CompilerName::new(program);
+                    toolchain.compiler = compiler.map_err(|e| Error(format!("{file}: toolchain `{name}`: {e}")))?;
+                }
+            }
         }
         instances.extend(made_by_rules.into_iter().map(|i| (dir.clone(), file.clone(), i)));
         manifests.push(Manifest { dir: dir.clone(), file, text: Some(text), targets, tree: 0, from: None });
@@ -753,7 +802,7 @@ const TOP: [&str; 10] =
 
 /// Placeholders the executor fills in: the compiler, a command's scratch output folder, and the flags every
 /// compile starts with: the toolchain's, the platform's and the profile's.
-pub const BUILT_IN: [&str; 3] = ["clang", "out", "flags"];
+pub const BUILT_IN: [&str; 4] = ["cxx", "clang", "out", "flags"];
 
 /// Fails if this is an older Robin than the `wanted` one.
 fn check_version(wanted: &toml::Value) -> Result<()> {
@@ -1338,5 +1387,39 @@ impl Tree {
             dir = parent;
         }
         ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compiler_is_told_by_its_name() {
+        assert_eq!(CompilerName::new("clang++").unwrap(), CompilerName::Clang);
+        for (program, archiver) in
+            [("g++", "gcc-ar"), ("g++-16", "gcc-ar-16"), ("arm-none-eabi-g++", "arm-none-eabi-gcc-ar")]
+        {
+            let compiler = CompilerName::new(program).unwrap();
+            assert_eq!(compiler, CompilerName::Gcc { program: program.into() });
+            assert_eq!(compiler.archiver(), archiver);
+        }
+        // Only the last `g++` is the compiler's.
+        assert_eq!(CompilerName::new("g++-for-g++").unwrap().archiver(), "g++-for-gcc-ar");
+        assert_eq!(CompilerName::Clang.archiver(), "llvm-ar");
+        for (wrong, why) in [
+            ("clang++-23", "`root`"),
+            ("clang", "`root`"),
+            ("arm-clang++", "`root`"),
+            ("", "without a folder"),
+            ("bin/g++", "without a folder"),
+            ("bin\\g++", "without a folder"),
+            ("/usr/bin/clang++", "without a folder"),
+            ("gcc", "`g++`"),
+            ("c++", "`g++`"),
+        ] {
+            let said = CompilerName::new(wrong).unwrap_err().to_string();
+            assert!(said.contains(why), "{wrong}: {said}");
+        }
     }
 }

@@ -44,6 +44,7 @@ sysroot = "xcrun"
 | Field | Meaning |
 |---|---|
 | `root` | The [folder](#where-a-toolchain-is) that holds `bin/clang++` |
+| `compiler` | The name of the compiler in `bin`. `clang++`, the default, is Clang. A name with `g++` in it means GCC, which Robin cannot build with yet |
 | `links` | More [folders](#where-a-toolchain-is), by names that then stand for them in braces: `links = { runtimes = "lib/runtimes" }` |
 | `sysroot` | The folder with the system's headers and libraries, or `"xcrun"` for the one that Xcode's tools name, which does nothing on other systems |
 | `flags` | Flags for every compile and link, before all others |
@@ -499,11 +500,12 @@ args = ["scripts/check_size.py", "{hello}"]
 | `{tool}` | The path of the tool | Commands and tests |
 | `{program}` | The path of an executable or plugin | Tests |
 | `{out}` | The folder that a command writes to | Commands |
-| `{clang}` | The build's `clang++` | Commands |
+| `{cxx}` | The build's compiler | Commands |
+| `{clang}` | The same, if it is Clang. With GCC it is an error | Commands |
 | `{flags}` | The flags that every C++ compile starts with, each as an argument of its own | Commands |
 
-`out`, `root`, `clang` and `flags` cannot be names of anything else that can be in braces, and no two of those can have
-one name.
+`out`, `root`, `cxx`, `clang` and `flags` cannot be names of anything else that can be in braces, and no two of those can
+have one name.
 
 ## The order of flags
 

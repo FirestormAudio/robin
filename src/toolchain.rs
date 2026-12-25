@@ -2,7 +2,7 @@
 use crate::cache::{Cache, Kind};
 use crate::compiler::{Compiler, Opening};
 use crate::files::{Files, Hash};
-use crate::manifest::{Folder, Workspace};
+use crate::manifest::{CompilerName, Folder, Workspace};
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{expand, link};
 use crate::{Error, Result, fail};
@@ -29,6 +29,9 @@ pub fn open(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Result<
 
 fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Result<Toolchain> {
     let spec = &ws.toolchains[name];
+    if let CompilerName::Gcc { program } = &spec.compiler {
+        fail!("its compiler `{program}` is GCC, which Robin cannot build with yet");
+    }
     let find = |folder: &Folder| real(&folder.find(&ws.root, |name| std::env::var_os(name).map(PathBuf::from))?);
     let root = find(&spec.root)?;
     make_link(&ws.root.join(link(name, "root")), &root)?;
