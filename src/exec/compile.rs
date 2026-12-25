@@ -94,7 +94,7 @@ impl Runner<'_> {
         self.check_unchanged(scan.deps.iter().map(|(path, _)| path).chain(&flag_files))?;
         let Compiling { object, bmi, depfile, own, .. } = compiling;
         if let Some(bmi) = &bmi {
-            toolchain.finish_bmi(&root.join(bmi))?;
+            toolchain.finish_bmi(&root.join(bmi)).map_err(|e| Error(format!("{}: {e}", node.subject)))?;
         }
         let keep = |path: &Option<String>| path.as_ref().map(|path| self.cache.put_file(&root.join(path))).transpose();
         let compiled = Compiled { object: keep(&object)?, bmi: keep(&bmi)?, said };

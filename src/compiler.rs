@@ -4,14 +4,13 @@
 //!
 //! A key is made before anyone knows whether something has to run. So an operation has two steps: the first says which
 //! arguments count, and the second makes the command, with the names of unfinished files in it.
-use crate::Result;
 use crate::cache::Cache;
-use crate::files::{Files, Hash};
-use crate::layout;
+use crate::files::{self, Files, Hash};
 use crate::manifest::Workspace;
-use crate::process::Cmd;
+use crate::process::{Cmd, Long, run};
 use crate::resolve::Language;
 use crate::toolchain::Toolchain;
+use crate::{Result, fail, layout};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -148,9 +147,23 @@ impl Compiler {
 impl Toolchain {
     /// The folders it searches for headers when compiling with `flags`, those that do not exist included.
     pub fn search_folders(&self, flags: &[String], root: &Path) -> Result<Vec<String>> {
-        match self.compiler {
-            Compiler::Clang => clang::search_folders(self, flags, root),
+        // All compilers say it in the same words.
+        let mut args = flags.to_vec();
+        let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        args.extend(["-v", "-fsyntax-only", "-x", "c++", nothing].map(String::from));
+        let program = self.cxx.clone();
+        let cmd = Cmd { program, args, cwd: root.into(), env: self.env.clone(), long: Long::File };
+        let done = run(&cmd, root)?;
+        let said = String::from_utf8_lossy(&done.stderr);
+        if !done.ok {
+            fail!("{} -v failed: {said}", self.cxx.display());
         }
+        let missing =
+            said.lines().filter_map(|l| l.strip_prefix("ignoring nonexistent directory \"")?.strip_suffix('"'));
+        let listed =
+            said.lines().skip_while(|l| !l.starts_with("#include \"...\"")).take_while(|l| *l != "End of search list.");
+        let found = missing.chain(listed.filter_map(|l| l.strip_prefix(' ')));
+        Ok(found.map(|f| files::normal(&f.replace('\\', "/"))).collect())
     }
 
     /// The manifest of the standard library that the platform's flags choose.

@@ -257,8 +257,11 @@ impl Commands<'_> {
             fail!("`run` is empty");
         }
         let program = PathBuf::from(full.remove(0));
-        let long = if program == self.toolchain.cxx { Long::File } else { Long::Direct };
-        let cmd = Cmd { program, args: full, cwd: root.into(), env: Default::default(), long };
+        let (env, long) = match program == self.toolchain.cxx {
+            true => (self.toolchain.env.clone(), Long::File),
+            false => (Default::default(), Long::Direct),
+        };
+        let cmd = Cmd { program, args: full, cwd: root.into(), env, long };
         self.runner.run(&cmd, &format!("command {name}"))
     }
 

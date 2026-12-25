@@ -81,6 +81,14 @@ impl CompilerName {
         }
     }
 
+    /// The compiler itself.
+    pub fn program(&self) -> &str {
+        match self {
+            CompilerName::Clang => "clang++",
+            CompilerName::Gcc { program } => program,
+        }
+    }
+
     /// The archiver beside it. GCC's has the same prefix and suffix as the compiler.
     pub fn archiver(&self) -> String {
         match self {

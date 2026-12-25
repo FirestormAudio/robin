@@ -119,7 +119,7 @@ pub fn kill_all() {
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// How clang and llvm-ar read an argument from a response file.
+/// How compilers and archivers read an argument from a response file.
 fn quote(arg: &str) -> String {
     format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
 }

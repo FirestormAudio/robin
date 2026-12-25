@@ -6,6 +6,7 @@ use crate::manifest::{CompilerName, Folder, Workspace};
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{expand, link};
 use crate::{Error, Result, fail};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,10 +17,13 @@ pub struct Toolchain {
     pub id: Hash,
     /// The compiler, by way of the workspace's own link if possible.
     pub cxx: PathBuf,
-    pub scan_deps: PathBuf,
+    /// The program that scans, which can be the compiler itself.
+    pub scanner: PathBuf,
     pub ar: PathBuf,
     /// Given to every compile.
     pub base_flags: Vec<String>,
+    /// What its programs get in their environment.
+    pub env: BTreeMap<String, String>,
 }
 
 pub fn open(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Result<Toolchain> {
@@ -29,9 +33,6 @@ pub fn open(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Result<
 
 fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Result<Toolchain> {
     let spec = &ws.toolchains[name];
-    if let CompilerName::Gcc { program } = &spec.compiler {
-        fail!("its compiler `{program}` is GCC, which Robin cannot build with yet");
-    }
     let find = |folder: &Folder| real(&folder.find(&ws.root, |name| std::env::var_os(name).map(PathBuf::from))?);
     let root = find(&spec.root)?;
     make_link(&ws.root.join(link(name, "root")), &root)?;
@@ -39,7 +40,13 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
         make_link(&ws.root.join(link(name, other)), &find(folder)?)?;
     }
 
-    Compiler::Clang.open(&Opening { ws, name, root: &root, files, cache })
+    let compiler = match spec.compiler {
+        CompilerName::Clang => Compiler::Clang,
+        CompilerName::Gcc { ref program } => {
+            fail!("its compiler `{program}` is GCC, which Robin cannot build with yet")
+        }
+    };
+    compiler.open(&Opening { ws, name, root: &root, files, cache })
 }
 
 /// The flags that a toolchain's part of the manifest gives every compile.
@@ -110,6 +117,27 @@ pub(crate) fn real(path: &Path) -> Result<PathBuf> {
         Ok(path) => Ok(crate::files::plain(path)),
         Err(e) => fail!("cannot open {}: {e}", path.display()),
     }
+}
+
+/// The path of `file` by way of the workspace's own link to toolchain `name`, so that every checkout sees the same one.
+/// The real path, if it is not in there.
+pub(crate) fn by_link(name: &str, file: &Path, root: &Path) -> Result<String> {
+    let (home, file) = (link(name, "root"), real(file)?);
+    let path = match file.strip_prefix(real(&root.join(&home))?) {
+        Ok(inside) => format!("{home}/{}", text(inside)?),
+        Err(_) => text(&file)?.to_string(),
+    };
+    Ok(path.replace('\\', "/"))
+}
+
+/// The path of `program` in the toolchain's `bin` by way of the workspace's link. A compiler looks for its other parts
+/// beside itself. Started by that path, and told not to resolve it, it names them by the link too, which is the same in
+/// every checkout. None if `bin` only has a link to some other folder: then a compiler has to resolve it to find
+/// anything. Windows cannot tell a program another path than its own.
+pub(crate) fn linked_program(name: &str, root: &Path, program: &str) -> Result<Option<PathBuf>> {
+    let bin = root.join("bin");
+    let is_there = cfg!(unix) && real(&bin.join(program))?.parent() == Some(real(&bin)?.as_path());
+    Ok(is_there.then(|| format!("{}/bin/{program}", link(name, "root")).into()))
 }
 
 /// Points `at` to the folder `target`, unless it does already.
