@@ -196,19 +196,19 @@ impl Toolchain {
         }
     }
 
-    /// The flags in `args` that name files which only the compiler can find.
-    pub fn flags_of_hidden_files(&self, args: &[String]) -> Vec<String> {
+    /// Whether `args` can name files that only the compiler can find.
+    pub fn names_hidden_files(&self, args: &[String]) -> bool {
         match self.compiler {
-            Compiler::Clang => vec![],
-            Compiler::Gcc => gcc::specs_flags(self, args),
+            Compiler::Clang => false,
+            Compiler::Gcc => gcc::names_specs(args),
         }
     }
 
-    /// The files that those `flags` have it read.
-    pub fn hidden_files(&self, flags: &[String], root: &Path) -> Result<Vec<String>> {
+    /// Those files, if the compiler gets `args` and nothing else that matters. The toolchain's own flags are not added.
+    pub fn hidden_files(&self, args: &[String], root: &Path) -> Result<Vec<String>> {
         match self.compiler {
             Compiler::Clang => Ok(vec![]),
-            Compiler::Gcc => gcc::specs_files(self, flags, root),
+            Compiler::Gcc => gcc::specs_files(self, args, root),
         }
     }
 

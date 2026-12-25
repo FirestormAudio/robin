@@ -197,7 +197,7 @@ struct Runner<'a> {
     shown: Mutex<HashSet<Hash>>,
     /// The file that each flag names, if it names one.
     flag_files: Mutex<HashMap<String, Option<String>>>,
-    /// The files that only a compiler can find, by the toolchain and the flags that name them.
+    /// The files that only a compiler can find, by the toolchain and all arguments.
     hidden_files: Mutex<HashMap<Vec<String>, Vec<String>>>,
     /// The folders clang searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
@@ -452,13 +452,13 @@ impl Runner<'_> {
         Ok(found)
     }
 
-    /// Those files that only the compiler can find.
+    /// Those files that only the compiler can find. Any of `args` can say where it looks, so they have to be all that
+    /// it gets, but without what is another for each source: it is asked once for the same ones.
     fn hidden_files(&self, toolchain: &Toolchain, args: &[String]) -> Result<Vec<String>> {
-        let flags = toolchain.flags_of_hidden_files(args);
-        if flags.is_empty() {
+        if !toolchain.names_hidden_files(args) {
             return Ok(vec![]);
         }
-        let key: Vec<String> = std::iter::once(toolchain.name.clone()).chain(flags).collect();
+        let key: Vec<String> = std::iter::once(&toolchain.name).chain(args).cloned().collect();
         let mut known = self.hidden_files.lock().unwrap();
         if let Some(files) = known.get(&key) {
             return Ok(files.clone());
