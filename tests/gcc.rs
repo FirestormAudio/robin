@@ -1290,3 +1290,89 @@ fn checkouts_with_toolchains_of_their_own_share_links() {
     assert_eq!(second.build(&["debug:prog"]).list(), [""; 0]);
     same(&first.outputs(), &second.outputs());
 }
+
+/// GCC answers some of them without its version.
+#[test]
+fn a_command_can_ask_gcc_with_a_specs_file() {
+    if !gcc() {
+        return;
+    }
+    let questions = [
+        "-print-file-name=libc.a",
+        "-print-search-dirs",
+        "-print-multi-lib",
+        "-print-multi-directory",
+        "-print-sysroot",
+        "-dumpmachine",
+        "-dumpversion",
+        "-dumpspecs",
+    ];
+    let s = Space::small();
+    define_more(&s.root.join("my.specs"), 1);
+    s.edit("robin.toml", "[\"-std=c++23\"", "[\"-specs=my.specs\", \"-std=c++23\"");
+    let mut text = s.read("robin.toml");
+    let mut folders = Vec::new();
+    for (i, question) in questions.iter().enumerate() {
+        for (kind, flags) in [("own", "\"-specs=my.specs\""), ("all", "\"{flags}\"")] {
+            let name = format!("{kind}{i}");
+            let shell = "\"/bin/sh\", \"-c\", \"\\\"$@\\\" > {out}/x.h && : > {out}/x.h\", \"sh\"";
+            let run = format!("[{shell}, \"{{cxx}}\", {flags}, \"{question}\"]");
+            text += &format!("\n[command.{name}]\nrun = {run}\noutputs = [\"x.h\"]\n");
+            folders.push(format!("\"{{{name}}}\""));
+        }
+    }
+    s.put("robin.toml", &text);
+    s.put("more/more.cpp", "#include \"x.h\"\n");
+    let folders = folders.join(", ");
+    s.put("more/robin.toml", &format!("[library.more]\nsources = [\"more.cpp\"]\ninclude_dirs = [{folders}]\n"));
+    s.build(&["debug:more"]);
+    assert_eq!(s.build(&["debug:more"]).list(), [""; 0]);
+    define_more(&s.root.join("my.specs"), 2);
+    assert!(s.build(&["debug:more"]).list().contains(&"command own0".into()));
+}
+
+/// More flags than fit on a command line go into a file.
+#[test]
+fn a_long_question_leaves_the_workspace_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    if !gcc() {
+        return;
+    }
+    let s = Space::small();
+    s.build(&["debug:text"]);
+    define_more(&s.root.join("my.specs"), 1);
+    let long = "x".repeat(20_000);
+    let flags = format!("flags = [\"-specs=my.specs\", \"-DA={long}\", \"-DB={long}\"]");
+    put_more(&s, &flags);
+    let may = |mode: u32| fs::set_permissions(&s.root, fs::Permissions::from_mode(mode)).unwrap();
+    may(0o555);
+    let out = s.try_build(&["debug:more"]);
+    may(0o755);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// Those that the flags for compiles name are no matter for whoever links.
+#[test]
+fn a_link_list_has_the_specs_files_of_its_link_flags() {
+    if !gcc() {
+        return;
+    }
+    let s = Space::small();
+    let (_, parts) = own_toolchain(&s);
+    for file in ["specs", "inner.specs", "hidden.specs", "platform.specs"] {
+        define_more(&parts.join(file), 1);
+    }
+    let outer = "%include <inner.specs>\n%include <inner.specs>\n";
+    s.put("near.specs", outer);
+    s.edit("robin.toml", "[\"-std=c++23\"", "[\"-specs=platform.specs\", \"-std=c++23\"");
+    let files = |flags: &str| -> Vec<String> {
+        s.put("list/robin.toml", &format!("[link_list.bundle]\ndeps = [\"text\"]\nlink_flags = [{flags}]\n"));
+        s.build(&["debug:bundle"]);
+        let list: serde_json::Value = serde_json::from_str(&s.read(".robin/out/debug/bundle.link.json")).unwrap();
+        let name = |file: &serde_json::Value| file["path"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+        list["files"].as_array().unwrap().iter().map(name).collect()
+    };
+    assert_eq!(files("\"-Wl,-O1\""), [""; 0]);
+    assert_eq!(files("\"-specs=hidden.specs\""), ["hidden.specs"]);
+    assert_eq!(files("\"-specs\", \"near.specs\""), ["near.specs", "inner.specs"]);
+}
