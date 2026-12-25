@@ -3,6 +3,7 @@ use crate::files::{Hash, replace, write_whole};
 use crate::{Error, Result, fail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::collections::BTreeSet;
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -169,6 +170,7 @@ impl Cache {
         let own = self.dir.join("tmp");
         let leases = self.dir.join("leases");
         let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().collect::<Vec<_>>();
+        let mut kept = BTreeSet::new();
         for entry in list(&own).into_iter().chain(list(scratch)) {
             let name = entry.file_name().to_string_lossy().into_owned();
             let owner = name.rsplit_once('-').map_or("", |(owner, _)| owner);
@@ -181,11 +183,17 @@ impl Cache {
             if !path.starts_with(&own) && !leases.join(owner).exists() && !is_old {
                 continue;
             }
-            let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+            let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            // A dead process's compilers may go on for a moment, and write to a folder as it is removed.
+            if path.exists() {
+                kept.insert(owner.to_string());
+            }
         }
-        // Last, since they say whose the rest was.
-        for entry in list(&self.dir.join("leases")) {
-            if entry.file_name().to_string_lossy() != self.id
+        // Last, since they say whose the rest was. Those of what is still there stay for the next sweep.
+        for entry in list(&leases) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != self.id
+                && !kept.contains(&name)
                 && let Ok(file) = File::open(entry.path())
                 && file.try_lock().is_ok()
             {

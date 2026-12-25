@@ -108,6 +108,33 @@ fn a_run_that_goes_wrong_early_clears_scratch_too() {
     }
 }
 
+/// A killed run's compilers may still write to its scratch while the next run tidies, which then cannot remove it.
+#[cfg(unix)]
+#[test]
+fn scratch_that_could_not_be_removed_goes_later() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Space::empty();
+    let dead = Cache::open(&s.cache).unwrap();
+    let (name, lease) = (dead.scratch_name(), s.cache.join("v1/leases").join(dead.lease()));
+    drop(dead);
+    fs::write(&lease, "").unwrap();
+    let tmp = s.root.join(".robin/tmp");
+    let folder = tmp.join(name).join("busy");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("x.o"), "unfinished").unwrap();
+
+    let cache = Cache::open(&s.cache).unwrap();
+    // Nothing can be removed from such a folder, except by root.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    cache.sweep(&tmp);
+    if folder.exists() {
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    cache.sweep(&tmp);
+    assert_eq!(count(&tmp), 0);
+    assert!(!lease.exists());
+}
+
 #[test]
 fn live_runs_scratch_is_left_alone() {
     let s = Space::small();

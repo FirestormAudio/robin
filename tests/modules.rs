@@ -561,6 +561,10 @@ fn a_source_can_import_very_many_modules() {
             fs::write(&path, format!("#!/bin/sh\n{limit}\nexec {} \"$@\"\n", llvm(tool).display())).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // Homebrew's clang does not find its own C++ library's modules, so Robin looks for them beside `bin`.
+        let library = tools.parent().unwrap().join("lib/c++");
+        fs::create_dir_all(library.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(llvm("clang++").parent().unwrap().join("../lib/c++"), library).unwrap();
         command.env("ROBIN_TEST_LLVM", tools.parent().unwrap());
     }
     let out = command.output().unwrap();
