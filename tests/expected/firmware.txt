@@ -1,0 +1,22 @@
+# Written by the tests with ROBIN_UPDATE_EXPECTED=1.
+
+release app .robin/gen/*/table.cpp
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes --target=armv7a-none-eabihf -mcpu=cortex-a9 -mthumb -ffreestanding -Werror -std=c++23 -fno-exceptions -fno-rtti -g -O2 -flto=thin
+
+release app src/core/run.cpp
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes --target=armv7a-none-eabihf -mcpu=cortex-a9 -mthumb -ffreestanding -Werror -std=c++23 -fno-exceptions -fno-rtti -g -O2 -flto=thin -DCHECKED
+
+release app src/dsp/mix.cpp
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes --target=armv7a-none-eabihf -mcpu=cortex-a9 -mthumb -ffreestanding -Werror -std=c++23 -fno-exceptions -fno-rtti -g -O2 -flto=thin -marm
+
+release app src/levels.cppm
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes --target=armv7a-none-eabihf -mcpu=cortex-a9 -mthumb -ffreestanding -Werror -std=c++23 -fno-exceptions -fno-rtti -g -O2 -flto=thin
+
+release app src/start.S
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes --target=armv7a-none-eabihf -mcpu=cortex-a9 -mthumb -ffreestanding -Werror -g -O2 -flto=thin -fno-lto -Wno-unused-command-line-argument -x assembler-with-cpp
+
+release slow src/core/setup.cpp
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes --target=armv7a-none-eabihf -mcpu=cortex-a9 -mthumb -ffreestanding -Werror -std=c++23 -fno-exceptions -fno-rtti -g -Oz
+
+release slow src/menu/menu.cpp
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes --target=armv7a-none-eabihf -mcpu=cortex-a9 -mthumb -ffreestanding -Werror -std=c++23 -fno-exceptions -fno-rtti -g -Oz

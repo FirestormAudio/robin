@@ -94,6 +94,48 @@ impl Space {
         serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
     }
 
+    /// What `robin query` says about `build`.
+    pub fn query(&self, build: &str) -> serde_json::Value {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_robin"));
+        let out =
+            command.args(["query", build, "-C"]).arg(&self.root).env("ROBIN_CACHE", &self.cache).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// Compares the flags of every source in `builds` with tests/expected/<name>.txt, or writes that file if
+    /// ROBIN_UPDATE_EXPECTED is set.
+    pub fn check_flags(&self, name: &str, builds: &[&str]) {
+        let mut found = String::from("# Written by the tests with ROBIN_UPDATE_EXPECTED=1.\n");
+        for build in builds {
+            let about = self.query(build);
+            for (target, about) in about["targets"].as_object().unwrap() {
+                for source in about["sources"].as_array().unwrap() {
+                    let flags: Vec<&str> =
+                        source["flags"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+                    let path = source["path"].as_str().unwrap();
+                    found += &format!("\n{build} {target} {}\n    {}\n", neutral(path), neutral(&flags.join(" ")));
+                }
+            }
+        }
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/expected/{name}.txt"));
+        if std::env::var_os("ROBIN_UPDATE_EXPECTED").is_some() {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            return fs::write(&file, found).unwrap();
+        }
+        let expected = fs::read_to_string(&file).unwrap_or_default().replace("\r\n", "\n");
+        let blocks = |text: &str| text.split("\n\n").skip(1).map(|b| b.trim_end().to_string()).collect::<Vec<_>>();
+        let (found, expected) = (blocks(&found), blocks(&expected));
+        let new = found.iter().filter(|b| !expected.contains(b)).map(|b| format!("+ {b}\n"));
+        let gone = expected.iter().filter(|b| !found.contains(b)).map(|b| format!("- {b}\n"));
+        let differ: String = gone.chain(new).collect();
+        assert!(
+            differ.is_empty(),
+            "the flags are not those of tests/expected/{name}.txt. If they are right, run the tests again with \
+             ROBIN_UPDATE_EXPECTED=1 and commit the file.\n{differ}"
+        );
+    }
+
     /// Every file robin exports, by path under `.robin/out`.
     pub fn outputs(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
         let out = self.root.join(".robin/out");
@@ -102,6 +144,33 @@ impl Space {
             .map(|f| (f.strip_prefix(&out).unwrap().display().to_string().replace('\\', "/"), fs::read(f).unwrap()))
             .collect()
     }
+}
+
+/// `text` without what differs between versions of Clang and of Robin: hashes, and the number in Clang's own folder.
+fn neutral(text: &str) -> String {
+    let mut made = String::new();
+    let mut rest = text;
+    while let Some(at) = [".robin/gen/", "lib/clang/"].iter().filter_map(|m| Some(rest.find(m)? + m.len())).min() {
+        made += &rest[..at];
+        made += "*";
+        rest = rest[at..].trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '.');
+    }
+    made + rest
+}
+
+/// Makes a repository of `dir`, and says what its commit is called.
+pub fn commit(dir: &Path) -> String {
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).current_dir(dir);
+        let out = command.env("GIT_CONFIG_GLOBAL", dir.join("none")).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "one"]);
+    git(&["rev-parse", "HEAD"])
 }
 
 pub fn files(dir: &Path) -> Vec<PathBuf> {

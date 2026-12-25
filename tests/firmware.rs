@@ -181,3 +181,8 @@ fn two_checkouts_link_the_same_image() {
     });
     assert!(first == second);
 }
+
+#[test]
+fn every_source_gets_the_expected_flags() {
+    space().check_flags("firmware", &["release"]);
+}
