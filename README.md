@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/FirestormAudio/robin-build/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FirestormAudio/robin-build/actions/workflows/ci.yml)
 
-Robin is a build system for C++23 and C++26 modules, written in Rust and designed around Clang.
+ROBIN (Reusable Objectstore Build INfrastructure) is a build system for C++23 and C++26 modules, written in Rust and designed around Clang.
 
 - **Modules without setup.** Robin scans your sources to find what they import, including `import std`. You never list
   modules or their order.
