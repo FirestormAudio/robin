@@ -574,6 +574,50 @@ fn a_linker_that_is_not_there_is_named() {
     s.build(&["debug:text"]);
 }
 
+/// The driver takes such a flag for a start of names too, but what starts the linker only for a folder.
+#[test]
+fn a_linker_in_a_folder_that_the_toolchain_names_counts() {
+    if !gcc() {
+        return;
+    }
+    let s = checkout("w");
+    s.edit("robin.toml", "[toolchain.host]\n", "[toolchain.host]\nflags = [\"-Bmy tools/x-\", \"-Bmy tools\"]\n");
+    let folder = s.root.canonicalize().unwrap().join("my tools");
+    let (used, unused) = (folder.join("ld"), folder.join("x-ld"));
+    put_linker(&s, &used, 1);
+    put_linker(&s, &unused, 1);
+    s.build(&["debug:prog"]);
+    assert_eq!(linkers_that_ran(&s), std::slice::from_ref(&used));
+    put_linker(&s, &unused, 2);
+    assert_eq!(s.build(&["debug:prog"]).list(), [""; 0]);
+    put_linker(&s, &used, 2);
+    assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"]);
+}
+
+#[test]
+fn flags_that_hide_the_linker_are_refused() {
+    if !gcc() {
+        return;
+    }
+    let s = checkout("w");
+    s.put("more.txt", "-fuse-ld=bfd\n");
+    s.put("own.specs", "*linker:\nown-linker\n\n");
+    s.edit("prog/robin.toml", "deps", "link_flags = [\"-O1\"]\ndeps");
+    let mut flags = "\"-O1\"".to_string();
+    for (others, what) in [
+        ("\"-Wl,@more.txt\"", "`@more.txt` takes more flags from a file"),
+        ("\"-wrapper\", \"env,A=1\"", "starts `env` to link"),
+        ("\"-specs=own.specs\"", "starts `own-linker` to link"),
+        ("\"-c\"", "does not link"),
+        ("\"-dumpversion\"", "does not link"),
+    ] {
+        s.edit("prog/robin.toml", &flags, others);
+        flags = others.to_string();
+        let said = stderr(&s.try_build(&["debug:prog"]));
+        assert!(said.contains("toolchain `host`") && said.contains(what) && !said.contains("x.o"), "{others}: {said}");
+    }
+}
+
 /// Neither changes the driver, by which alone an answer of the last build could be known.
 #[test]
 fn the_linker_is_looked_for_in_every_build() {
