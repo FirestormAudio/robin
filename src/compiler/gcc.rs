@@ -1,12 +1,12 @@
 //! GCC, which scans by itself. `g++` is only a driver: it starts the programs that do the work.
-use super::{Compile, Compiler, Compiling, Link, LinkArguments, Linker, Linking, Opening, Scanning, gcm};
-use crate::cache::{Cache, Kind};
+use super::{AboutLink, Compile, Compiler, Compiling, Link, LinkArguments, Linker, Linking, Opening, Scanning, gcm};
 use crate::files::{self, Files, Hash};
+use crate::flags::{TAKES_VALUE, refuse_indirect};
 use crate::manifest::Profile;
-use crate::process::{Cmd, Long, run};
+use crate::process::{Cmd, Done, Long, run};
 use crate::resolve::{Language, link as link_to};
 use crate::scan::parse_depfile;
-use crate::toolchain::{Toolchain, by_link, chosen_flags, linked_program, text};
+use crate::toolchain::{Toolchain, by_link, chosen_flags, libraries, linked_program, real, text};
 use crate::{Error, Result, fail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,11 +17,20 @@ const OLDEST: (u32, u32) = (16, 1);
 /// How the name of a BMI ends.
 pub const BMI: &str = "gcm";
 
-/// The linker that GCC takes unless a flag names another.
-pub const LINKER: &str = "ld";
+/// How the names of the shared libraries start that have most of a linker in them, GNU's or LLVM's.
+const LINKER_LIBRARIES: [&str; 5] = ["libbfd", "libctf", "libsframe", "liblld", "libLLVM"];
+
+/// The linkers that load none of those.
+const WHOLE_LINKERS: [&str; 3] = ["ld.gold", "ld.mold", "wild"];
+
+/// What `collect2`, which starts the linker, takes before any other, also before one that a flag names.
+const FIRST_LINKERS: [&str; 2] = ["real-ld", "collect-ld"];
+
+/// Those that a cross-compiler takes from PATH too. Of others, it only takes one with its target in the name there.
+const LINKERS_FOR_ALL: [&str; 3] = ["ld.lld", "ld.mold", "wild"];
 
 /// How the driver is asked for the programs that do its work, and whether there is no toolchain without them. The
-/// shared libraries that they load do not count.
+/// shared libraries that the compilers load, such as GMP, do not count.
 const PARTS: [(&str, bool); 8] = [
     ("-print-prog-name=cc1plus", true),
     ("-print-prog-name=as", true),
@@ -33,6 +42,13 @@ const PARTS: [(&str, bool); 8] = [
     ("-print-prog-name=lto-wrapper", false),
     ("-print-file-name=liblto_plugin.so", false),
 ];
+
+/// Those of them that come with GNU binutils, which have shared libraries of their own.
+const BINUTILS: [&str; 2] = ["-print-prog-name=as", "-print-prog-name=ar"];
+
+/// Has the driver tell about itself and what it would start, and start nothing. `-v` would link, if there is a flag for
+/// the linker.
+const ABOUT: &str = "-###";
 
 /// The variable that names the file which says where modules are. As a flag, that would be written into every object
 /// with `-g`, and the file has another name in every run.
@@ -78,45 +94,47 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
 
     let linked = linked_program(name, root, compiler.program())?;
     let as_named: &[&str] = if linked.is_some() { &["-no-canonical-prefixes"] } else { &[] };
-    let ask = |question: &[&str]| -> Result<String> {
-        let args = as_named.iter().chain(question).map(|arg| arg.to_string()).collect();
+    // A `-B` among them says where to look for programs.
+    let chosen = chosen_flags(ws, name, cache)?;
+    // Asked in every build: the answers can change when the driver does not, such as when a program is put where it
+    // looks first. Side by side, the questions take some 10 ms.
+    let ask = |question: &str| -> Result<Done> {
+        let args = as_named.iter().map(|flag| flag.to_string()).chain(chosen.iter().cloned());
+        let args = args.chain([question.to_string()]).collect();
         let cmd = Cmd { program: driver.clone(), args, cwd: ws.root.clone(), env: env.clone(), long: Long::Direct };
-        let done = run(&cmd, &ws.root)?;
-        if !done.ok {
-            let said = String::from_utf8_lossy(&done.stderr);
-            fail!("{} {} failed: {said}", driver.display(), question.join(" "));
-        }
-        Ok(String::from_utf8_lossy(&done.stdout).trim().to_string())
+        answer(&cmd, &ws.root)
     };
-    // Each answer costs a process, and they only change with the driver.
-    let driver_id = files.hash(text(&driver)?)?.to_string();
-    let key = Hash::of(&[b"gcc 1", driver_id.as_bytes(), text(&driver)?.as_bytes()]);
-    // Only a name means the program of that name on PATH.
-    let place = |answer: &String| if answer.contains('/') { PathBuf::from(answer) } else { bin.join(answer) };
-    let known = cache.get::<(String, Vec<String>)>(Kind::Actions, key);
-    // One that was missing may have been installed since.
-    let known = known.filter(|(_, parts)| parts.iter().all(|part| place(part).is_file()));
-    let (version, parts) = match known {
-        Some(known) => known,
-        None => {
-            // The second is for those too old to know the first.
-            let version = ask(&["-dumpfullversion", "-dumpversion"])?;
-            check_version(&version).map_err(|e| Error(format!("{} is {e}", driver.display())))?;
-            let parts = PARTS.iter().map(|(question, _)| ask(&[question])).collect::<Result<_>>()?;
-            cache.put(Kind::Actions, key, &(&version, &parts))?;
-            (version, parts)
-        }
-    };
-    check_version(&version).map_err(|e| Error(format!("{} is {e}", driver.display())))?;
+    let (about, parts) = std::thread::scope(|scope| {
+        let ask = &ask;
+        let parts = PARTS.map(|(question, _)| scope.spawn(move || ask(question)));
+        (ask(ABOUT), parts.map(|part| part.join().expect("asking does not panic")))
+    });
+    let about = about?;
+    let about = String::from_utf8_lossy(&about.stderr);
+    check_version(&about).map_err(|e| Error(format!("{} is {e}", driver.display())))?;
 
-    let mut id = vec!["gcc".to_string(), driver_id, files.hash(text(&ar)?)?.to_string()];
-    for ((question, is_needed), part) in PARTS.iter().zip(&parts) {
-        let part = place(part);
+    let hash = |path: &Path| -> Result<String> { Ok(files.hash(text(path)?)?.to_string()) };
+    let mut id = vec!["gcc".to_string(), hash(&driver)?, hash(&ar)?];
+    let mut binutils = Vec::new();
+    for ((question, is_needed), part) in PARTS.iter().zip(parts) {
+        let part = String::from_utf8_lossy(&part?.stdout).trim().to_string();
+        // Only a name means the program of that name on PATH. The others can be relative, by a relative `-B`.
+        let part = if part.contains('/') { ws.root.join(part) } else { bin.join(part) };
         if part.is_file() {
-            id.extend([question.to_string(), files.hash(text(&part)?)?.to_string()]);
+            id.extend([question.to_string(), hash(&part)?]);
+            if BINUTILS.contains(question) {
+                binutils.push(part);
+            }
         } else if *is_needed {
             fail!("there is no {}, which {} starts", part.display(), driver.display());
         }
+    }
+    let folders = [root.join("lib"), root.join("lib64")];
+    for library in loaded(&["libbfd", "libopcodes", "libsframe"], &folders, binutils) {
+        id.push(hash(&library)?);
+    }
+    for specs in read_specs(&about) {
+        id.extend(["specs".to_string(), hash(&ws.root.join(specs))?]);
     }
     let id = Hash::of(&id.iter().map(|part| part.as_bytes()).collect::<Vec<_>>());
 
@@ -124,12 +142,26 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
     base_flags.push("-ffile-prefix-map=/proc/self/cwd=.".into());
     // It would otherwise resolve the paths of the standard library's headers, if that makes them shorter.
     base_flags.push("-fno-canonical-system-headers".into());
-    base_flags.extend(chosen_flags(ws, name, cache)?);
+    base_flags.extend(chosen);
     let cxx = linked.unwrap_or(driver);
     Ok(Toolchain { name: name.into(), compiler: Compiler::Gcc, id, scanner: cxx.clone(), cxx, ar, base_flags, env })
 }
 
-fn check_version(version: &str) -> Result<()> {
+/// The libraries that `programs` load, and those that these load in turn, as libbfd does libsframe.
+fn loaded(names: &[&str], folders: &[PathBuf], mut programs: Vec<PathBuf>) -> Vec<PathBuf> {
+    programs.extend(libraries(names, folders, &programs));
+    libraries(names, folders, &programs)
+}
+
+fn version(about: &str) -> Option<&str> {
+    about.lines().find_map(|line| line.strip_prefix("gcc version ")?.split(' ').next())
+}
+
+/// `about` is what the driver says of itself.
+fn check_version(about: &str) -> Result<()> {
+    let Some(version) = version(about) else {
+        fail!("no GCC:\n{}", about.trim_end());
+    };
     let mut numbers = version.split('.').map(|number| number.parse::<u32>().unwrap_or(0));
     if (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) < OLDEST {
         fail!("GCC {version}; Robin needs GCC {}.{} or newer", OLDEST.0, OLDEST.1);
@@ -137,35 +169,75 @@ fn check_version(version: &str) -> Result<()> {
     Ok(())
 }
 
+/// The specs files that the driver says it reads, those that others include among them. It says so if `ABOUT` is among
+/// its arguments. Those for a link, such as the one of `-fopenmp`, are only there if the arguments have an input.
+pub fn read_specs(about: &str) -> impl Iterator<Item = &str> {
+    about.lines().filter_map(|line| line.strip_prefix("Reading specs from "))
+}
+
+/// Whether one of `args` names a specs file, or a file with more arguments, which can.
+pub fn names_specs(args: &[String]) -> bool {
+    let starts = ["-specs", "--specs", "@"];
+    args.iter().any(|arg| starts.iter().any(|start| arg.starts_with(start)))
+}
+
+/// The specs files that the driver reads if it gets `args`, which have to be all that it will get except for inputs and
+/// outputs: `--sysroot` and `-B`, for two, say where it looks.
+pub fn specs_files(toolchain: &Toolchain, args: &[String], root: &Path) -> Result<Vec<String>> {
+    // First, since the last of the others may lack its value.
+    let question = std::iter::once(ABOUT.to_string()).chain(args.iter().cloned()).collect();
+    let done = run(&command(toolchain, question, root), root)?;
+    let about = String::from_utf8_lossy(&done.stderr);
+    // Without an input it can fail, but it has read them all by the time it tells its version.
+    if version(&about).is_none() {
+        fail!("{} cannot read its specs files:\n{}", toolchain.cxx.display(), about.trim_end());
+    }
+    Ok(read_specs(&about).map(String::from).collect())
+}
+
+/// Refuses a flag that says where GCC's programs are, since those have to be known before anything else is.
+pub fn refuse_flags(flags: &[String]) -> Result<()> {
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        if flag.starts_with("-B") || flag == "--prefix" || flag.starts_with("--prefix=") {
+            fail!("the flag `{flag}` can give GCC other programs; put it in the toolchain's `flags`");
+        }
+        if TAKES_VALUE.contains(&flag.as_str()) {
+            flags.next();
+        }
+    }
+    Ok(())
+}
+
 /// Asks GCC for the manifest of its library, which can be another one for each processor.
-pub fn std_manifest(toolchain: &Toolchain, platform_flags: &[String], root: &Path, cache: &Cache) -> Result<String> {
+pub fn std_manifest(toolchain: &Toolchain, platform_flags: &[String], root: &Path) -> Result<String> {
     const NAME: &str = "libstdc++.modules.json";
     let mut args = toolchain.base_flags.clone();
     args.extend(platform_flags.iter().cloned());
     args.push(format!("-print-file-name={NAME}"));
-    let (id, cxx) = (toolchain.id.to_string(), toolchain.cxx.display().to_string());
-    let mut parts = vec![b"std manifest".as_slice(), id.as_bytes(), cxx.as_bytes()];
-    parts.extend(args.iter().map(|a| a.as_bytes()));
-    let key = Hash::of(&parts);
-    if let Some(known) = cache.get::<String>(Kind::Actions, key)
-        && root.join(&known).is_file()
-    {
-        return Ok(known);
-    }
-    let said = ask(toolchain, args, root)?;
+    let found = ask(toolchain, args, root)?;
     // Only its name means that there is none.
-    if !said.contains('/') || !root.join(&said).is_file() {
+    if !found.contains('/') || !root.join(&found).is_file() {
         fail!("toolchain `{}`: GCC finds no {NAME}; name one with std.manifest", toolchain.name);
     }
-    let found = by_link(&toolchain.name, &root.join(said), root)?;
-    cache.put(Kind::Actions, key, &found)?;
-    Ok(found)
+    by_link(&toolchain.name, &root.join(found), root)
 }
 
 /// What the driver answers to the last of `args`.
 fn ask(toolchain: &Toolchain, args: Vec<String>, root: &Path) -> Result<String> {
-    let cmd = command(toolchain, args, root);
-    Ok(String::from_utf8_lossy(&run(&cmd, root)?.stdout).trim().to_string())
+    let done = answer(&command(toolchain, args, root), root)
+        .map_err(|e| Error(format!("toolchain `{}`: {e}", toolchain.name)))?;
+    Ok(String::from_utf8_lossy(&done.stdout).trim().to_string())
+}
+
+/// Runs `cmd`, whose last argument is a question for the driver.
+fn answer(cmd: &Cmd, root: &Path) -> Result<Done> {
+    let done = run(cmd, root)?;
+    if !done.ok {
+        let (driver, question) = (cmd.program.display(), cmd.args.last().map_or("", String::as_str));
+        fail!("{driver} {question} failed:\n{}", String::from_utf8_lossy(&done.stderr).trim_end());
+    }
+    Ok(done)
 }
 
 fn command(toolchain: &Toolchain, args: Vec<String>, root: &Path) -> Cmd {
@@ -197,8 +269,8 @@ pub fn scan(toolchain: &Toolchain, args: &[String], source: &str, aside: &Path, 
     Scanning { cmd: command(toolchain, all, root), answer: Some(answer), depfile }
 }
 
-/// A scan cannot have a map, since GCC wants every import in it. Without one, it takes a header for a module if it finds
-/// that in its own folder, and then does not list what the header reads.
+/// A scan cannot have a map, since GCC wants every import in it. Without one, it takes a header for a module if it
+/// finds that in its own folder, and then does not list what the header reads.
 pub fn check_requires(requires: &[String]) -> Result<()> {
     if let Some(header) = requires.iter().find(|name| name.contains('/')) {
         fail!("GCC takes the header {header} for a module, from the folder `gcm.cache`; remove that folder");
@@ -299,27 +371,152 @@ pub fn archive(toolchain: &Toolchain, members: &[&str], output: &str, folder: &P
     Cmd { program, args, cwd: folder.into(), env, long: Long::File }
 }
 
-/// Finds the linker that GCC starts by itself. One that a `-fuse-ld=` names does not count yet.
-pub fn linker(toolchain: &Toolchain, name: &str, root: &Path, files: &Files) -> Result<Linker> {
-    let mut args = toolchain.base_flags.clone();
-    args.push(format!("-print-prog-name={name}"));
-    let said = ask(toolchain, args, root)?;
-    // Only a name means the program of that name on PATH, where the toolchain's folder comes first.
-    let path = if said.contains('/') { said } else { format!("{}/bin/{said}", link_to(&toolchain.name, "root")) };
-    let program = root.join(&path);
+/// What GCC says of a link with `flags`: what it reads, where it looks and the command that it would run.
+fn ask_of_link(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<String> {
+    // With the first it runs nothing. The object does not have to be there.
+    let args = [ABOUT].into_iter().chain(flags.iter().map(String::as_str)).chain(["x.o"]).map(String::from).collect();
+    // If it got them in a file, it would pass some of them on in another, and not show them.
+    let done = run(&Cmd { long: Long::Direct, ..command(toolchain, args, root) }, root)?;
+    let said = String::from_utf8_lossy(&done.stderr);
+    if said.contains("because linking not done") {
+        fail!("GCC does not link");
+    }
+    if !done.ok {
+        // The rest is about GCC itself.
+        let errors: Vec<&str> = said.lines().filter(|line| line.contains("error: ")).collect();
+        fail!("{}", if errors.is_empty() { said.trim_end().to_string() } else { errors.join("\n") });
+    }
+    Ok(said.into_owned())
+}
+
+/// Finds the linker that GCC starts for a link, and the specs files, of which it reads some only to link. GCC is asked in
+/// every build that links: the answer can change though the driver does not, as when a linker comes to be in a folder
+/// that it searches first.
+pub fn about_link(toolchain: &Toolchain, what: &Link, root: &Path) -> Result<AboutLink> {
+    let flags = link_flags(toolchain, what);
+    let find = || -> Result<AboutLink> {
+        let said = ask_of_link(toolchain, &flags, root)?;
+        let hidden_files = read_specs(&said).map(String::from).collect();
+        Ok(AboutLink { linker: find_linker(toolchain, &said, root)?, hidden_files })
+    };
+    find().map_err(|e| Error(format!("toolchain `{}`: a link with the flags {}: {e}", toolchain.name, flags.join(" "))))
+}
+
+/// Which linker GCC starts, by what it `said` of the link.
+fn find_linker(toolchain: &Toolchain, said: &str, root: &Path) -> Result<String> {
+    // It is not the driver that finds the linker, but `collect2`.
+    let args = shown_command(said).unwrap_or_default();
+    match args.first() {
+        None => fail!("GCC does not link"),
+        Some(first) if files::name(first) != "collect2" => {
+            fail!("GCC starts `{first}` to link, and Robin cannot tell which linker that takes")
+        }
+        Some(_) => {}
+    }
+    for arg in args.iter().filter(|arg| arg.starts_with('@')) {
+        refuse_indirect(arg)?;
+    }
+    // GCC puts the flags in an order of its own, and the last counts.
+    let name = match args.iter().rev().find_map(|arg| arg.strip_prefix("-fuse-ld=")) {
+        None => "ld".to_string(),
+        Some("wild") => "wild".to_string(),
+        Some(name) => format!("ld.{name}"),
+    };
+    let told = |start: &str| said.lines().find_map(|line| line.strip_prefix(start));
+    let is_file = |path: &String| root.join(path).is_file();
+
+    // One that GCC was built for comes before all others.
+    let built_for = told("Configured with: ").and_then(|all| all.split(' ').find_map(|o| o.strip_prefix("--with-ld=")));
+    if let Some(built_for) = built_for {
+        let ending = name.strip_prefix("ld").unwrap_or_default();
+        if let Some(found) = [format!("{built_for}{ending}"), built_for.to_string()].into_iter().find(is_file) {
+            return Ok(found);
+        }
+    }
+    let folders = told("COMPILER_PATH=").unwrap_or_default().split(':').filter(|folder| !folder.is_empty());
+    let names = FIRST_LINKERS.into_iter().chain([name.as_str()]);
+    let mut places = names.flat_map(|name| folders.clone().map(move |folder| format!("{folder}{name}")));
+    if let Some(found) = places.find(is_file) {
+        return Ok(found);
+    }
+    // Then come the folders of PATH, where the toolchain's is first.
+    let in_bin = |name: &str| format!("{}/bin/{name}", link_to(&toolchain.name, "root"));
+    if !LINKERS_FOR_ALL.contains(&name.as_str())
+        && let Some(target) = told("Target: ")
+    {
+        let own = format!("{target}-{name}");
+        let is_there =
+            std::env::split_paths(&toolchain.env["PATH"]).any(|folder| root.join(folder).join(&own).is_file());
+        // A compiler for the machine itself takes the other one, though this may be there too.
+        if is_there && ask(toolchain, vec!["-dumpspecs".into()], root)?.contains("*cross_compile:\n1") {
+            return Ok(in_bin(&own));
+        }
+    }
+    Ok(in_bin(&name))
+}
+
+/// The arguments of the last command that GCC shows with `-###`. Such a command follows a space at the start of a line,
+/// and has an argument in quotes if it is not plain.
+fn shown_command(said: &str) -> Option<Vec<String>> {
+    let starts = said.match_indices("\n ").map(|(at, _)| &said[at + 1..]);
+    starts.map(shown_arguments).filter(|args| !args.is_empty()).last()
+}
+
+/// The arguments up to the end of the line. In quotes, an argument can have more lines.
+fn shown_arguments(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let (mut arg, mut is_quoted) = (None::<String>, false);
+    let mut chars = line.chars();
+    while let Some(char) = chars.next() {
+        match char {
+            '"' => {
+                is_quoted = !is_quoted;
+                arg.get_or_insert_default();
+            }
+            '\\' if is_quoted => arg.get_or_insert_default().extend(chars.next()),
+            '\n' if !is_quoted => break,
+            ' ' if !is_quoted => args.extend(arg.take()),
+            _ => arg.get_or_insert_default().push(char),
+        }
+    }
+    args.extend(arg);
+    args
+}
+
+/// Reads the linker at `path`, which `about_link` gave.
+pub fn linker(toolchain: &Toolchain, path: &str, root: &Path, files: &Files) -> Result<Linker> {
+    let program = root.join(path);
     if !program.is_file() {
         fail!("toolchain `{}`: there is no {path} to link with", toolchain.name);
     }
-    Ok(Linker { id: files.hash(text(&program)?)?, path })
+    let mut parts = vec![program];
+    // Libraries that are not beside it do not count, such as Debian's libbfd.
+    if let Some(home) = real(&parts[0])?.parent().and_then(Path::parent)
+        && !WHOLE_LINKERS.iter().any(|name| path.ends_with(name))
+    {
+        let folders = [home.join("lib"), home.join("lib64")];
+        parts.extend(loaded(&LINKER_LIBRARIES, &folders, parts.clone()));
+    }
+    let mut id = Vec::new();
+    for part in &parts {
+        id.push(files.hash(text(part)?)?.to_string());
+    }
+    Ok(Linker { path: path.into(), id: Hash::of(&id.iter().map(|part| part.as_bytes()).collect::<Vec<_>>()) })
 }
 
-pub fn link_arguments(toolchain: &Toolchain, what: &Link) -> LinkArguments {
+/// The flags of a link, which come before its inputs.
+fn link_flags(toolchain: &Toolchain, what: &Link) -> Vec<String> {
     let mut flags = toolchain.base_flags.clone();
     flags.extend(what.platform_flags.iter().cloned());
     if what.is_plugin {
         flags.push("-shared".into());
     }
     flags.extend(what.link_flags.iter().cloned());
+    flags
+}
+
+pub fn link_arguments(toolchain: &Toolchain, what: &Link) -> LinkArguments {
+    let flags = link_flags(toolchain, what);
     let mut all = flags.clone();
     for input in what.inputs {
         match input.whole {
@@ -362,11 +559,24 @@ mod tests {
 
     #[test]
     fn versions_are_compared_by_their_numbers() {
-        for good in ["16.1.0", "16.2.1", "17.0.1", "100.1.0"] {
-            check_version(good).unwrap();
+        let check = |version: &str| check_version(&format!("Target: x\ngcc version {version} (GCC) \n"));
+        for good in ["16.1.0", "16.2.1 20261122", "17.0.1", "100.1.0"] {
+            check(good).unwrap();
         }
         for old in ["16.0.1", "9.5.0", "4.9.4", "none"] {
-            assert!(check_version(old).is_err(), "{old}");
+            assert!(check(old).is_err(), "{old}");
+        }
+        assert!(check_version("clang version 23.1.7\n").is_err());
+    }
+
+    #[test]
+    fn only_flags_of_gcc_itself_name_folders_of_programs() {
+        let refuse = |flags: &[&str]| refuse_flags(&flags.iter().map(|flag| flag.to_string()).collect::<Vec<_>>());
+        for flags in [&["-Bown"][..], &["-B", "own"], &["--prefix=own"], &["-Xlinker", "x", "--prefix", "own"]] {
+            assert!(refuse(flags).is_err(), "{flags:?}");
+        }
+        for flags in [&["-Xlinker", "-Bstatic"][..], &["-Wl,-Bstatic"], &["-b", "-fno-PIC"]] {
+            refuse(flags).unwrap();
         }
     }
 
@@ -443,5 +653,14 @@ held.cppm:6:40: note: something else
         }
         let other = "cc1plus: error: command-line option '-Wimplicit' is valid for C/ObjC but not for C++ [-Werror]";
         assert_eq!(scan_hint(other), None);
+    }
+
+    #[test]
+    fn reads_the_command_that_gcc_would_run() {
+        let said = "Target: x\nCOLLECT_GCC_OPTIONS='-D' 'A= \"'\n /a/as -o \"b c\"\n \
+                    \"/a+b/collect2\" \"\" -m elf \"a \\\"b\\\\ \\$c\nd\" \"-fuse-ld=lld\" x.o\nCOLLECT_GCC_OPTIONS='-g'\n";
+        let args = ["/a+b/collect2", "", "-m", "elf", "a \"b\\ $c\nd", "-fuse-ld=lld", "x.o"];
+        assert_eq!(shown_command(said).unwrap(), args);
+        assert_eq!(shown_command("Target: x\nCOLLECT_GCC_OPTIONS='-g'\n"), None);
     }
 }

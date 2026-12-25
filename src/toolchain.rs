@@ -134,6 +134,44 @@ pub(crate) fn linked_program(name: &str, root: &Path, program: &str) -> Result<O
     Ok(is_there.then(|| format!("{}/bin/{program}", link(name, "root")).into()))
 }
 
+/// The libraries in `folders` that `programs` load and whose names start with one of `names`. A distribution's compilers
+/// and linkers are small programs around shared libraries, so those are part of what they are; but it can have several
+/// versions installed side by side.
+pub(crate) fn libraries(names: &[&str], folders: &[PathBuf], programs: &[PathBuf]) -> Vec<PathBuf> {
+    let is_library = |n: &str| names.iter().any(|l| n.starts_with(l)) && (n.contains(".so") || n.ends_with(".dylib"));
+    // One of them is often a link to the other.
+    let mut folders: Vec<PathBuf> = folders.iter().filter_map(|folder| real(folder).ok()).collect();
+    folders.dedup();
+    let mut all: Vec<(String, PathBuf)> = Vec::new();
+    for entry in folders.iter().flat_map(std::fs::read_dir).flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_library(&name) && entry.path().is_file() {
+            all.push((name, entry.path()));
+        }
+    }
+    // A program names each library it loads. A large one has most of them inside, and is not worth searching.
+    let small = |p: &&PathBuf| std::fs::metadata(p).is_ok_and(|m| m.len() < 10 << 20);
+    let texts: Vec<Vec<u8>> = programs.iter().filter(small).filter_map(|p| std::fs::read(p).ok()).collect();
+    // Once through each text for all names, as this is done in every build.
+    let wanted: Vec<Vec<u8>> = all.iter().map(|(name, _)| format!("{name}\0").into_bytes()).collect();
+    let mut is_named = vec![false; all.len()];
+    // Most parts of a program are too short for any.
+    let shortest = wanted.iter().map(Vec::len).min().unwrap_or(0);
+    let parts = texts.iter().flat_map(|text| text.split_inclusive(|byte| *byte == 0));
+    for part in parts.filter(|part| part.len() >= shortest) {
+        for (wanted, is_named) in wanted.iter().zip(&mut is_named) {
+            *is_named |= part.ends_with(wanted);
+        }
+    }
+    let loaded: Vec<_> = all.iter().zip(is_named).filter(|(_, named)| *named).map(|(one, _)| one.clone()).collect();
+    // If none is named, it is unclear which matter, so all do.
+    let used = if loaded.is_empty() { all } else { loaded };
+    let mut found: Vec<PathBuf> = used.into_iter().filter_map(|(_, path)| real(&path).ok()).collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// Points `at` to the folder `target`, unless it does already.
 pub fn make_link(at: &Path, target: &Path) -> Result<()> {
     let is_made = || std::fs::canonicalize(at).is_ok_and(|p| crate::files::plain(p) == target);
@@ -229,5 +267,28 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::create_dir(dir.path().join("SDKs/MacOSX99.sdk")).unwrap();
         assert_ne!(first, xcode(Some(dir.path())));
+    }
+
+    #[test]
+    fn only_the_libraries_a_program_loads_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["libLLVM.so.22.1", "libLLVM.so.23.1", "libLLVM.so.23.10", "libclang-cpp.so.23.1", "libz.so"] {
+            std::fs::write(at(name), name).unwrap();
+        }
+        std::fs::write(at("clang"), "\x7fELF\0libclang-cpp.so.23.1\0libLLVM.so.23.1\0libz.so\0").unwrap();
+        std::fs::write(at("static"), "\x7fELF\0").unwrap();
+        let names = |program: &str| -> Vec<String> {
+            let found =
+                libraries(&["libLLVM", "libclang-cpp"], &[dir.path().join("lib"), dir.path().into()], &[at(program)]);
+            found.iter().map(|p| p.file_name().unwrap().to_str().unwrap().into()).collect()
+        };
+        assert_eq!(names("clang"), ["libLLVM.so.23.1", "libclang-cpp.so.23.1"]);
+        assert_eq!(names("static").len(), 4, "in doubt, all count");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("libLLVM.so.22.1", at("libLLVM-22.so")).unwrap();
+            assert_eq!(names("static").len(), 4, "a link is not another library");
+        }
     }
 }

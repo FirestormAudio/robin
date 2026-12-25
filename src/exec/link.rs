@@ -1,7 +1,7 @@
 //! Links executables and plugins.
 use super::commands::within;
 use super::*;
-use crate::compiler::{Link, LinkArguments, LinkInput};
+use crate::compiler::{LinkArguments, LinkInput};
 use crate::manifest;
 use crate::resolve::Library;
 
@@ -15,7 +15,8 @@ impl Runner<'_> {
     /// Links `node`'s inputs, in their order, into an executable or a plugin.
     pub(super) fn link(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
         let name = &node.subject;
-        let linker = &plan.linkers[plan.linker_name(name)];
+        let about_link = &plan.links[name];
+        let linker = &plan.linkers[&about_link.linker];
         // Named by their contents, so that no other build changes them, and the same in every checkout.
         let program = plan.resolved.library(name);
         let (mut objects, mut listed) = (Vec::new(), Vec::new());
@@ -41,12 +42,15 @@ impl Runner<'_> {
         };
         let LinkArguments { flags, all: args } = plan.toolchain.link_arguments(&what, linker);
 
+        let mut flag_files = self.named_files(flags::may_read(&flags));
+        flag_files.extend(about_link.hidden_files.iter().cloned());
+
         let mut key = Key::new("link 2");
         key.add(plan.toolchain.id);
         key.add(linker.id);
         key.add(name);
         args.iter().for_each(|a| key.add(a));
-        let key = self.with_flag_files(key.finish(), &flags)?;
+        let key = self.with_files(key.finish(), &flag_files)?;
         let what = format!("link {name}");
         // Apple's debugger finds the debug information in them, whoever linked the program.
         if cfg!(target_os = "macos") {
@@ -67,8 +71,8 @@ impl Runner<'_> {
             about.add("the linker", linker.id);
             about.add("the list of system libraries", system.join(" "));
             self.add_inputs(&mut about, plan, node, inputs);
-            for path in self.flag_files(&flags) {
-                about.file(&path, self.files.hash(&path)?);
+            for path in &flag_files {
+                about.file(path, self.files.hash(path)?);
             }
             self.begin(&id, &about);
             self.place_inputs(&objects)?;
@@ -81,7 +85,7 @@ impl Runner<'_> {
                 }
                 std::thread::sleep(Duration::from_millis(30));
             };
-            self.check_unchanged(self.flag_files(&flags).iter())?;
+            self.check_unchanged(flag_files.iter())?;
             self.show(key, &what, &made.said);
             self.record(key, made.clone())?;
             about.found(&made.deps, &made.absent);

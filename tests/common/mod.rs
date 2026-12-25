@@ -226,6 +226,13 @@ pub fn copy_toolchain(to: &Path) {
     }
 }
 
+/// Copies a program that is about to be run. Another process does it: if this one had the copy open to write, whatever
+/// another test starts at that moment would have it open too, and nobody can run a file that is being written.
+#[cfg(unix)]
+pub fn copy_program(from: &Path, to: &Path) {
+    assert!(Command::new("cp").arg(from).arg(to).status().unwrap().success());
+}
+
 /// The driver looks for its other parts from the folder it is in itself, where links to them are enough.
 #[cfg(unix)]
 fn copy_gcc(to: &Path) {
@@ -234,7 +241,7 @@ fn copy_gcc(to: &Path) {
     for name in programs() {
         let place = to.join("bin").join(&name);
         if [compiler(), archiver()].contains(&name) {
-            fs::copy(program(&name), place).unwrap();
+            copy_program(&program(&name), &place);
         } else {
             symlink(program(&name), place).unwrap();
         }

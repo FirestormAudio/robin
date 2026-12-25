@@ -88,6 +88,15 @@ pub struct LinkInput {
     pub whole: bool,
 }
 
+/// What a compiler says of a link before it is made.
+#[derive(Clone)]
+pub struct AboutLink {
+    /// The name of the linker, or its path if the compiler finds it. Links for which it is the same share the `Linker`.
+    pub linker: String,
+    /// Files that the compiler reads by itself, whether or not a flag names them.
+    pub hidden_files: Vec<String>,
+}
+
 /// The program that a compiler links with.
 pub struct Linker {
     /// Absolute, or relative to the root.
@@ -225,7 +234,31 @@ impl Toolchain {
     pub fn std_manifest(&self, platform_flags: &[String], root: &Path, cache: &Cache) -> Result<String> {
         match self.compiler {
             Compiler::Clang => clang::std_manifest(self, platform_flags, root, cache),
-            Compiler::Gcc => gcc::std_manifest(self, platform_flags, root, cache),
+            Compiler::Gcc => gcc::std_manifest(self, platform_flags, root),
+        }
+    }
+
+    /// Fails if `flags`, which are not the toolchain's own, have one that only those can have.
+    pub fn refuse_flags(&self, flags: &[String]) -> Result<()> {
+        match self.compiler {
+            Compiler::Clang => Ok(()),
+            Compiler::Gcc => gcc::refuse_flags(flags),
+        }
+    }
+
+    /// Whether `args` can name files that only the compiler can find.
+    pub fn names_hidden_files(&self, args: &[String]) -> bool {
+        match self.compiler {
+            Compiler::Clang => false,
+            Compiler::Gcc => gcc::names_specs(args),
+        }
+    }
+
+    /// Those files, if the compiler gets `args` and nothing else that matters. The toolchain's own flags are not added.
+    pub fn hidden_files(&self, args: &[String], root: &Path) -> Result<Vec<String>> {
+        match self.compiler {
+            Compiler::Clang => Ok(vec![]),
+            Compiler::Gcc => gcc::specs_files(self, args, root),
         }
     }
 
@@ -280,15 +313,15 @@ impl Toolchain {
         }
     }
 
-    /// The name of the linker for a link with these `flags`, the platform's among them. Links with one name share it.
-    pub fn linker_name(&self, _flags: &[String]) -> &str {
+    /// What only the compiler can tell of a link with the flags of `what`, whose inputs do not matter.
+    pub fn about_link(&self, what: &Link, root: &Path) -> Result<AboutLink> {
         match self.compiler {
-            Compiler::Clang => clang::LINKER,
-            Compiler::Gcc => gcc::LINKER,
+            Compiler::Clang => Ok(AboutLink { linker: clang::LINKER.into(), hidden_files: vec![] }),
+            Compiler::Gcc => gcc::about_link(self, what, root),
         }
     }
 
-    /// Finds the linker that `linker_name` gave.
+    /// Reads the linker that `about_link` names.
     pub fn linker(&self, name: &str, root: &Path, files: &Files, cache: &Cache) -> Result<Linker> {
         match self.compiler {
             Compiler::Clang => clang::linker(self, name, root, files, cache),

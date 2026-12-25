@@ -1,11 +1,11 @@
 //! Runs a build: commands, scans, compiles and archives, each only if the cache has no answer.
 use crate::budget::{Budget, Claims, Limits};
 use crate::cache::{Cache, Kind};
-use crate::compiler::Linker;
+use crate::compiler::{AboutLink, Link, Linker};
 use crate::files::{self, Files, Hash};
 use crate::flags::refuse_indirect;
 use crate::graph::{self, Action, Node, Wanted};
-use crate::manifest::Workspace;
+use crate::manifest::{Kind as TargetKind, Workspace};
 use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, has_import, imports, is_module_unit, parse_depfile};
@@ -144,6 +144,7 @@ fn session<T>(
         failed_commands: Mutex::default(),
         shown: Mutex::default(),
         flag_files: Mutex::default(),
+        hidden_files: Mutex::default(),
         search_folders: Mutex::default(),
         programs: Mutex::default(),
         placed: Mutex::default(),
@@ -196,6 +197,8 @@ struct Runner<'a> {
     shown: Mutex<HashSet<Hash>>,
     /// The file that each flag names, if it names one.
     flag_files: Mutex<HashMap<String, Option<String>>>,
+    /// The files that only a compiler can find, by the toolchain and all arguments.
+    hidden_files: Mutex<HashMap<Vec<String>, Vec<String>>>,
     /// The folders clang searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
@@ -211,7 +214,9 @@ struct Planned {
     toolchain: Toolchain,
     common: Common,
     nodes: Vec<Node>,
-    /// By name, those that its links need.
+    /// By target, what the compiler says of its link.
+    links: BTreeMap<String, AboutLink>,
+    /// By name, those that the links need.
     linkers: BTreeMap<String, Linker>,
     resolved: Resolved,
     /// The targets asked for.
@@ -225,9 +230,26 @@ impl Planned {
         self.resolved.link_flags.iter().chain(parts.flat_map(|p| &p.link_flags)).cloned().collect()
     }
 
-    /// Which of the linkers links `target`.
-    fn linker_name(&self, target: &str) -> &str {
-        self.toolchain.linker_name(&[&self.resolved.platform_flags[..], &self.link_flags(target)].concat())
+    /// Asks about each link, and reads the linkers. It is the same for links with the same flags.
+    fn prepare_links(&mut self, root: &Path, files: &Files, cache: &Cache) -> Result<()> {
+        let mut known = BTreeMap::new();
+        for node in self.nodes.iter().filter(|n| n.action == Action::Link) {
+            let target = &node.subject;
+            let is_plugin = self.resolved.library(target).kind == TargetKind::Plugin;
+            let flags = (is_plugin, self.link_flags(target));
+            if !known.contains_key(&flags) {
+                let platform_flags = &self.resolved.platform_flags;
+                let what = Link { is_plugin, platform_flags, link_flags: &flags.1, inputs: &[], system_libs: &[] };
+                known.insert(flags.clone(), self.toolchain.about_link(&what, root)?);
+            }
+            let about = known[&flags].clone();
+            if !self.linkers.contains_key(&about.linker) {
+                let linker = self.toolchain.linker(&about.linker, root, files, cache)?;
+                self.linkers.insert(about.linker.clone(), linker);
+            }
+            self.links.insert(target.clone(), about);
+        }
+        Ok(())
     }
 }
 
@@ -282,13 +304,7 @@ impl Runner<'_> {
         for request in requests {
             let ready = || -> Result<Planned> {
                 let mut plan = self.plan(request)?;
-                for node in plan.nodes.iter().filter(|n| n.action == Action::Link) {
-                    let name = plan.linker_name(&node.subject).to_string();
-                    if !plan.linkers.contains_key(&name) {
-                        let linker = plan.toolchain.linker(&name, &self.ws.root, &self.files, self.cache)?;
-                        plan.linkers.insert(name, linker);
-                    }
-                }
+                plan.prepare_links(&self.ws.root, &self.files, self.cache)?;
                 Ok(plan)
             };
             match ready() {
@@ -451,8 +467,26 @@ impl Runner<'_> {
     }
 
     /// The files that `args`, which are for a compiler or a linker, have it read.
-    fn flag_files(&self, args: &[String]) -> Vec<String> {
-        self.named_files(flags::may_read(args))
+    fn flag_files(&self, toolchain: &Toolchain, args: &[String]) -> Result<Vec<String>> {
+        let mut found = self.named_files(flags::may_read(args));
+        found.extend(self.hidden_files(toolchain, args)?);
+        Ok(found)
+    }
+
+    /// Those files that only the compiler can find. Any of `args` can say where it looks, so they have to be all that
+    /// it gets, but without what is another for each source: it is asked once for the same ones.
+    fn hidden_files(&self, toolchain: &Toolchain, args: &[String]) -> Result<Vec<String>> {
+        if !toolchain.names_hidden_files(args) {
+            return Ok(vec![]);
+        }
+        let key: Vec<String> = std::iter::once(&toolchain.name).chain(args).cloned().collect();
+        let mut known = self.hidden_files.lock().unwrap();
+        if let Some(files) = known.get(&key) {
+            return Ok(files.clone());
+        }
+        let files = toolchain.hidden_files(&key[1..], &self.ws.root)?;
+        known.insert(key, files.clone());
+        Ok(files)
     }
 
     /// The files that `parts` name.
@@ -477,8 +511,8 @@ impl Runner<'_> {
     }
 
     /// `key`, with the contents of the files that `args` name.
-    fn with_flag_files(&self, key: Hash, args: &[String]) -> Result<Hash> {
-        self.with_files(key, &self.flag_files(args))
+    fn with_flag_files(&self, toolchain: &Toolchain, key: Hash, args: &[String]) -> Result<Hash> {
+        self.with_files(key, &self.flag_files(toolchain, args)?)
     }
 
     /// `key`, with the contents of `files`.

@@ -96,6 +96,9 @@ impl Commands<'_> {
         }
         let base = key.finish();
         let mut named = runner.named_files(args.iter().map(|arg| arg.as_str()));
+        if let Some(at) = args.iter().position(|arg| arg.contains("{cxx}")) {
+            named.extend(runner.hidden_files(self.toolchain, &args[at + 1..])?);
+        }
         named.retain(|file| !inputs.iter().any(|(path, _)| path == file));
         let key = runner.with_files(base, &named)?;
 
