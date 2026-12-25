@@ -2,7 +2,8 @@
 #![cfg(target_os = "linux")]
 mod common;
 use common::{
-    Space, compiler, compiler_in_braces, copy_toolchain, files, gcc, program, stderr, toolchain, toolchain_at,
+    Space, compiler, compiler_in_braces, copy_program, copy_toolchain, files, gcc, program, stderr, toolchain,
+    toolchain_at,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -254,7 +255,9 @@ fn script(path: &Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let _ = fs::remove_file(path);
-    fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
+    let written = path.with_added_extension("text");
+    fs::write(&written, format!("#!/bin/sh\n{text}")).unwrap();
+    copy_program(&written, path);
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
