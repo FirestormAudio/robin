@@ -332,11 +332,12 @@ impl Toolchain {
         }
     }
 
-    /// What only the compiler can tell of a link with the flags of `what`, whose inputs do not matter.
-    pub fn about_link(&self, what: &Link, root: &Path) -> Result<AboutLink> {
+    /// What only the compiler can tell of a link with the flags of `what`, whose inputs do not matter. `scratch` is a
+    /// folder for unfinished files.
+    pub fn about_link(&self, what: &Link, root: &Path, scratch: &Path) -> Result<AboutLink> {
         match self.compiler {
             Compiler::Clang => Ok(AboutLink { linker: clang::LINKER.into(), hidden_files: vec![] }),
-            Compiler::Gcc => gcc::about_link(self, what, root),
+            Compiler::Gcc => gcc::about_link(self, what, root, scratch),
         }
     }
 

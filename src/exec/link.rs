@@ -23,11 +23,12 @@ impl Runner<'_> {
         let nodes: Vec<_> = nodes.into_iter().collect();
         // Side by side, since a compiler may have to run for each.
         let found: Vec<Mutex<Option<Result<AboutLink>>>> = nodes.iter().map(|_| Mutex::new(None)).collect();
+        let scratch = self.ws.root.join(&self.scratch);
         let ask = |i: usize| {
             let (is_plugin, link_flags) = &nodes[i].0;
             let platform_flags = &plan.resolved.platform_flags;
             let what = Link { is_plugin: *is_plugin, platform_flags, link_flags, inputs: &[], system_libs: &[] };
-            *found[i].lock().unwrap() = Some(plan.toolchain.about_link(&what, &self.ws.root));
+            *found[i].lock().unwrap() = Some(plan.toolchain.about_link(&what, &self.ws.root, &scratch));
             Ok(Turn::Done(()))
         };
         if let Some(e) = schedule(&vec![vec![]; nodes.len()], self.options.jobs, false, ask).into_iter().next() {

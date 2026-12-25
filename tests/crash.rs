@@ -268,3 +268,27 @@ fn keep_going_blames_a_broken_module_only() {
     assert!(said.contains(": 1 error\n"), "{said}");
     assert_eq!(s.outputs().keys().collect::<Vec<_>>(), ["debug/liblow.a"]);
 }
+
+/// GCC's driver has its programs hand their work on in files, and cannot remove them if it is killed.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interrupted_gcc_leaves_its_files_where_the_next_run_clears_them() {
+    if !common::gcc() {
+        return;
+    }
+    let s = Space::small();
+    let mut child = start(&s, &["debug"]);
+    let left = || {
+        let all = files(&s.root.join(".robin/tmp"));
+        all.into_iter().filter(|file| file.file_name().unwrap().to_string_lossy().starts_with("cc")).count()
+    };
+    while left() == 0 {
+        assert!(child.try_wait().unwrap().is_none(), "GCC put none there");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // SAFETY: it only sends a signal, to a child we have not waited for.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    child.wait().unwrap();
+    s.build(&["debug"]);
+    assert_eq!((left(), scratch(&s)), (0, vec![]));
+}

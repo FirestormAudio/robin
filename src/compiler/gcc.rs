@@ -273,6 +273,19 @@ fn command(toolchain: &Toolchain, args: Vec<String>, root: &Path) -> Cmd {
     Cmd { program, args, cwd: root.into(), env, long: Long::File }
 }
 
+/// A command that leaves files if it is stopped, as the driver's programs hand their work on in some. They go into
+/// `scratch`, which the next run clears. No output tells of that folder, so no key has it.
+fn working_command(toolchain: &Toolchain, args: Vec<String>, scratch: &Path, root: &Path) -> Cmd {
+    let mut cmd = command(toolchain, args, root);
+    cmd.env.insert("TMPDIR".into(), scratch.display().to_string());
+    cmd
+}
+
+/// The folder that `aside` starts the names of files in.
+fn folder(aside: &str) -> &Path {
+    Path::new(aside).parent().expect("it is in the scratch folder")
+}
+
 /// Those that have to come before all others.
 pub fn first_flags(language: Language) -> &'static [&'static str] {
     match language {
@@ -387,7 +400,7 @@ pub fn compile(toolchain: &Toolchain, what: &Compile, aside: &str, root: &Path) 
     if is_cxx {
         args.push(PLAIN_LIST.into());
     }
-    let mut cmd = command(toolchain, args, root);
+    let mut cmd = working_command(toolchain, args, folder(aside), root);
     if is_cxx {
         // Also if there are none: without a map, GCC looks for modules and headers in its folder `gcm.cache`.
         let mut modules: String =
@@ -412,16 +425,16 @@ pub fn finish_bmi(file: &Path) -> Result<()> {
 pub fn archive(toolchain: &Toolchain, members: &[&str], output: &str, folder: &Path) -> Cmd {
     // `q` adds without looking for members to replace, and `D` leaves out times and owners.
     let args = ["qcsD", output].iter().chain(members).map(|arg| arg.to_string()).collect();
-    let (program, env) = (toolchain.ar.clone(), toolchain.env.clone());
-    Cmd { program, args, cwd: folder.into(), env, long: Long::File }
+    // It passes on arguments from a file in another one.
+    Cmd { program: toolchain.ar.clone(), ..working_command(toolchain, args, folder, folder) }
 }
 
 /// What GCC says of a link with `flags`: what it reads, where it looks and the command that it would run.
-fn ask_of_link(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<String> {
+fn ask_of_link(toolchain: &Toolchain, flags: &[String], root: &Path, scratch: &Path) -> Result<String> {
     // With the first it runs nothing. The object does not have to be there.
     let args = [ABOUT].into_iter().chain(flags.iter().map(String::as_str)).chain(["x.o"]).map(String::from).collect();
     // If it got them in a file, it would pass some of them on in another, and not show them.
-    let done = run(&Cmd { long: Long::Direct, ..command(toolchain, args, root) }, root)?;
+    let done = run(&Cmd { long: Long::Direct, ..working_command(toolchain, args, scratch, root) }, root)?;
     let said = String::from_utf8_lossy(&done.stderr);
     if said.contains("because linking not done") {
         fail!("GCC does not link");
@@ -437,10 +450,10 @@ fn ask_of_link(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<S
 /// Finds the linker that GCC starts for a link, and the specs files, of which it reads some only to link. GCC is asked in
 /// every build that links: the answer can change though the driver does not, as when a linker comes to be in a folder
 /// that it searches first.
-pub fn about_link(toolchain: &Toolchain, what: &Link, root: &Path) -> Result<AboutLink> {
+pub fn about_link(toolchain: &Toolchain, what: &Link, root: &Path, scratch: &Path) -> Result<AboutLink> {
     let flags = link_flags(toolchain, what);
     let find = || -> Result<AboutLink> {
-        let said = ask_of_link(toolchain, &flags, root)?;
+        let said = ask_of_link(toolchain, &flags, root, scratch)?;
         let hidden_files = read_specs(&said).map(String::from).collect();
         Ok(AboutLink { linker: find_linker(toolchain, &said, root)?, hidden_files })
     };
@@ -582,7 +595,7 @@ pub fn link(toolchain: &Toolchain, args: &[String], aside: &str, root: &Path) ->
     let (output, list) = (format!("{aside}.out"), format!("{aside}.d"));
     let mut args = args.to_vec();
     args.extend([format!("-Wl,--dependency-file={list}"), "-o".into(), output.clone()]);
-    Linking { cmd: command(toolchain, args, root), output, list }
+    Linking { cmd: working_command(toolchain, args, folder(aside), root), output, list }
 }
 
 pub fn read_link_list(list: &[u8]) -> Vec<String> {

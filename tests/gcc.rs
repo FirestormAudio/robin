@@ -1586,3 +1586,30 @@ fn gcc_is_asked_about_links_side_by_side() {
     }
     assert_eq!((asked, most), (8, 3), "questions, and how many at once");
 }
+
+/// The folder of GCC's own temporary files has another name in every run.
+#[test]
+fn temporary_files_change_no_output() {
+    if !gcc() {
+        return;
+    }
+    for flags in
+        ["\"-g\"", "\"-g\", \"-flto\"", "\"-g\", \"-save-temps=obj\"", "\"-g3\", \"-flto\", \"-save-temps=obj\""]
+    {
+        let (first, mut second) = (checkout("w"), checkout("a-checkout-with-a-much-longer-path"));
+        for s in [&first, &second] {
+            s.edit("robin.toml", "flags = [\"-g\"]", &format!("flags = [{flags}]"));
+            s.put("low/robin.toml", "[library.low]\nsources = [\"low.S\"]\n");
+            s.put("low/low.S", ".data\n.globl low\nlow: .long 1\n");
+            s.edit("prog/robin.toml", "\"text\"", "\"text\", \"low\"");
+            println!("{flags}");
+            assert!(s.build(&["debug:prog"]).list().contains(&"link prog".into()));
+        }
+        same(&first.outputs(), &second.outputs());
+        same(&bmis(&first), &bmis(&second));
+        second.cache = first.cache.clone();
+        fs::remove_dir_all(second.root.join(".robin")).unwrap();
+        let shared = second.build(&["debug:prog"]);
+        assert_eq!((shared.list(), shared.scans), (vec![], 0));
+    }
+}
