@@ -70,7 +70,7 @@ fn check_inputs_finds_what_a_command_silently_does_without() {
 fn check_inputs_leaves_what_robin_provides() {
     let s = space("inputs = [\"extra.txt\"]\n");
     let second = "\n[command.second]\nrun = [\"{clang}\", \"-E\", \"-P\", \"{gen}/gen.h\", \"-o\", \"{out}/second.h\"]\noutputs = [\"second.h\"]\n";
-    s.put("robin.toml", &(s.read("robin.toml") + second));
+    s.put("robin.toml", &(s.read("robin.toml") + &second.replace("{clang}", common::compiler_in_braces())));
     s.edit("app/robin.toml", "\"{gen}\"", "\"{gen}\", \"{second}\"");
     s.build(&["debug", "--check-inputs"]);
 }

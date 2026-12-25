@@ -2,6 +2,9 @@
 mod common;
 use common::{Space, stderr};
 
+/// Why GCC does not run these.
+const WHY: &str = "--target chooses the processor for Clang alone";
+
 const MANIFEST: &str = r#"
 [toolchain.board]
 root = ["$ROBIN_TEST_LLVM", "/usr"]
@@ -80,6 +83,9 @@ fn compiled(list: &[String]) -> Vec<&str> {
 
 #[test]
 fn everything_is_compiled_for_the_other_processor() {
+    if common::only_clang(WHY) {
+        return;
+    }
     let s = space();
     let list = s.build(&["debug"]).list();
     assert_eq!(compiled(&list), ["a.cpp", "a.cppm", "b.cpp", "c.c", "d.S", "e.s"]);
@@ -89,6 +95,9 @@ fn everything_is_compiled_for_the_other_processor() {
 
 #[test]
 fn a_change_to_the_library_reaches_those_who_use_it() {
+    if common::only_clang(WHY) {
+        return;
+    }
     let s = space();
     s.build(&["debug"]);
     s.put("library/include/board.h", "#define BOARD (4 + 5)\n");

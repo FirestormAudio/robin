@@ -1,6 +1,6 @@
 //! Sources compiled together, in batches.
 mod common;
-use common::{Space, llvm, stderr};
+use common::{Space, program, stderr};
 
 const COUNT: usize = 5;
 
@@ -33,7 +33,7 @@ fn batches(s: &Space) -> Vec<Vec<String>> {
 
 fn members(s: &Space) -> Vec<String> {
     let archive = s.root.join(".robin/out/debug/libmany.a");
-    let out = std::process::Command::new(llvm("llvm-ar")).arg("t").arg(archive).output().unwrap();
+    let out = std::process::Command::new(program(&common::archiver())).arg("t").arg(archive).output().unwrap();
     String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect()
 }
 
