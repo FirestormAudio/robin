@@ -1,7 +1,7 @@
 //! Writes a compilation database: the command that compiles each source, for editors and other tools.
 use super::archive::member;
-use super::compile::{MODULE, module_file};
 use super::*;
+use crate::compiler::Compile;
 use serde_json::Value;
 
 #[derive(Serialize)]
@@ -140,23 +140,13 @@ impl Runner<'_> {
         let mut entries = Vec::new();
         for i in listed {
             let node = &nodes[i];
-            let mut arguments = vec![plan.toolchain.cxx.display().to_string()];
-            arguments.extend(self.arguments(
-                &plan.toolchain,
-                &plan.common,
-                node.language,
-                &node.subject,
-                node.flags.iter(),
-            )?);
+            let args =
+                self.arguments(&plan.toolchain, &plan.common, node.language, &node.subject, node.flags.iter())?;
             let modules: BTreeMap<String, Hash> = inputs(i).into_iter().flat_map(|made| made.modules).collect();
-            for (name, bmi) in modules {
-                if placed.insert(bmi) {
-                    self.place(bmi, &layout::bmi(bmi))?;
+            for bmi in modules.values() {
+                if placed.insert(*bmi) {
+                    self.place(*bmi, &plan.toolchain.compiler.bmi(*bmi))?;
                 }
-                arguments.push(module_file(&name, bmi));
-            }
-            if node.scan.as_ref().is_some_and(|scan| scan.provides.is_some()) {
-                arguments.extend(MODULE.map(String::from));
             }
             let folder = format!("{}/{}/{}", layout::COMPDB, plan.build, node.library);
             let output = match node.action {
@@ -166,7 +156,15 @@ impl Runner<'_> {
             // Whoever runs the command as it is needs the folder.
             std::fs::create_dir_all(self.ws.root.join(&folder))
                 .map_err(|e| Error(format!("cannot create {folder}: {e}")))?;
-            arguments.extend(["-c", &node.subject, "-o", &output].map(String::from));
+            let what = Compile {
+                args: &args,
+                source: &node.subject,
+                language: node.language,
+                object: true,
+                provides: node.scan.as_ref().and_then(|scan| scan.provides.as_deref()),
+                modules: &modules,
+            };
+            let arguments = plan.toolchain.database_entry(&what, &output);
             entries.push(Entry {
                 directory: root.display().to_string(),
                 file: root.join(&node.subject).display().to_string(),
