@@ -108,21 +108,42 @@ fn a_run_that_goes_wrong_early_clears_scratch_too() {
     }
 }
 
-/// A killed run's compilers may still write to its scratch while the next run tidies, which then cannot remove it.
+/// A run that was killed: the name of its scratch folder, and its lease.
+fn killed_run(s: &Space) -> (String, std::path::PathBuf) {
+    let dead = Cache::open(&s.cache).unwrap();
+    let (name, lease) = (dead.scratch_name(), s.cache.join("v1/leases").join(dead.lease()));
+    drop(dead);
+    fs::write(&lease, "").unwrap();
+    (name, lease)
+}
+
+/// clang-scan-deps makes the folder of the file it writes, and a killed run's may go on for a moment.
+#[test]
+fn scratch_that_comes_back_is_removed_again() {
+    let s = Space::empty();
+    let (name, lease) = killed_run(&s);
+    let tmp = s.root.join(".robin/tmp");
+    let cache = Cache::open(&s.cache).unwrap();
+    for _ in 0..2 {
+        fs::create_dir_all(tmp.join(&name)).unwrap();
+        fs::write(tmp.join(&name).join("x.d"), "").unwrap();
+        cache.sweep(&tmp);
+        assert_eq!(count(&tmp), 0);
+        assert!(!lease.exists());
+    }
+}
+
+/// Those compilers may also write to a folder just as it is removed, which then fails.
 #[cfg(unix)]
 #[test]
 fn scratch_that_could_not_be_removed_goes_later() {
     use std::os::unix::fs::PermissionsExt;
     let s = Space::empty();
-    let dead = Cache::open(&s.cache).unwrap();
-    let (name, lease) = (dead.scratch_name(), s.cache.join("v1/leases").join(dead.lease()));
-    drop(dead);
-    fs::write(&lease, "").unwrap();
+    let (name, lease) = killed_run(&s);
     let tmp = s.root.join(".robin/tmp");
     let folder = tmp.join(name).join("busy");
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("x.o"), "unfinished").unwrap();
-
     let cache = Cache::open(&s.cache).unwrap();
     // Nothing can be removed from such a folder, except by root.
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
@@ -133,6 +154,31 @@ fn scratch_that_could_not_be_removed_goes_later() {
     cache.sweep(&tmp);
     assert_eq!(count(&tmp), 0);
     assert!(!lease.exists());
+}
+
+#[test]
+fn a_new_cache_can_be_opened_by_many_at_once() {
+    for _ in 0..20 {
+        let s = Space::empty();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| Cache::open(&s.cache).unwrap().sweep(&s.root.join(".robin/tmp")));
+            }
+        });
+        assert!(s.cache.join("v1/name").is_file());
+        assert_eq!(scratch(&s), [""; 0]);
+    }
+}
+
+/// Two caches can serve one workspace, and neither knows whether the other's runs are alive.
+#[test]
+fn scratch_of_another_caches_run_is_left_alone() {
+    let s = Space::empty();
+    let other = Cache::open(&s.dir.path().join("other")).unwrap();
+    let theirs = s.root.join(".robin/tmp").join(other.scratch_name());
+    fs::create_dir_all(&theirs).unwrap();
+    Cache::open(&s.cache).unwrap().sweep(&s.root.join(".robin/tmp"));
+    assert!(theirs.exists());
 }
 
 #[test]
