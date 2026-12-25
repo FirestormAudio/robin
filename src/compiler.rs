@@ -180,11 +180,12 @@ impl Compiler {
         }
     }
 
-    /// What may help whoever sees that the compile of `source` `said` this and failed.
-    pub fn compile_hint(self, said: &str, source: &str) -> Option<&'static str> {
+    /// What may help whoever sees that the compile of `source` `said` this and failed. If that is a batch, `batched` are
+    /// the sources in it.
+    pub fn compile_hint(self, said: &str, source: &str, batched: &[String]) -> Option<&'static str> {
         match self {
             Compiler::Clang => None,
-            Compiler::Gcc => gcc::compile_hint(said, source),
+            Compiler::Gcc => gcc::compile_hint(said, source, batched),
         }
     }
 }

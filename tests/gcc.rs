@@ -278,6 +278,26 @@ fn a_build_that_needs_nothing_that_gcc_lacks_is_not_refused() {
 }
 
 #[test]
+fn only_the_gcc_build_of_a_workspace_is_refused_lto() {
+    if !gcc() {
+        return;
+    }
+    let Some(llvm) = llvm() else { return };
+    let s = Space::small();
+    let more = format!(
+        "\n[toolchain.llvm]\nroot = {llvm:?}\n\
+         [platform.llvm]\ntoolchain = \"llvm\"\nflags = [\"-std=c++23\"]\n\
+         [profile.linked]\nlto = \"thin\"\n\
+         [build.small]\nplatform = \"host\"\nprofile = \"linked\"\n\
+         [build.other]\nplatform = \"llvm\"\nprofile = \"linked\"\n"
+    );
+    s.put("robin.toml", &(s.read("robin.toml") + &more));
+    s.build(&["other:text"]);
+    let said = stderr(&s.try_build(&["small:text"]));
+    assert!(said.contains("toolchain `host`") && said.contains("`lto`"), "{said}");
+}
+
+#[test]
 fn programs_import_the_standard_library() {
     if !gcc() {
         return;
@@ -471,15 +491,22 @@ fn a_command_of_a_gcc_build_cannot_run_clang() {
     s.build(&["debug:text"]);
 }
 
+/// Where Clang is, for a test that needs both.
+fn llvm() -> Option<String> {
+    let llvm = std::env::var("ROBIN_TEST_LLVM").unwrap_or("/usr".into());
+    let is_there = Path::new(&llvm).join("bin/clang-scan-deps").is_file();
+    if !is_there {
+        println!("skipped: there is no Clang");
+    }
+    is_there.then_some(llvm)
+}
+
 #[test]
 fn both_compilers_build_a_library_in_one_workspace() {
     if !gcc() {
         return;
     }
-    let llvm = std::env::var("ROBIN_TEST_LLVM").unwrap_or("/usr".into());
-    if !Path::new(&llvm).join("bin/clang-scan-deps").is_file() {
-        return println!("skipped: there is no Clang");
-    }
+    let Some(llvm) = llvm() else { return };
     let s = Space::small();
     let more = format!(
         "\n[toolchain.llvm]\nroot = {llvm:?}\n\

@@ -1,7 +1,7 @@
 //! GCC, which scans by itself. `g++` is only a driver: it starts the programs that do the work.
 use super::{Compile, Compiler, Compiling, Link, LinkArguments, Linker, Linking, Opening, Scanning, gcm};
 use crate::cache::{Cache, Kind};
-use crate::files::{Files, Hash};
+use crate::files::{self, Files, Hash};
 use crate::manifest::Profile;
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{Language, link as link_to};
@@ -214,22 +214,41 @@ pub fn scan_hint(said: &str) -> Option<&'static str> {
 
 /// GCC reads a header of the standard library that a module has too, if it comes before the import. After it, it takes
 /// what the header declares for something else of the same name. It then says where the module has it from.
-pub fn compile_hint(said: &str, source: &str) -> Option<&'static str> {
+pub fn compile_hint(said: &str, source: &str, batched: &[String]) -> Option<&'static str> {
     // Whether the last error is such a clash in a header, and whether what follows it is from a module.
     let (mut clashes, mut is_imported) = (false, false);
-    for line in said.lines() {
+    for line in without_colours(said).lines() {
         if let Some((place, what)) = line.split_once(": error: ") {
-            // One in the source itself is its own.
-            let in_header = !place.strip_prefix(source).is_some_and(|rest| rest.starts_with(':'));
+            // One in a source itself is its own. A batch has its sources by `-I.`, so with a dot in front.
+            let place = files::normal(place);
+            let is_in = |file: &str| place.strip_prefix(file).is_some_and(|rest| rest.starts_with(':'));
+            let in_header = !is_in(source) && !batched.iter().any(|file| is_in(file));
             clashes = in_header && ["redefinition of ", "conflicting declaration "].iter().any(|w| what.starts_with(w));
             is_imported = false;
         } else if line.starts_with("of module ") || line.starts_with("In module ") {
             is_imported = true;
         } else if clashes && is_imported && line.contains(": note: ") {
-            return Some("with GCC, include standard headers before the first `import`");
+            return Some(match batched {
+                [] => "with GCC, include standard headers before the first `import`",
+                // A source that imports by its own text is in no batch.
+                _ => {
+                    "with GCC, include standard headers before the first `import`; if a header imports, set `unity = 0` \
+                     for the target, as other sources of the batch come after it"
+                }
+            });
         }
     }
     None
+}
+
+/// `said` without what `-fdiagnostics-color=always` puts in it. Links are left, as they only come after a message.
+fn without_colours(said: &str) -> String {
+    let mut parts = said.split("\x1b[");
+    let first = parts.next().unwrap_or_default().to_string();
+    // Each code ends with a letter.
+    parts.fold(first, |text, part| {
+        text + part.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';').get(1..).unwrap_or_default()
+    })
 }
 
 pub fn compile(toolchain: &Toolchain, what: &Compile, aside: &str, root: &Path) -> Result<Compiling> {
@@ -378,8 +397,23 @@ of module held, imported at use.cpp:1:
 own.h:2:8: note: previous declaration as 'struct Own'
 ";
         for said in [redefined, conflicting] {
-            assert!(compile_hint(said, "use.cpp").is_some(), "{said}");
+            assert!(compile_hint(said, "use.cpp", &[]).is_some(), "{said}");
         }
+        // With `-fdiagnostics-color=always -fdiagnostics-urls=always`. Only what follows a message can be a link.
+        let coloured = "\
+In file included from \x1b[01m\x1b[Kuse.cpp:2\x1b[m\x1b[K:
+\x1b[01m\x1b[K/usr/include/c++/16/bits/c++config.h:588:3:\x1b[m\x1b[K \x1b[01;31m\x1b[Kerror: \x1b[m\x1b[Kredefinition of \
+'\x1b[01m\x1b[Kconstexpr bool std::\x1b[01;32m\x1b[K__is_constant_evaluated\x1b[m\x1b[K()\x1b[m\x1b[K'
+In file included from \x1b[01m\x1b[Kheld.cppm:2\x1b[m\x1b[K,
+of module \x1b[01m\x1b[Kheld\x1b[m\x1b[K, imported at \x1b[01m\x1b[Kuse.cpp:1\x1b[m\x1b[K:
+\x1b[01m\x1b[K/usr/include/c++/16/bits/c++config.h:588:3:\x1b[m\x1b[K \x1b[01;36m\x1b[Knote: \x1b[m\x1b[K\
+'\x1b[01m\x1b[Kconstexpr bool std::\x1b[01;32m\x1b[K__is_constant_evaluated\x1b[m\x1b[K()\x1b[m\x1b[K' previously defined here
+\x1b[01m\x1b[K/usr/include/c++/16/type_traits:266:13:\x1b[m\x1b[K \x1b[01;31m\x1b[Kerror: \x1b[m\x1b[Kexpected \
+template-name before '\x1b[01m\x1b[K<\x1b[m\x1b[K' token [\x1b[01;31m\x1b[K\x1b]8;;https://gcc.gnu.org/\x07\
+-Wtemplate-body\x1b]8;;\x07\x1b[m\x1b[K]
+";
+        assert!(compile_hint(coloured, "use.cpp", &[]).is_some());
+        assert_eq!(compile_hint(coloured, "/usr/include/c++/16/bits/c++config.h", &[]), None, "in the source itself");
         // Without a module, and with one that another error is about.
         let twice = "\
 In file included from use.cpp:2:
@@ -390,7 +424,7 @@ held.cppm: In instantiation of 'T held@held(T) [with T = int]':
 held.cppm:6:48: error: request for member 'nothing' in 't', which is of non-class type 'int'
 held.cppm:6:40: note: something else
 ";
-        assert_eq!(compile_hint(twice, "use.cpp"), None);
+        assert_eq!(compile_hint(twice, "use.cpp", &[]), None);
     }
 
     #[test]

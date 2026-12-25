@@ -89,9 +89,11 @@ impl Runner<'_> {
         let compiling = toolchain.compile(&what, &aside, root)?;
         let flag_files = self.flag_files(&compiling.cmd.args);
         let ran = self.run(&compiling.cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject));
-        let (done, said) = ran.map_err(|e| match toolchain.compiler.compile_hint(&e.0, &node.subject) {
-            Some(hint) => Error(format!("{e}\n{hint}")),
-            None => e,
+        let (done, said) = ran.map_err(|e| {
+            match toolchain.compiler.compile_hint(&e.0, &node.subject, &self.batched(&node.subject)) {
+                Some(hint) => Error(format!("{e}\n{hint}")),
+                None => e,
+            }
         })?;
         self.check_reads(toolchain, &node.subject, &compiling, scan)?;
         self.check_unchanged(scan.deps.iter().map(|(path, _)| path).chain(&flag_files))?;

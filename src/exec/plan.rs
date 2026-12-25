@@ -137,7 +137,7 @@ impl Runner<'_> {
                     Some(done) => return done,
                     None => {}
                 }
-                let failed = Some(self.is_module_unit(&wanted[i].unit.source).unwrap_or(true));
+                let failed = Some(self.look(&wanted[i].unit.source).map_or(true, |look| look.is_module_unit));
                 *found[i].lock().unwrap() = Some(Scan { failed, ..Scan::default() });
                 Ok(Turn::Done(()))
             };
@@ -167,16 +167,18 @@ impl Runner<'_> {
     fn batch(&self, compiler: Compiler, library: &str, units: Vec<Unit>, size: usize) -> Result<Vec<Unit>> {
         let (mut alone, mut together) = (Vec::new(), Vec::new());
         for unit in units {
-            // A module's declaration has to come first in its file.
             let joins = unit.language == Language::Cxx && !unit.special && !unit.broken;
             let joins = joins
-                && match self.is_module_unit(&unit.source) {
+                && match self.look(&unit.source) {
                     // Its scan will say what is wrong with it.
                     Err(_) if self.problems.is_some() => false,
-                    is_module => !is_module?,
+                    // A module's declaration has to come first in its file. The headers of the next source in the
+                    // batch would come after the imports of this one.
+                    look => {
+                        let look = look?;
+                        !look.is_module_unit && (compiler.reads_headers_after_imports() || !look.has_import)
+                    }
                 };
-            // The headers of the next source in the batch would come after its imports.
-            let joins = joins && (compiler.reads_headers_after_imports() || !has_import(&self.text(&unit.source)?));
             if joins { together.push(unit) } else { alone.push(unit) }
         }
         for (number, batch) in together.chunks(size).enumerate() {
@@ -198,6 +200,16 @@ impl Runner<'_> {
         Ok(alone)
     }
 
+    /// The sources in the batch that `source` is. None if it is something else.
+    pub(super) fn batched(&self, source: &str) -> Vec<String> {
+        if files::inside(source, layout::GEN).is_none() {
+            return vec![];
+        }
+        // A file that a command made may be there too, but has more in it.
+        let list = std::fs::read_to_string(self.ws.root.join(source)).unwrap_or_default();
+        list.lines().map(|line| included(line).map(String::from)).collect::<Option<_>>().unwrap_or_default()
+    }
+
     /// Which source imports `module`, as messages name it: of a batch, those in it that do.
     fn importer(&self, source: &str, module: &str) -> String {
         if files::inside(source, layout::GEN).is_none() {
@@ -205,7 +217,7 @@ impl Runner<'_> {
         }
         let read = |path: &str| std::fs::read_to_string(self.ws.root.join(path)).unwrap_or_default();
         let list = read(source);
-        let all: Vec<&str> = list.lines().filter_map(|l| l.strip_prefix("#include \"")?.strip_suffix('"')).collect();
+        let all: Vec<&str> = list.lines().filter_map(included).collect();
         let named: Vec<&str> = all.iter().filter(|s| imports(&read(s), module)).copied().collect();
         match (named.as_slice(), all.as_slice()) {
             ([], []) => source.into(),
@@ -214,6 +226,11 @@ impl Runner<'_> {
             (named, _) => named.join(" or "),
         }
     }
+}
+
+/// The file that a line of a batch includes.
+fn included(line: &str) -> Option<&str> {
+    line.strip_prefix("#include \"")?.strip_suffix('"')
 }
 
 fn uses_commands(library: &crate::resolve::Library) -> bool {
