@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod clang;
+pub mod gcm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compiler {
