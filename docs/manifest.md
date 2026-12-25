@@ -76,13 +76,14 @@ manifest = "auto"
 
 What to know about it:
 
-- Include the standard library's headers before the first `import`, and so any header that includes them. Many of them
-  fail to compile after an import of `std`, or of another module that has much of the standard library in it.
+- Include the standard library's headers, and headers that include them, before the first `import`. Many of them fail to
+  compile after an import of `std`, or of another module that has much of the standard library in it.
 - GCC does not have `module :private`. Its error is `module already declared`.
-- GCC finds no profile for `-fprofile-use`, since it looks for one by the name of the object, which is another each
-  time.
-- When run by hand, GCC puts modules in a folder `gcm.cache`. If that is in the workspace and has one made of a header
-  that a source includes, the build fails and asks you to remove the folder.
+- Profile-guided optimization does not work, since GCC names a profile after the object, whose name is another each
+  time. So `-fprofile-use` finds none. With `-fprofile-generate`, objects are different each time they are compiled, and
+  programs write their profiles into `.robin/tmp`.
+- When run by hand, GCC puts modules in a folder `gcm.cache`. If there is one in the root of the workspace, with a
+  module made of a header that a source includes, the build fails and asks you to remove the folder.
 - In C sources, GCC takes a precompiled header `x.h.gch` for `x.h`, even if that has changed since. So the build fails
   if there is one, and asks you to remove it.
 - A link with `-wrapper` is refused, since Robin could not tell which linker that starts.
@@ -94,8 +95,8 @@ includes the linker that `-fuse-ld=` names. Robin does not notice a change to th
   they are in `lib` or `lib64` beside the `bin` of the program, where Debian does not have its `libbfd`.
 - A plugin that `-fplugin=` names without a path.
 - The profile `fbdata.afdo` that `-fauto-profile` reads if it names no other. Write `-fauto-profile=fbdata.afdo`.
-- In a [command](#commands), the programs in a folder that `-B` names, and what GCC's options name inside a string for a
-  shell, such as `-specs=`. List those files in the command's `inputs`.
+- In a [command](#commands), the linker, the programs in a folder that `-B` names, and what GCC's options name inside a
+  string for a shell, such as `-specs=`. List those files in the command's `inputs`.
 
 A script that a command gives `{cxx}` to starts GCC with your own `PATH` and `PWD`. So GCC may take another assembler
 from that `PATH`, and with `-g` it writes the path of the workspace into what it makes. Neither happens if `{cxx}` is

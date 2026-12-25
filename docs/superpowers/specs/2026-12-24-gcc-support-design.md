@@ -45,15 +45,15 @@ Tried with GCC 16.2.1 on x86-64, and read in `gcc/cp/module.cc` of the branch `r
 | `-fmodule-only` gives the same BMI as a full compile. The BMI's own output path is not in it | The split into BMI and object actions stays |
 | With `PWD=/proc/self/cwd` and `-ffile-prefix-map=/proc/self/cwd=.`, objects with `-g` do not name the checkout | No real path in the arguments |
 | `-no-canonical-prefixes` through Robin's link gives header paths through the link, but GCC resolves the path of a system header if that makes it shorter | `-fno-canonical-system-headers` too |
-| Without a map, GCC takes a header for a module if its own folder `gcm.cache` has one made of it, and then does not list what the header reads | Every compile gets a map, an empty one too. A scan cannot have one, as GCC then wants every import in it, so a scan that took a header for a module is an error |
+| Without a map, GCC takes a header for a module if its own folder `gcm.cache`, in the folder it runs in, has one made of it, and then does not list what the header reads | Every compile gets a map, an empty one too. A scan cannot have one, as GCC then wants every import in it, so a scan that took a header for a module is an error |
 | In C sources, GCC takes a precompiled header `x.h.gch` for `x.h` without a look at whether that has changed, and lists neither as read | Such a file is refused, with a message that says to remove it |
 | `-###` says which specs files GCC reads, where it looks for programs and what it would run, and starts nothing | Robin asks that, and does not work it out itself |
 | `g++` is only a driver; `cc1plus` compiles | The identity covers the programs it starts |
 | BMIs are checked against major and minor versions only | Robin's identity has to tell builds apart |
 | **A standard header included after an `import` fails** if the module, or one it imports, has much of the standard library: `std`, or a module of one's own with `#include <vector>` in its global part. The other order works | Documented, with a hint on the error; affects unity batches |
 | **`module :private;` is not implemented** | Documented; the scan fails with `module already declared` |
-| `-fprofile-use` looks for a profile by the object's name, which is another in every run | Documented |
-| `--coverage` and `-gsplit-dwarf` write the object's name into it, with Clang too | Documented |
+| Profiles are named after the object, whose name is another in every run: `-fprofile-use` finds none, and `-fprofile-generate` writes the name into objects | Documented |
+| `--coverage`, `-fprofile-arcs` and `-gsplit-dwarf` write the object's name into it, with Clang too | Documented |
 | No `--ld-path`, `-flto=thin`, `-fsanitize-ignorelist`, `-fdebug-compilation-dir` | See below |
 
 ## Approaches
@@ -191,7 +191,7 @@ flag has several spellings and can come from a specs file, and `-print-prog-name
 Robin asks `-###` with the flags of the link, takes the last `-fuse-ld=` that `collect2` would get, and looks for the
 linker where `collect2` does: `real-ld`, `collect-ld` and the named one in the folders that GCC lists, then
 `<root>/bin`. A cross-compiler takes `<target>-<name>` if that is there, but for lld, mold and wild. A linker that GCC
-was configured with comes before all others; that is not tried.
+was configured with comes before all others.
 
 The key counts that linker, those of its shared libraries that are in `lib` or `lib64` beside it, and the specs files of
 the same answer, such as `libgomp.spec` for `-fopenmp`. Links of a build with the same flags share the answer. What
