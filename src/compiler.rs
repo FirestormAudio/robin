@@ -254,11 +254,20 @@ impl Toolchain {
         }
     }
 
+    /// `args` without those that name such files.
+    pub fn without_hidden_files(&self, args: &[String]) -> Vec<String> {
+        match self.compiler {
+            Compiler::Clang => args.to_vec(),
+            Compiler::Gcc => gcc::without_specs(args),
+        }
+    }
+
     /// Those files, if the compiler gets `args` and nothing else that matters. The toolchain's own flags are not added.
-    pub fn hidden_files(&self, args: &[String], root: &Path) -> Result<Vec<String>> {
+    /// `scratch` is a folder for unfinished files.
+    pub fn hidden_files(&self, args: &[String], root: &Path, scratch: &Path) -> Result<Vec<String>> {
         match self.compiler {
             Compiler::Clang => Ok(vec![]),
-            Compiler::Gcc => gcc::specs_files(self, args, root),
+            Compiler::Gcc => gcc::specs_files(self, args, root, scratch),
         }
     }
 
