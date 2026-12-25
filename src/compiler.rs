@@ -164,6 +164,15 @@ impl Compiler {
         }
     }
 
+    /// Whether editors read the BMIs that a build makes. If not, they make their own from the sources in a compilation
+    /// database, which then has to list all of them.
+    pub fn editors_read_bmis(self) -> bool {
+        match self {
+            Compiler::Clang => true,
+            Compiler::Gcc => false,
+        }
+    }
+
     /// Fails if a scan found imports, which it `requires`, that no build of Robin's can have.
     pub fn check_requires(self, requires: &[String]) -> Result<()> {
         match self {
@@ -259,6 +268,15 @@ impl Toolchain {
         match self.compiler {
             Compiler::Clang => clang::archive(self, members, output, folder),
             Compiler::Gcc => gcc::archive(self, members, output, folder),
+        }
+    }
+
+    /// The archiver as a link list names it, beside the compiler. None for Clang: its lists stay as they were before there
+    /// was another compiler, since tools link again when a list changes.
+    pub fn listed_archiver(&self) -> Option<PathBuf> {
+        match self.compiler {
+            Compiler::Clang => None,
+            Compiler::Gcc => Some(self.cxx.with_file_name(self.ar.file_name()?)),
         }
     }
 

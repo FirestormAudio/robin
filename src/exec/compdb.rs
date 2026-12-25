@@ -12,9 +12,19 @@ struct Entry {
     output: String,
 }
 
+/// An entry, and where it goes.
+struct Listed {
+    entry: Entry,
+    /// Whether it is for a module of the standard library, which nobody names and other entries may need too.
+    is_std: bool,
+    /// Whether it has the flags that the source's own library gives it.
+    is_own: bool,
+}
+
 /// Writes the commands for the sources of `request`'s targets to `output`, or replaces only those of `files`. A module
-/// that others import with other flags has a command for each. The modules that the commands name are built. Returns
-/// how many commands it wrote, and lists what went wrong.
+/// that others import with other flags has a command for each. The modules that the commands name are built. If they
+/// name none, since editors make them, the modules of the standard library that the sources need have commands too.
+/// Returns how many commands it wrote, and lists what went wrong.
 pub fn write(
     ws: &Workspace,
     request: &Request,
@@ -41,8 +51,16 @@ pub fn write(
     let lock = lock.map_err(failed)?;
     lock.lock().map_err(failed)?;
     let mut all = others()?;
-    for entry in entries {
-        all.push(serde_json::to_value(entry).map_err(|e| Error(e.to_string()))?);
+    for Listed { entry, is_std, is_own } in entries {
+        let entry = serde_json::to_value(entry).map_err(|e| Error(e.to_string()))?;
+        let mut at = all.len();
+        if is_std {
+            // Those with other flags stay, as other sources need them. The module's own goes before them.
+            all.retain(|old| old["output"] != entry["output"]);
+            let first = all.iter().position(|old| is_own && old["file"] == entry["file"]);
+            at = first.unwrap_or(all.len());
+        }
+        all.insert(at, entry);
     }
     let text = serde_json::to_vec_pretty(&all).map_err(|e| Error(e.to_string()))?;
     // Beside it, since it may be on another disk than the workspace.
@@ -87,7 +105,7 @@ pub fn source(root: &Path, file: &str) -> Result<String> {
 }
 
 impl Runner<'_> {
-    fn commands(&self, request: &Request, files: &[String], root: &Path) -> Result<(Vec<Entry>, Vec<String>)> {
+    fn commands(&self, request: &Request, files: &[String], root: &Path) -> Result<(Vec<Listed>, Vec<String>)> {
         self.forget_problems();
         let plan = self.plan(request)?;
         let nodes = &plan.nodes;
@@ -106,6 +124,7 @@ impl Runner<'_> {
         listed.sort_by_key(|i| nodes[*i].action == Action::Bmi);
 
         // The modules they import, directly or not. Each node comes after those it depends on.
+        let reads_bmis = plan.toolchain.compiler.editors_read_bmis();
         let mut needed = vec![false; nodes.len()];
         listed.iter().flat_map(|i| &nodes[*i].deps).for_each(|dep| needed[*dep] = true);
         for i in (0..nodes.len()).rev() {
@@ -113,8 +132,13 @@ impl Runner<'_> {
                 nodes[i].deps.iter().for_each(|dep| needed[*dep] = true);
             }
         }
+        // The standard library's modules are of no library here.
+        let is_std = |node: &Node| !plan.resolved.libraries.iter().any(|l| l.name == node.library);
+        if !reads_bmis {
+            listed.extend((0..nodes.len()).filter(|i| needed[*i] && is_std(&nodes[*i])));
+        }
         for i in 0..nodes.len() {
-            needed[i] &= !nodes[i].broken && nodes[i].deps.iter().all(|dep| needed[*dep]);
+            needed[i] &= reads_bmis && !nodes[i].broken && nodes[i].deps.iter().all(|dep| needed[*dep]);
         }
         let made: Vec<Mutex<Option<Made>>> = nodes.iter().map(|_| Mutex::default()).collect();
         let inputs = |i: usize| -> Vec<Made> {
@@ -136,6 +160,8 @@ impl Runner<'_> {
             })
         });
 
+        // In a build without programs nothing compiles `std` for itself, but an importer may have the same flags.
+        let std_context = graph::context(plan.toolchain.id, &flags::context_flags(&plan.resolved.std_flags));
         let mut placed: HashSet<Hash> = HashSet::new();
         let mut entries = Vec::new();
         for i in listed {
@@ -149,9 +175,11 @@ impl Runner<'_> {
                 }
             }
             let folder = format!("{}/{}/{}", layout::COMPDB, plan.build, node.library);
-            let output = match node.action {
-                Action::Bmi => format!("{folder}/{}.{:.8}.o", member(&node.subject), node.context.to_string()),
-                _ => format!("{folder}/{}.o", member(&node.subject)),
+            let is_std = is_std(node);
+            let is_own = node.action != Action::Bmi || is_std && node.context == std_context;
+            let output = match is_own {
+                true => format!("{folder}/{}.o", member(&node.subject)),
+                false => format!("{folder}/{}.{:.8}.o", member(&node.subject), node.context.to_string()),
             };
             // Whoever runs the command as it is needs the folder.
             std::fs::create_dir_all(self.ws.root.join(&folder))
@@ -165,12 +193,13 @@ impl Runner<'_> {
                 modules: &modules,
             };
             let arguments = plan.toolchain.database_entry(&what, &output);
-            entries.push(Entry {
+            let entry = Entry {
                 directory: root.display().to_string(),
                 file: root.join(&node.subject).display().to_string(),
                 arguments,
                 output,
-            });
+            };
+            entries.push(Listed { entry, is_std, is_own });
         }
         Ok((entries, self.all_problems(failures)))
     }
