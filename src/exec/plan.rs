@@ -149,7 +149,15 @@ impl Runner<'_> {
         let asks = graph::Asks { importer: &importer, problems: self.problems.as_ref() };
         let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all, &asks)?;
         let build = resolved.build.clone();
-        Ok(Planned { build, toolchain, common, nodes, linker: None, resolved, wanted: request.targets.clone() })
+        Ok(Planned {
+            build,
+            toolchain,
+            common,
+            nodes,
+            linkers: BTreeMap::new(),
+            resolved,
+            wanted: request.targets.clone(),
+        })
     }
 
     /// Puts the C++ units of a library in batches of `size`, in their order and after those that have to stay by

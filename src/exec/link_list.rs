@@ -70,8 +70,7 @@ impl Runner<'_> {
             }
         }
         let parts: Vec<_> = std::iter::once(target).chain(plan.resolved.linked(name)).collect();
-        let own = parts.iter().flat_map(|p| &p.link_flags);
-        let link_flags: Vec<String> = plan.resolved.link_flags.iter().chain(own).cloned().collect();
+        let link_flags = plan.link_flags(name);
         let mut files = Vec::new();
         for path in self.flag_files(&link_flags) {
             let hash = self.files.hash(&path)?.to_string();

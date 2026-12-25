@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Toolchain {
+    pub name: String,
     pub compiler: Compiler,
     /// What the compiler is, wherever it is installed.
     pub id: Hash,
@@ -115,7 +116,7 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
     } else {
         clang
     };
-    Ok(Toolchain { compiler: Compiler::Clang, id, cxx: clang, scan_deps, ar, base_flags })
+    Ok(Toolchain { name: name.into(), compiler: Compiler::Clang, id, cxx: clang, scan_deps, ar, base_flags })
 }
 
 /// The folders clang searches for headers when compiling with `flags`, those that do not exist included.
@@ -139,7 +140,7 @@ pub fn search_folders(toolchain: &Toolchain, flags: &[String], root: &Path) -> R
 
 /// The LLVM libraries in `folders` that `programs` load. A distribution's clang is a small program around shared
 /// libraries, so those are part of what it is; but it can have several versions installed side by side.
-fn libraries(folders: &[PathBuf], programs: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn libraries(folders: &[PathBuf], programs: &[PathBuf]) -> Vec<PathBuf> {
     let is_library = |n: &str| {
         ["libLLVM", "libclang-cpp", "liblld"].iter().any(|l| n.starts_with(l))
             && (n.contains(".so") || n.ends_with(".dylib"))
@@ -167,28 +168,6 @@ fn libraries(folders: &[PathBuf], programs: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
-/// The linker for a toolchain's programs, and what stands for its contents. A Mac's own is the one that knows its
-/// systems best.
-pub fn linker(name: &str, root: &Path, files: &Files, cache: &Cache) -> Result<(String, Hash)> {
-    let path = if cfg!(target_os = "macos") {
-        xcrun(&["--find", "ld"], root, cache)?
-    } else {
-        format!("{}/bin/ld.lld{}", link(name, "root"), std::env::consts::EXE_SUFFIX)
-    };
-    let program = root.join(&path);
-    if !program.is_file() {
-        fail!("toolchain `{name}`: there is no {path} to link with");
-    }
-    let mut parts = vec![program];
-    let home = root.join(link(name, "root"));
-    parts.extend(libraries(&[home.join("lib"), home.join("lib64")], &parts));
-    let mut id = Vec::new();
-    for part in &parts {
-        id.push(files.hash(text(part)?)?.to_string());
-    }
-    Ok((path, Hash::of(&id.iter().map(|h| h.as_bytes()).collect::<Vec<_>>())))
-}
-
 /// What stands for the Xcode in use and its version, if that can be told without asking it.
 fn xcode(chosen: Option<&Path>) -> Option<Hash> {
     let chosen = match chosen {
@@ -203,7 +182,7 @@ fn xcode(chosen: Option<&Path>) -> Option<Hash> {
 }
 
 /// Asks where something of Xcode's is. Starting `xcrun` takes long, so the answer is kept for the next build.
-fn xcrun(question: &[&str], cwd: &Path, cache: &Cache) -> Result<String> {
+pub(crate) fn xcrun(question: &[&str], cwd: &Path, cache: &Cache) -> Result<String> {
     let chosen = std::env::var_os("DEVELOPER_DIR").map(PathBuf::from);
     let Some(id) = xcode(chosen.as_deref()) else { return ask_xcrun(question, cwd) };
     let key = Hash::of(&[b"xcrun 1", id.to_string().as_bytes(), question.join(" ").as_bytes()]);
@@ -241,7 +220,7 @@ fn check_version(text: &str) -> Result<()> {
     }
 }
 
-fn text(path: &Path) -> Result<&str> {
+pub(crate) fn text(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| Error(format!("{} is not valid Unicode", path.display())))
 }
 

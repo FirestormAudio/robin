@@ -1,6 +1,7 @@
 //! Runs a build: commands, scans, compiles and archives, each only if the cache has no answer.
 use crate::budget::{Budget, Claims, Limits};
 use crate::cache::{Cache, Kind};
+use crate::compiler::Linker;
 use crate::files::{self, Files, Hash};
 use crate::flags::refuse_indirect;
 use crate::graph::{self, Action, Node, Wanted};
@@ -210,11 +211,24 @@ struct Planned {
     toolchain: Toolchain,
     common: Common,
     nodes: Vec<Node>,
-    /// Where the linker is and what stands for its contents, if anything is linked.
-    linker: Option<(String, Hash)>,
+    /// By name, those that its links need.
+    linkers: BTreeMap<String, Linker>,
     resolved: Resolved,
     /// The targets asked for.
     wanted: Vec<String>,
+}
+
+impl Planned {
+    /// The flags for linking `target`: the build's, its own and those of what it is linked with.
+    fn link_flags(&self, target: &str) -> Vec<String> {
+        let parts = std::iter::once(self.resolved.library(target)).chain(self.resolved.linked(target));
+        self.resolved.link_flags.iter().chain(parts.flat_map(|p| &p.link_flags)).cloned().collect()
+    }
+
+    /// Which of the linkers links `target`.
+    fn linker_name(&self, target: &str) -> &str {
+        self.toolchain.linker_name(&[&self.resolved.platform_flags[..], &self.link_flags(target)].concat())
+    }
 }
 
 /// The flags that a build gives every compile.
@@ -261,9 +275,12 @@ impl Runner<'_> {
         for request in requests {
             let ready = || -> Result<Planned> {
                 let mut plan = self.plan(request)?;
-                if plan.nodes.iter().any(|n| n.action == Action::Link) {
-                    let (toolchain, root) = (&plan.resolved.toolchain, &self.ws.root);
-                    plan.linker = Some(toolchain::linker(toolchain, root, &self.files, self.cache)?);
+                for node in plan.nodes.iter().filter(|n| n.action == Action::Link) {
+                    let name = plan.linker_name(&node.subject).to_string();
+                    if !plan.linkers.contains_key(&name) {
+                        let linker = plan.toolchain.linker(&name, &self.ws.root, &self.files, self.cache)?;
+                        plan.linkers.insert(name, linker);
+                    }
                 }
                 Ok(plan)
             };

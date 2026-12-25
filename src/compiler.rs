@@ -4,7 +4,8 @@
 //! A key is made before anyone knows whether something has to run. So an operation has two steps: the first says which
 //! arguments count, and the second makes the command, with the names of unfinished files in it.
 use crate::Result;
-use crate::files::Hash;
+use crate::cache::Cache;
+use crate::files::{Files, Hash};
 use crate::layout;
 use crate::process::Cmd;
 use crate::resolve::Language;
@@ -51,6 +52,50 @@ pub struct Compiling {
     pub depfile: Option<String>,
     /// Files that were written for this compile alone, and are no inputs though it reads them.
     pub own: Vec<String>,
+}
+
+/// What to link.
+pub struct Link<'a> {
+    /// Whether to make a plugin rather than a program.
+    pub is_plugin: bool,
+    /// The platform's and the profile's flags, as compiles get them too.
+    pub platform_flags: &'a [String],
+    /// Those for links alone.
+    pub link_flags: &'a [String],
+    /// In the order in which the linker is to read them.
+    pub inputs: &'a [LinkInput],
+    pub system_libs: &'a [&'a str],
+}
+
+/// An object or an archive.
+pub struct LinkInput {
+    pub path: String,
+    /// Whether to link every object of an archive, also those that nothing calls.
+    pub whole: bool,
+}
+
+/// The program that a compiler links with.
+pub struct Linker {
+    /// Absolute, or relative to the root.
+    pub path: String,
+    /// What stands for its contents.
+    pub id: Hash,
+}
+
+/// The arguments that count for a link.
+pub struct LinkArguments {
+    /// Those before the inputs, which may name files to read.
+    pub flags: Vec<String>,
+    /// All of them.
+    pub all: Vec<String>,
+}
+
+/// The command of a link, and what it leaves. The paths are relative to the root.
+pub struct Linking {
+    pub cmd: Cmd,
+    pub output: String,
+    /// The list of the files it read, for `read_link_list`.
+    pub list: String,
 }
 
 impl Compiler {
@@ -108,6 +153,40 @@ impl Toolchain {
     pub fn archive(&self, members: &[&str], output: &str, folder: &Path) -> Cmd {
         match self.compiler {
             Compiler::Clang => clang::archive(self, members, output, folder),
+        }
+    }
+
+    /// The name of the linker for a link with these `flags`, the platform's among them. Links with one name share it.
+    pub fn linker_name(&self, _flags: &[String]) -> &str {
+        match self.compiler {
+            Compiler::Clang => clang::LINKER,
+        }
+    }
+
+    /// Finds the linker that `linker_name` gave.
+    pub fn linker(&self, name: &str, root: &Path, files: &Files, cache: &Cache) -> Result<Linker> {
+        match self.compiler {
+            Compiler::Clang => clang::linker(self, name, root, files, cache),
+        }
+    }
+
+    pub fn link_arguments(&self, what: &Link, linker: &Linker) -> LinkArguments {
+        match self.compiler {
+            Compiler::Clang => clang::link_arguments(self, what, linker),
+        }
+    }
+
+    /// Links, given all of `link_arguments`. The names of the files that the command leaves start with `aside`.
+    pub fn link(&self, args: &[String], aside: &str, root: &Path) -> Linking {
+        match self.compiler {
+            Compiler::Clang => clang::link(self, args, aside, root),
+        }
+    }
+
+    /// The files that a link says it read, from the contents of its list.
+    pub fn read_link_list(&self, list: &[u8]) -> Vec<String> {
+        match self.compiler {
+            Compiler::Clang => clang::read_link_list(list),
         }
     }
 
