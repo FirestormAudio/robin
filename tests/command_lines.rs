@@ -2,7 +2,7 @@
 //! everyone's cache useless, and has to be meant.
 #![cfg(unix)]
 mod common;
-use common::{Space, llvm, stderr};
+use common::{Space, program, stderr};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -24,14 +24,14 @@ fn logged() -> Space {
              \tcase \"$arg\" in @*) cat \"${{arg#@}}\"; echo;; esac\ndone > \"$log\"\n\
              case \"$*\" in *-print-file-name=*|*-print-library*) exit;; esac\nexec '{}' \"$@\"\n",
             logs.display(),
-            llvm(tool).display()
+            program(tool).display()
         );
         let path = tools.join("bin").join(tool);
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
     if !MAC {
-        std::os::unix::fs::symlink(llvm("ld.lld"), tools.join("bin/ld.lld")).unwrap();
+        std::os::unix::fs::symlink(program("ld.lld"), tools.join("bin/ld.lld")).unwrap();
     }
     common::copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small-std"), &tools.join("lib/c++"));
     let library = if MAC { "libc++" } else { "libstdc++" };
@@ -72,7 +72,7 @@ fn told(s: &Space) -> Vec<String> {
         assert!(out.status.success(), "{}", stderr(&out));
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
-    let resources = ask(&llvm("clang++"), &["--no-default-config", "-print-resource-dir"]);
+    let resources = ask(&program("clang++"), &["--no-default-config", "-print-resource-dir"]);
     let resources = fs::canonicalize(resources).unwrap().display().to_string();
     let xcrun = |question: &[&str]| if MAC { ask(Path::new("/usr/bin/xcrun"), question) } else { "none".into() };
     let sdk = xcrun(&["--sdk", "macosx", "--show-sdk-path"]);
@@ -116,6 +116,9 @@ fn without_hashes(arg: &str) -> String {
 
 #[test]
 fn clang_is_told_what_it_always_was() {
+    if common::only_clang("its command lines") {
+        return;
+    }
     let s = logged();
     s.put(
         "low/robin.toml",
@@ -222,6 +225,9 @@ fn clang_is_told_what_it_always_was() {
 
 #[test]
 fn a_long_archive_goes_through_a_file() {
+    if common::only_clang("its command lines") {
+        return;
+    }
     let s = logged();
     s.put("many/robin.toml", "[library.many]\nsources = [\"*.s\"]\n");
     let names: Vec<String> = (100..240).map(|i| format!("{}{i}.s", "long".repeat(55))).collect();
