@@ -603,3 +603,70 @@ fn checkouts_link_the_same_program_with_every_linker() {
         assert!(first.outputs() == second.outputs(), "{flags}");
     }
 }
+
+/// A program for a board: a module, C, assembly, a part of the C library, and a linker script.
+fn board() -> Space {
+    let s = Space::empty();
+    s.put(
+        "robin.toml",
+        "[toolchain.arm]\nroot = \"/usr\"\ncompiler = \"arm-none-eabi-g++\"\n\
+         [platform.arm]\ntoolchain = \"arm\"\nflags = [\"-mcpu=cortex-m4\", \"-mthumb\", \"-ffreestanding\"]\n\
+         cxx_flags = [\"-std=c++23\", \"-fno-exceptions\", \"-fno-rtti\"]\n\
+         link_flags = [\"-nostartfiles\", \"-Wl,-T,board.ld\"]\n\
+         [profile.dev]\nflags = [\"-g\"]\n\
+         [build.board]\nplatform = \"arm\"\nprofile = \"dev\"\n\
+         [library.clock]\nsources = [\"clock.c\"]\n\
+         [executable.image]\nsources = [\"start.S\", \"main.cpp\", \"pins.cppm\"]\n\
+         deps = [\"clock\"]\n",
+    );
+    s.put(
+        "board.ld",
+        "ENTRY(start)\nSECTIONS {\n  .text 0x08000000 : { KEEP(*(.vectors)) *(.text* .rodata*) }\n  \
+         .ARM.exidx : { *(.ARM.exidx*) }\n  .data 0x20000000 : { *(.data*) *(.bss* COMMON) }\n}\n",
+    );
+    s.put(
+        "start.S",
+        ".syntax unified\n.thumb\n.section .vectors, \"a\"\n.word 0x20010000\n.word start\n\
+         .text\n.global start\n.thumb_func\nstart:\n\tbl run\n\tb start\n",
+    );
+    s.put("clock.c", "int clock_rate = 16;\nint clock(void) { return clock_rate; }\n");
+    s.put("pins.cppm", "export module pins;\nexport int pins() { return 3; }\n");
+    s.put(
+        "main.cpp",
+        "#include <string.h>\nimport pins;\nextern \"C\" int clock();\nconst char* volatile name = \"board\";\n\
+         volatile unsigned result;\nextern \"C\" void run() { result = strlen(name) + pins() + clock(); }\n",
+    );
+    s
+}
+
+#[test]
+fn a_cross_compiler_links_a_firmware() {
+    if !gcc() {
+        return;
+    }
+    if !Path::new("/usr/bin/arm-none-eabi-g++").is_file() {
+        return println!("skipped: there is no arm-none-eabi-g++");
+    }
+    let (first, second) = (board(), board());
+    first.build(&["board"]);
+    let addresses = || -> BTreeMap<String, u32> {
+        let image = first.root.join(".robin/out/board/image");
+        let out = Command::new("/usr/bin/arm-none-eabi-nm").arg(image).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let symbol = |line: &str| {
+            let mut words = line.split(' ');
+            Some((u32::from_str_radix(words.next()?, 16).ok()?, words.nth(1)?.to_string()))
+        };
+        text.lines().filter_map(symbol).map(|(address, name)| (name, address)).collect()
+    };
+    let at = addresses();
+    for (name, memory) in [("start", 0x0800), ("run", 0x0800), ("strlen", 0x0800), ("clock_rate", 0x2000)] {
+        assert_eq!(at[name] >> 16, memory, "{name}: {at:x?}");
+    }
+    assert_eq!(first.build(&["board"]).list(), [""; 0]);
+    second.build(&["board"]);
+    same(&first.outputs(), &second.outputs());
+    first.edit("board.ld", "0x20000000", "0x10000000");
+    assert_eq!(first.build(&["board"]).list(), ["link image"]);
+    assert_eq!(addresses()["clock_rate"] >> 16, 0x1000);
+}
