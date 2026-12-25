@@ -1,280 +1,280 @@
 # Written by the tests with ROBIN_UPDATE_EXPECTED=1.
 
 debug echo echo/echo.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug engine .robin/gen/*/wave.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug engine engine/clip.c
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c17 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -x c
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c17 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -x c
 
 debug engine engine/engine.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug engine engine/engine.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug engine engine/gain.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug engine engine/mix.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug engine engine/note.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug engine engine/pan.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug engine engine/slow.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Oz -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Oz -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug engine_loud .robin/gen/*/wave.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 debug engine_loud engine/clip.c
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c17 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter -x c
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c17 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter -x c
 
 debug engine_loud engine/engine.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 debug engine_loud engine/engine.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 debug engine_loud engine/gain.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 debug engine_loud engine/mix.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 debug engine_loud engine/note.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 debug engine_loud engine/pan.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 debug engine_loud engine/slow.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Oz -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Oz -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 debug engine_specs .robin/gen/*/main.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 debug engine_specs specs/engine/gain_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 debug engine_specs specs/engine/mix_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 debug engine_specs specs/engine/names_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 debug engine_specs specs/engine/sounds_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 debug engine_specs specs/engine/wave_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 debug host host/host.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og
 
 debug loud_specs .robin/gen/*/main.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug loud_specs specs/loud/loud_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug meter .robin/fetch/meter/meter.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -I.robin/fetch/meter
 
 debug names names/names.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 debug names names/names.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -Og -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release echo echo/echo.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release engine .robin/gen/*/wave.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release engine engine/clip.c
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c17 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -x c
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c17 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -x c
 
 release engine engine/engine.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release engine engine/engine.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release engine engine/gain.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release engine engine/mix.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release engine engine/note.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release engine engine/pan.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release engine engine/slow.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -Oz -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -Oz -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release engine_loud .robin/gen/*/wave.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 release engine_loud engine/clip.c
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c17 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter -x c
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c17 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter -x c
 
 release engine_loud engine/engine.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 release engine_loud engine/engine.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 release engine_loud engine/gain.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 release engine_loud engine/mix.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 release engine_loud engine/note.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 release engine_loud engine/pan.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 release engine_loud engine/slow.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -Oz -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -Oz -Wall -Wextra -Werror -DLOUD -Iengine/include -I.robin/fetch/meter
 
 release engine_specs .robin/gen/*/main.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 release engine_specs specs/engine/gain_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 release engine_specs specs/engine/mix_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 release engine_specs specs/engine/names_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 release engine_specs specs/engine/sounds_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 release engine_specs specs/engine/wave_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 release host host/host.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2
 
 release loud_specs .robin/gen/*/main.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release loud_specs specs/loud/loud_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release meter .robin/fetch/meter/meter.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -I.robin/fetch/meter
 
 release names names/names.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 release names names/names.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -DNDEBUG -flto=thin -O2 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 checked echo echo/echo.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine .robin/gen/*/wave.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine engine/clip.c
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c17 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter -x c
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c17 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter -x c
 
 checked engine engine/engine.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine engine/engine.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine engine/gain.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine engine/mix.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine engine/note.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine engine/pan.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine engine/slow.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine_loud .robin/gen/*/wave.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine_loud engine/clip.c
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c17 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter -x c
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c17 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter -x c
 
 checked engine_loud engine/engine.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine_loud engine/engine.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine_loud engine/gain.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine_loud engine/mix.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine_loud engine/note.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine_loud engine/pan.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine_loud engine/slow.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -DLOUD -DCHECKED -Iengine/include -I.robin/fetch/meter
 
 checked engine_specs .robin/gen/*/main.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 checked engine_specs specs/engine/gain_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 checked engine_specs specs/engine/mix_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 checked engine_specs specs/engine/names_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 checked engine_specs specs/engine/sounds_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 checked engine_specs specs/engine/wave_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter -Isounds/include
 
 checked host host/host.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1
 
 checked loud_specs .robin/gen/*/main.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 checked loud_specs specs/loud/loud_spec.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 checked meter .robin/fetch/meter/meter.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -gline-tables-only -fno-sanitize-recover=all -O1 -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -gline-tables-only -fno-sanitize-recover=all -O1 -I.robin/fetch/meter
 
 checked names names/names.cpp
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
 
 checked names names/names.cppm
-    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -no-canonical-prefixes -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter
+    --no-default-config -resource-dir .robin/tc/host/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible -fPIC -std=c++23 -fsanitize=address,undefined -gline-tables-only -fno-sanitize-recover=all -O1 -Wall -Wextra -Werror -Iengine/include -I.robin/fetch/meter

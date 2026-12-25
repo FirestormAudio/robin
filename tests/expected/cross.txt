@@ -1,19 +1,19 @@
 # Written by the tests with ROBIN_UPDATE_EXPECTED=1.
 
 debug low a.cpp
-    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library -no-canonical-prefixes -isystem .robin/gen/*/fixed -include .robin/gen/*/first.h --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -std=c++23 -DMODULE_UNIT
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library -isystem .robin/gen/*/fixed -include .robin/gen/*/first.h --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -std=c++23 -DMODULE_UNIT
 
 debug low a.cppm
-    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library -no-canonical-prefixes -isystem .robin/gen/*/fixed -include .robin/gen/*/first.h --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -std=c++23 -DMODULE_UNIT
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library -isystem .robin/gen/*/fixed -include .robin/gen/*/first.h --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -std=c++23 -DMODULE_UNIT
 
 debug low b.cpp
-    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library -no-canonical-prefixes -isystem .robin/gen/*/fixed -include .robin/gen/*/first.h --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -std=c++23
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library -isystem .robin/gen/*/fixed -include .robin/gen/*/first.h --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -std=c++23
 
 debug low c.c
-    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library -no-canonical-prefixes --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -x c
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -x c
 
 debug low d.S
-    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library -no-canonical-prefixes --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -Wno-unused-command-line-argument -x assembler-with-cpp
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -Wno-unused-command-line-argument -x assembler-with-cpp
 
 debug low e.s
-    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library -no-canonical-prefixes --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -Wno-unused-command-line-argument -x assembler
+    --no-default-config -resource-dir .robin/tc/board/root/lib/clang/* -Xclang -fmodule-file-home-is-cwd -fdebug-compilation-dir=. -mno-incremental-linker-compatible --sysroot=.robin/tc/board/library --target=armv7a-none-eabihf -mcpu=cortex-a9 -Werror -Wno-unused-command-line-argument -x assembler

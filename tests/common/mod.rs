@@ -111,8 +111,10 @@ impl Space {
             let about = self.query(build);
             for (target, about) in about["targets"].as_object().unwrap() {
                 for source in about["sources"].as_array().unwrap() {
-                    let flags: Vec<&str> =
-                        source["flags"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+                    // Robin passes this one or not by the system, and by how Clang is installed there.
+                    let flags: Vec<&str> = (source["flags"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()))
+                        .filter(|f| *f != "-no-canonical-prefixes")
+                        .collect();
                     let path = source["path"].as_str().unwrap();
                     found += &format!("\n{build} {target} {}\n    {}\n", neutral(path), neutral(&flags.join(" ")));
                 }
