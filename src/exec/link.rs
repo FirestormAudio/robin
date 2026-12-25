@@ -1,7 +1,7 @@
 //! Links executables and plugins.
 use super::commands::within;
 use super::*;
-use crate::compiler::{Link, LinkArguments, LinkInput};
+use crate::compiler::{LinkArguments, LinkInput};
 use crate::manifest;
 use crate::resolve::Library;
 
@@ -15,7 +15,7 @@ impl Runner<'_> {
     /// Links `node`'s inputs, in their order, into an executable or a plugin.
     pub(super) fn link(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
         let name = &node.subject;
-        let linker = &plan.linkers[&plan.linker_name(name)];
+        let linker = &plan.linkers[name];
         // Named by their contents, so that no other build changes them, and the same in every checkout.
         let program = plan.resolved.library(name);
         let (mut objects, mut listed) = (Vec::new(), Vec::new());

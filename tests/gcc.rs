@@ -464,37 +464,89 @@ fn each_program_counts_the_linker_that_its_flags_name() {
     }
     let (s, tools) = checkout_with_tools();
     let bin = |name: &str| tools.join("bin").join(name);
-    for name in ["ld", "ld.gold", "ld.bfd"] {
+    let names = ["ld", "ld.bfd", "ld.gold", "ld.lld"];
+    for name in names {
         put_linker(&s, &bin(name), 1);
     }
-    // The last one counts.
+    s.put("lld.specs", "*link:\n+ -fuse-ld=lld\n\n");
+    // GCC's own order is not always that of the flags.
+    let all = [
+        ("none", "", "ld"),
+        ("last", "\"-fuse-ld=gold\", \"-fuse-ld=bfd\"", "ld.bfd"),
+        ("passed", "\"-Wl,-fuse-ld=gold\"", "ld.gold"),
+        ("passed_alone", "\"-Xlinker\", \"-fuse-ld=gold\"", "ld.gold"),
+        ("long", "\"--use-ld=gold\"", "ld.gold"),
+        ("specs", "\"-specs=lld.specs\"", "ld.lld"),
+        ("mixed", "\"-Wl,-fuse-ld=lld\", \"-fuse-ld=gold\"", "ld.lld"),
+        ("quoted", "\"-Wl,-rpath,a \\\"b\\\\ $c -fuse-ld=lld\", \"-fuse-ld=gold\"", "ld.gold"),
+    ];
+    let manifest: String = all
+        .iter()
+        .map(|(name, flags, _)| format!("[executable.{name}]\nsources = [\"main.cpp\"]\nlink_flags = [{flags}]\n"))
+        .collect();
     s.put(
-        "other/robin.toml",
-        "[executable.other]\nsources = [\"main.cpp\"]\nlink_flags = [\"-fuse-ld=gold\", \"-fuse-ld=bfd\"]\n",
+        "all/robin.toml",
+        &(manifest + "[plugin.loaded]\nsources = [\"main.cpp\"]\nlink_flags = [\"-Wl,-fuse-ld=gold\"]\n"),
     );
-    s.put("other/main.cpp", "int main() {}\n");
-    let build = || s.build(&["debug:prog", "debug:other"]).list();
-    let all = build();
-    assert!(all.contains(&"link prog".into()) && all.contains(&"link other".into()), "{all:?}");
-    let mut ran = linkers_that_ran(&s);
-    ran.sort();
-    assert_eq!(ran, [bin("ld"), bin("ld.bfd")]);
+    s.put("all/main.cpp", "int main() {}\n");
+    s.edit("robin.toml", "\"-Wall\"", "\"-Wall\", \"-fPIC\"");
+    let all: Vec<_> = all.into_iter().chain([("loaded", "", "ld.gold")]).collect();
+    for (name, _, linker) in &all {
+        let list = s.build(&[&format!("debug:{name}")]).list();
+        assert!(list.contains(&format!("link {name}")), "{list:?}");
+        assert_eq!(linkers_that_ran(&s), [bin(linker)], "{name}");
+    }
+    let targets: Vec<String> = all.iter().map(|(name, ..)| format!("debug:{name}")).collect();
+    let build = || s.build(&targets.iter().map(String::as_str).collect::<Vec<_>>()).list();
     assert_eq!(build(), [""; 0]);
-    for (name, relinked) in [("ld", vec!["link prog"]), ("ld.bfd", vec!["link other"]), ("ld.gold", vec![])] {
-        put_linker(&s, &bin(name), 2);
-        assert_eq!(build(), relinked, "{name}");
+    for changed in names {
+        put_linker(&s, &bin(changed), 2);
+        let mut expected: Vec<String> =
+            all.iter().filter(|(.., linker)| *linker == changed).map(|(name, ..)| format!("link {name}")).collect();
+        expected.sort();
+        assert_eq!(build(), expected, "{changed}");
     }
     linkers_that_ran(&s);
 
     // The toolchain's flags come first, and count for those that name none.
     let root = format!("root = {:?}", tools.display().to_string());
     s.edit("robin.toml", &root, &format!("{root}\nflags = [\"-fuse-ld=gold\"]"));
-    build();
-    let mut ran = linkers_that_ran(&s);
-    ran.sort();
-    assert_eq!(ran, [bin("ld.bfd"), bin("ld.gold")]);
+    s.build(&["debug:none"]);
+    assert_eq!(linkers_that_ran(&s), [bin("ld.gold")]);
+    s.build(&["debug:last"]);
+    assert_eq!(linkers_that_ran(&s), [bin("ld.bfd")]);
     put_linker(&s, &bin("ld.gold"), 3);
-    assert_eq!(build(), ["link prog"]);
+    assert_eq!(s.build(&["debug:none", "debug:last"]).list(), ["link none"]);
+}
+
+/// They come before any that a flag names.
+#[test]
+fn a_linker_that_only_gcc_knows_of_counts() {
+    if !gcc() {
+        return;
+    }
+    let (s, tools) = checkout_with_tools();
+    let folder = first_place(&tools).parent().unwrap().to_path_buf();
+    s.edit("prog/robin.toml", "deps", "link_flags = [\"-fuse-ld=bfd\"]\ndeps");
+    put_linker(&s, &tools.join("bin/ld.bfd"), 1);
+    s.build(&["debug:prog"]);
+    assert_eq!(linkers_that_ran(&s), [tools.join("bin/ld.bfd")]);
+    for name in ["collect-ld", "real-ld"] {
+        for version in [1, 2] {
+            // `collect-ld` gets the flag too, which GNU's linker does not know.
+            let real = program("ld").canonicalize().unwrap();
+            let ran = s.dir.path().join("ran");
+            let without = "for arg; do shift; [ \"$arg\" = -fuse-ld=bfd ] || set -- \"$@\" \"$arg\"; done";
+            let text = format!(
+                "# {name} {version}\n{without}\necho \"$0\" >> {}\nexec {} \"$@\"\n",
+                ran.display(),
+                real.display()
+            );
+            script(&folder.join(name), &text);
+            assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"], "{name} {version}");
+            assert_eq!(linkers_that_ran(&s), [folder.join(name)]);
+        }
+    }
 }
 
 #[test]
@@ -515,6 +567,9 @@ fn a_linker_that_is_not_there_is_named() {
     s.edit("prog/robin.toml", "-fuse-ld=bfd", "-O1");
     fs::remove_file(tools.join("bin/ld")).unwrap();
     refused("ld");
+    s.edit("prog/robin.toml", "-O1", "-specs=/none");
+    let said = stderr(&s.try_build(&["debug:prog"]));
+    assert!(said.contains("toolchain `host`") && said.contains("/none") && !said.contains("to link with"), "{said}");
     // Nothing is linked for a library.
     s.build(&["debug:text"]);
 }
@@ -558,7 +613,8 @@ fn the_shared_libraries_of_a_linker_count() {
     // Makes a folder of links of `lib`, which gets two more libraries.
     own_cc1plus(&tools);
     let library = |name: &str, version: &str| fs::write(tools.join("lib").join(name), version).unwrap();
-    library("libbfd-of-robin.so", "1");
+    library("libbfd-of-robin.so", "1 libsframe-of-robin.so\0");
+    library("libsframe-of-robin.so", "1");
     library("libbfd-of-others.so", "1");
     script(
         &tools.join("bin/ld"),
@@ -568,8 +624,10 @@ fn the_shared_libraries_of_a_linker_count() {
     assert_eq!(s.build(&["debug:prog"]).list(), [""; 0]);
     library("libbfd-of-others.so", "2");
     assert_eq!(s.build(&["debug:prog"]).list(), [""; 0], "it does not load that one");
-    library("libbfd-of-robin.so", "2");
+    library("libbfd-of-robin.so", "2 libsframe-of-robin.so\0");
     assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"]);
+    library("libsframe-of-robin.so", "2");
+    assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"], "the other library loads it");
 }
 
 /// With `-g`, by the profile of `debug`.
@@ -669,4 +727,45 @@ fn a_cross_compiler_links_a_firmware() {
     first.edit("board.ld", "0x20000000", "0x10000000");
     assert_eq!(first.build(&["board"]).list(), ["link image"]);
     assert_eq!(addresses()["clock_rate"] >> 16, 0x1000);
+}
+
+/// Of some linkers it takes the host's from PATH, and of others only one that has the target in its name.
+#[test]
+fn a_cross_compiler_counts_the_linker_that_it_takes_from_path() {
+    if !gcc() {
+        return;
+    }
+    if !Path::new("/usr/bin/arm-none-eabi-g++").is_file() {
+        return println!("skipped: there is no arm-none-eabi-g++");
+    }
+    let s = board();
+    let tools = s.dir.path().canonicalize().unwrap().join("tools");
+    fs::create_dir_all(tools.join("bin")).unwrap();
+    for name in ["arm-none-eabi-g++", "arm-none-eabi-gcc-ar"] {
+        let real = Path::new("/usr/bin").join(name);
+        assert!(Command::new("cp").arg(real).arg(tools.join("bin")).status().unwrap().success());
+    }
+    for folder in ["lib", "arm-none-eabi"] {
+        std::os::unix::fs::symlink(Path::new("/usr").join(folder), tools.join(folder)).unwrap();
+    }
+    s.edit("robin.toml", "root = \"/usr\"", &format!("root = {:?}", tools.display().to_string()));
+    let ld = |name: &str, version: u32| {
+        let ran = s.dir.path().join("ran");
+        let text = format!("# {version}\necho \"$0\" >> {}\nexec /usr/bin/arm-none-eabi-ld \"$@\"\n", ran.display());
+        script(&tools.join("bin").join(name), &text);
+    };
+    for (flag, taken, other) in
+        [("gold", "arm-none-eabi-ld.gold", "ld.gold"), ("lld", "ld.lld", "arm-none-eabi-ld.lld")]
+    {
+        s.edit("robin.toml", "\"-nostartfiles\"", &format!("\"-fuse-ld={flag}\", \"-nostartfiles\""));
+        ld(other, 1);
+        ld(taken, 1);
+        s.build(&["board"]);
+        assert_eq!(linkers_that_ran(&s), [tools.join("bin").join(taken)]);
+        ld(other, 2);
+        assert_eq!(s.build(&["board"]).list(), [""; 0], "{other}");
+        ld(taken, 2);
+        assert_eq!(s.build(&["board"]).list(), ["link image"], "{taken}");
+        linkers_that_ran(&s);
+    }
 }

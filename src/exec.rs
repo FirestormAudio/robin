@@ -1,11 +1,11 @@
 //! Runs a build: commands, scans, compiles and archives, each only if the cache has no answer.
 use crate::budget::{Budget, Claims, Limits};
 use crate::cache::{Cache, Kind};
-use crate::compiler::Linker;
+use crate::compiler::{Link, Linker};
 use crate::files::{self, Files, Hash};
 use crate::flags::refuse_indirect;
 use crate::graph::{self, Action, Node, Wanted};
-use crate::manifest::Workspace;
+use crate::manifest::{Kind as TargetKind, Workspace};
 use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
@@ -211,7 +211,7 @@ struct Planned {
     toolchain: Toolchain,
     common: Common,
     nodes: Vec<Node>,
-    /// By name, those that its links need.
+    /// By target, those that its links need.
     linkers: BTreeMap<String, Linker>,
     resolved: Resolved,
     /// The targets asked for.
@@ -225,9 +225,25 @@ impl Planned {
         self.resolved.link_flags.iter().chain(parts.flat_map(|p| &p.link_flags)).cloned().collect()
     }
 
-    /// Which of the linkers links `target`.
-    fn linker_name(&self, target: &str) -> String {
-        self.toolchain.linker_name(&[&self.resolved.platform_flags[..], &self.link_flags(target)].concat())
+    /// Finds the linker of each link. Links with the same flags have the same.
+    fn find_linkers(&mut self, root: &Path, files: &Files, cache: &Cache) -> Result<()> {
+        let (mut names, mut linkers) = (BTreeMap::new(), BTreeMap::new());
+        for node in self.nodes.iter().filter(|n| n.action == Action::Link) {
+            let target = &node.subject;
+            let is_plugin = self.resolved.library(target).kind == TargetKind::Plugin;
+            let flags = (is_plugin, self.link_flags(target));
+            if !names.contains_key(&flags) {
+                let platform_flags = &self.resolved.platform_flags;
+                let what = Link { is_plugin, platform_flags, link_flags: &flags.1, inputs: &[], system_libs: &[] };
+                names.insert(flags.clone(), self.toolchain.linker_name(&what, root)?);
+            }
+            let name = &names[&flags];
+            if !linkers.contains_key(name) {
+                linkers.insert(name.clone(), self.toolchain.linker(name, root, files, cache)?);
+            }
+            self.linkers.insert(target.clone(), linkers[name].clone());
+        }
+        Ok(())
     }
 }
 
@@ -275,13 +291,7 @@ impl Runner<'_> {
         for request in requests {
             let ready = || -> Result<Planned> {
                 let mut plan = self.plan(request)?;
-                for node in plan.nodes.iter().filter(|n| n.action == Action::Link) {
-                    let name = plan.linker_name(&node.subject);
-                    if !plan.linkers.contains_key(&name) {
-                        let linker = plan.toolchain.linker(&name, &self.ws.root, &self.files, self.cache)?;
-                        plan.linkers.insert(name, linker);
-                    }
-                }
+                plan.find_linkers(&self.ws.root, &self.files, self.cache)?;
                 Ok(plan)
             };
             match ready() {

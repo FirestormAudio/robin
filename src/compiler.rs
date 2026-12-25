@@ -89,6 +89,7 @@ pub struct LinkInput {
 }
 
 /// The program that a compiler links with.
+#[derive(Clone)]
 pub struct Linker {
     /// Absolute, or relative to the root.
     pub path: String,
@@ -230,12 +231,12 @@ impl Toolchain {
         }
     }
 
-    /// The name of the linker for a link that the build gives `flags`, the platform's among them. Links with one name
-    /// share it.
-    pub fn linker_name(&self, flags: &[String]) -> String {
+    /// The linker for a link with the flags of `what`, whose inputs do not matter: its name, or its path if the compiler
+    /// finds it. Links for which it is the same share the `linker`.
+    pub fn linker_name(&self, what: &Link, root: &Path) -> Result<String> {
         match self.compiler {
-            Compiler::Clang => clang::LINKER.into(),
-            Compiler::Gcc => gcc::linker_name(self, flags),
+            Compiler::Clang => Ok(clang::LINKER.into()),
+            Compiler::Gcc => gcc::linker_name(self, what, root),
         }
     }
 
