@@ -4,23 +4,24 @@
 //!
 //! A key is made before anyone knows whether something has to run. So an operation has two steps: the first says which
 //! arguments count, and the second makes the command, with the names of unfinished files in it.
-use crate::Result;
 use crate::cache::Cache;
-use crate::files::{Files, Hash};
-use crate::layout;
-use crate::manifest::Workspace;
-use crate::process::Cmd;
+use crate::files::{self, Files, Hash};
+use crate::manifest::{CompilerName, Profile, Workspace};
+use crate::process::{Cmd, Long, run};
 use crate::resolve::Language;
 use crate::toolchain::Toolchain;
+use crate::{Result, fail, layout};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod clang;
+mod gcc;
 pub mod gcm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compiler {
     Clang,
+    Gcc,
 }
 
 /// What a compiler needs to know to open a toolchain.
@@ -112,10 +113,34 @@ pub struct Linking {
 }
 
 impl Compiler {
+    pub fn of(name: &CompilerName) -> Compiler {
+        match name {
+            CompilerName::Clang => Compiler::Clang,
+            CompilerName::Gcc { .. } => Compiler::Gcc,
+        }
+    }
+
+    /// Fails if a build with this profile needs what the compiler cannot do, or cannot do on this system.
+    pub fn check_can_build(self, profile: &Profile) -> Result<()> {
+        match self {
+            Compiler::Clang => Ok(()),
+            Compiler::Gcc => gcc::check_can_build(profile, std::env::consts::OS),
+        }
+    }
+
+    /// Whether a source can include a header of the standard library after it has imported a module.
+    pub fn reads_headers_after_imports(self) -> bool {
+        match self {
+            Compiler::Clang => true,
+            Compiler::Gcc => false,
+        }
+    }
+
     /// Finds the programs of a toolchain, what stands for their contents, and the flags for every compile.
     pub fn open(self, what: &Opening) -> Result<Toolchain> {
         match self {
             Compiler::Clang => clang::open(what),
+            Compiler::Gcc => gcc::open(what),
         }
     }
 
@@ -123,6 +148,7 @@ impl Compiler {
     pub fn std_flags(self) -> &'static [&'static str] {
         match self {
             Compiler::Clang => &["-Wno-reserved-module-identifier"],
+            Compiler::Gcc => &[],
         }
     }
 
@@ -134,6 +160,15 @@ impl Compiler {
     pub fn bmi_ending(self) -> &'static str {
         match self {
             Compiler::Clang => clang::BMI,
+            Compiler::Gcc => gcc::BMI,
+        }
+    }
+
+    /// Fails if a scan found imports, which it `requires`, that no build of Robin's can have.
+    pub fn check_requires(self, requires: &[String]) -> Result<()> {
+        match self {
+            Compiler::Clang => Ok(()),
+            Compiler::Gcc => gcc::check_requires(requires),
         }
     }
 
@@ -141,6 +176,16 @@ impl Compiler {
     pub fn scan_hint(self, said: &str) -> Option<&'static str> {
         match self {
             Compiler::Clang => clang::scan_hint(said),
+            Compiler::Gcc => gcc::scan_hint(said),
+        }
+    }
+
+    /// What may help whoever sees that the compile of `source` `said` this and failed. If that is a batch, `batched` are
+    /// the sources in it.
+    pub fn compile_hint(self, said: &str, source: &str, batched: &[String]) -> Option<&'static str> {
+        match self {
+            Compiler::Clang => None,
+            Compiler::Gcc => gcc::compile_hint(said, source, batched),
         }
     }
 }
@@ -148,15 +193,30 @@ impl Compiler {
 impl Toolchain {
     /// The folders it searches for headers when compiling with `flags`, those that do not exist included.
     pub fn search_folders(&self, flags: &[String], root: &Path) -> Result<Vec<String>> {
-        match self.compiler {
-            Compiler::Clang => clang::search_folders(self, flags, root),
+        // All compilers say it in the same words.
+        let mut args = flags.to_vec();
+        let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        args.extend(["-v", "-fsyntax-only", "-x", "c++", nothing].map(String::from));
+        let program = self.cxx.clone();
+        let cmd = Cmd { program, args, cwd: root.into(), env: self.env.clone(), long: Long::File };
+        let done = run(&cmd, root)?;
+        let said = String::from_utf8_lossy(&done.stderr);
+        if !done.ok {
+            fail!("{} -v failed: {said}", self.cxx.display());
         }
+        let missing =
+            said.lines().filter_map(|l| l.strip_prefix("ignoring nonexistent directory \"")?.strip_suffix('"'));
+        let listed =
+            said.lines().skip_while(|l| !l.starts_with("#include \"...\"")).take_while(|l| *l != "End of search list.");
+        let found = missing.chain(listed.filter_map(|l| l.strip_prefix(' ')));
+        Ok(found.map(|f| files::normal(&f.replace('\\', "/"))).collect())
     }
 
     /// The manifest of the standard library that the platform's flags choose.
     pub fn std_manifest(&self, platform_flags: &[String], root: &Path, cache: &Cache) -> Result<String> {
         match self.compiler {
             Compiler::Clang => clang::std_manifest(self, platform_flags, root, cache),
+            Compiler::Gcc => gcc::std_manifest(self, platform_flags, root, cache),
         }
     }
 
@@ -164,6 +224,7 @@ impl Toolchain {
     pub fn arguments(&self, language: Language, mut flags: Vec<String>) -> Vec<String> {
         let own = match self.compiler {
             Compiler::Clang => clang::language_flags(language),
+            Compiler::Gcc => gcc::language_flags(language),
         };
         flags.extend(own.iter().map(|flag| flag.to_string()));
         flags
@@ -173,6 +234,7 @@ impl Toolchain {
     pub fn scan(&self, args: &[String], source: &str, aside: &Path, root: &Path) -> Scanning {
         match self.compiler {
             Compiler::Clang => clang::scan(self, args, source, aside, root),
+            Compiler::Gcc => gcc::scan(self, args, source, aside, root),
         }
     }
 
@@ -180,13 +242,15 @@ impl Toolchain {
     pub fn compile(&self, what: &Compile, aside: &str, root: &Path) -> Result<Compiling> {
         match self.compiler {
             Compiler::Clang => Ok(clang::compile(self, what, aside, root)),
+            Compiler::Gcc => gcc::compile(self, what, aside, root),
         }
     }
 
     /// Works on a new BMI before it is stored.
-    pub fn finish_bmi(&self, _file: &Path) -> Result<()> {
+    pub fn finish_bmi(&self, file: &Path) -> Result<()> {
         match self.compiler {
             Compiler::Clang => Ok(()),
+            Compiler::Gcc => gcc::finish_bmi(file),
         }
     }
 
@@ -194,6 +258,7 @@ impl Toolchain {
     pub fn archive(&self, members: &[&str], output: &str, folder: &Path) -> Cmd {
         match self.compiler {
             Compiler::Clang => clang::archive(self, members, output, folder),
+            Compiler::Gcc => gcc::archive(self, members, output, folder),
         }
     }
 
@@ -201,6 +266,7 @@ impl Toolchain {
     pub fn linker_name(&self, _flags: &[String]) -> &str {
         match self.compiler {
             Compiler::Clang => clang::LINKER,
+            Compiler::Gcc => gcc::LINKER,
         }
     }
 
@@ -208,12 +274,14 @@ impl Toolchain {
     pub fn linker(&self, name: &str, root: &Path, files: &Files, cache: &Cache) -> Result<Linker> {
         match self.compiler {
             Compiler::Clang => clang::linker(self, name, root, files, cache),
+            Compiler::Gcc => gcc::linker(self, name, root, files),
         }
     }
 
     pub fn link_arguments(&self, what: &Link, linker: &Linker) -> LinkArguments {
         match self.compiler {
             Compiler::Clang => clang::link_arguments(self, what, linker),
+            Compiler::Gcc => gcc::link_arguments(self, what),
         }
     }
 
@@ -221,6 +289,7 @@ impl Toolchain {
     pub fn link(&self, args: &[String], aside: &str, root: &Path) -> Linking {
         match self.compiler {
             Compiler::Clang => clang::link(self, args, aside, root),
+            Compiler::Gcc => gcc::link(self, args, aside, root),
         }
     }
 
@@ -228,6 +297,7 @@ impl Toolchain {
     pub fn read_link_list(&self, list: &[u8]) -> Vec<String> {
         match self.compiler {
             Compiler::Clang => clang::read_link_list(list),
+            Compiler::Gcc => gcc::read_link_list(list),
         }
     }
 
@@ -235,6 +305,7 @@ impl Toolchain {
     pub fn database_entry(&self, what: &Compile, output: &str) -> Vec<String> {
         match self.compiler {
             Compiler::Clang => clang::database_entry(self, what, output),
+            Compiler::Gcc => gcc::database_entry(self, what, output),
         }
     }
 }

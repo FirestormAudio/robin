@@ -1,4 +1,5 @@
 //! Turns the manifests and a build name into compile units with their flags.
+use crate::compiler::Compiler;
 use crate::flags::{TAKES_VALUE, includes_file};
 use crate::manifest::{
     BUILT_IN, Command, CompilerName, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, Value, When,
@@ -207,6 +208,9 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     }
     let platform = &ws.platforms[&chosen.platform];
     let profile = &ws.profiles[&chosen.profile];
+    let toolchain = &platform.toolchain;
+    let checked = Compiler::of(&ws.toolchains[toolchain].compiler).check_can_build(profile);
+    checked.map_err(|e| in_file("robin.toml", &format!("build `{build}`: toolchain `{toolchain}`"), e))?;
     let active = Active {
         ws,
         build,
@@ -968,6 +972,8 @@ flags = ["-second"]
         assert_eq!(unit(&r.unwrap(), "a.cpp").context_flags, expected);
     }
 
+    // Elsewhere it is refused.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_command_of_a_gcc_build_cannot_ask_for_clang() {
         let text = "[toolchain.g]\nroot = \"/usr\"\ncompiler = \"g++\"\n[platform.gcc]\ntoolchain = \"g\"\n\

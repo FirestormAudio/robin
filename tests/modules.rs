@@ -71,7 +71,7 @@ fn touching_everything_runs_nothing() {
 fn editing_an_implementation_unit_runs_one_compile_and_one_archive() {
     let s = Space::small();
     s.build(&["debug"]);
-    s.edit("text/src/length.cpp", "int n = 0;", "int n = 0; // from the start");
+    s.edit("text/src/length.cpp", "int n = 0;", "int n = 0;\n");
     assert_eq!(s.build(&["debug"]).list(), ["archive text", "compile text/src/length.cpp"]);
 }
 

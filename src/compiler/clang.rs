@@ -5,7 +5,7 @@ use crate::files::{self, Files, Hash, plain};
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{Language, link as toolchain_link};
 use crate::scan::parse_depfile;
-use crate::toolchain::{Toolchain, chosen_flags, real, text, xcrun};
+use crate::toolchain::{Toolchain, by_link, chosen_flags, linked_program, real, text, xcrun};
 use crate::{Error, Result, fail};
 use std::path::{Path, PathBuf};
 
@@ -80,35 +80,23 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
     // Objects for Windows hold the time otherwise. It means nothing for others.
     base_flags.push("-mno-incremental-linker-compatible".into());
     base_flags.extend(chosen_flags(ws, name, cache)?);
-    // Clang looks for some libraries beside itself. Started by way of the link, and told not to resolve it, it names
-    // them by that too, which is the same in every checkout. Where bin/clang++ is a link to some other folder, clang
-    // has to resolve it to find anything. Windows cannot tell a program another path than its own.
-    let clang = if cfg!(unix) && real(&clang)?.parent() == Some(real(&root.join("bin"))?.as_path()) {
-        base_flags.push("-no-canonical-prefixes".into());
-        PathBuf::from(format!("{}/bin/clang++", toolchain_link(name, "root")))
-    } else {
-        clang
+    let clang = match linked_program(name, root, "clang++")? {
+        Some(linked) => {
+            base_flags.push("-no-canonical-prefixes".into());
+            linked
+        }
+        None => clang,
     };
-    Ok(Toolchain { name: name.into(), compiler: Compiler::Clang, id, cxx: clang, scan_deps, ar, base_flags })
-}
-
-/// The folders clang searches for headers when compiling with `flags`, those that do not exist included.
-pub fn search_folders(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<Vec<String>> {
-    let mut args = flags.to_vec();
-    let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    args.extend(["-v", "-fsyntax-only", "-x", "c++", nothing].map(String::from));
-    let program = toolchain.cxx.clone();
-    let cmd = Cmd { program, args, cwd: root.into(), env: Default::default(), long: Long::File };
-    let done = run(&cmd, root)?;
-    let said = String::from_utf8_lossy(&done.stderr);
-    if !done.ok {
-        fail!("{} -v failed: {said}", toolchain.cxx.display());
-    }
-    let missing = said.lines().filter_map(|l| l.strip_prefix("ignoring nonexistent directory \"")?.strip_suffix('"'));
-    let listed =
-        said.lines().skip_while(|l| !l.starts_with("#include \"...\"")).take_while(|l| *l != "End of search list.");
-    let found = missing.chain(listed.filter_map(|l| l.strip_prefix(' ')));
-    Ok(found.map(|f| files::normal(&f.replace('\\', "/"))).collect())
+    Ok(Toolchain {
+        name: name.into(),
+        compiler: Compiler::Clang,
+        id,
+        cxx: clang,
+        scanner: scan_deps,
+        ar,
+        base_flags,
+        env: Default::default(),
+    })
 }
 
 /// The LLVM libraries in `folders` that `programs` load. A distribution's clang is a small program around shared
@@ -185,19 +173,10 @@ pub fn std_manifest(toolchain: &Toolchain, platform_flags: &[String], root: &Pat
         format!("{}/lib/c++/{name}", toolchain_link(&toolchain.name, "root")),
     ];
     let is_it = |place: &&String| files::name(&place.replace('\\', "/")) == name && root.join(place).is_file();
-    let Some(real) = places.iter().find(is_it).and_then(|p| std::fs::canonicalize(root.join(p)).ok()).map(plain) else {
+    let Some(found) = places.iter().find(is_it).map(|p| root.join(p)) else {
         fail!("toolchain `{}`: clang finds no {name}; name one with std.manifest", toolchain.name);
     };
-    // Through the workspace's own link where possible, so that every checkout sees the same path.
-    let home = toolchain_link(&toolchain.name, "root");
-    let inside = std::fs::canonicalize(root.join(&home))
-        .ok()
-        .and_then(|h| Some(real.strip_prefix(plain(h)).ok()?.to_path_buf()));
-    let found = match inside {
-        Some(rest) => format!("{home}/{}", rest.display()),
-        None => real.display().to_string(),
-    };
-    let found = found.replace('\\', "/");
+    let found = by_link(&toolchain.name, &found, root)?;
     cache.put(Kind::Actions, key, &found)?;
     Ok(found)
 }
@@ -219,7 +198,7 @@ pub fn scan(toolchain: &Toolchain, args: &[String], source: &str, aside: &Path, 
     all.extend(args.iter().cloned());
     all.extend(["-c", source, "-o", "x", "-MD", "-MT", "x", "-MF"].map(String::from));
     all.push(depfile.display().to_string());
-    let program = toolchain.scan_deps.clone();
+    let program = toolchain.scanner.clone();
     let cmd = Cmd { program, args: all, cwd: root.into(), env: Default::default(), long: Long::File };
     Scanning { cmd, answer: None, depfile }
 }

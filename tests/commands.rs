@@ -78,7 +78,9 @@ fn check_inputs_leaves_what_robin_provides() {
 /// The toolchain's flags are given to the compiler's commands, so they count, by either of its names.
 #[test]
 fn a_command_that_runs_the_compiler_counts_the_toolchain() {
-    for name in ["{cxx}", "{clang}"] {
+    // With GCC, the second is an error.
+    let names: &[&str] = if common::gcc() { &["{cxx}"] } else { &["{cxx}", "{clang}"] };
+    for name in names {
         let s = space("");
         let second = format!(
             "\n[command.second]\nrun = [\"{name}\", \"-E\", \"-P\", \"{{gen}}/gen.h\", \"-o\", \"{{out}}/second.h\"]\n\
@@ -91,16 +93,6 @@ fn a_command_that_runs_the_compiler_counts_the_toolchain() {
         s.edit("robin.toml", "[toolchain.host]\n", "[toolchain.host]\nflags = [\"-DMORE\"]\n");
         assert!(ran(), "{name}");
     }
-}
-
-#[test]
-fn a_gcc_toolchain_cannot_be_opened_yet() {
-    let s = Space::small();
-    s.edit("robin.toml", "[toolchain.host]\n", "[toolchain.host]\ncompiler = \"g++\"\n");
-    let out = s.try_build(&["debug"]);
-    let said = stderr(&out);
-    assert_eq!(out.status.code(), Some(1), "{said}");
-    assert!(said.contains("toolchain `host`: ") && said.contains("`g++`") && said.contains("GCC"), "{said}");
 }
 
 #[test]

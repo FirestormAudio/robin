@@ -8,7 +8,7 @@ use crate::graph::{self, Action, Node, Wanted};
 use crate::manifest::Workspace;
 use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
-use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
+use crate::scan::{Scan, Scanner, has_import, imports, is_module_unit, parse_depfile};
 use crate::schedule::{AGAIN, LARGE, SMALL, Turn, schedule};
 use crate::toolchain::{self, Toolchain};
 use crate::{Error, Result, fail, flags, layout, progress, std_provider, tidy, trim, why};
@@ -139,7 +139,7 @@ fn session<T>(
         scans: AtomicUsize::new(0),
         ran: Mutex::default(),
         problems: lenient.then(Mutex::default),
-        module_units: Mutex::default(),
+        looks: Mutex::default(),
         distrusted: Mutex::default(),
         failed_commands: Mutex::default(),
         shown: Mutex::default(),
@@ -187,7 +187,7 @@ struct Runner<'a> {
     ran: Mutex<Vec<Ran>>,
     /// If the work goes on without what is wrong, what that was.
     problems: Option<Mutex<Vec<String>>>,
-    module_units: Mutex<HashMap<String, bool>>,
+    looks: Mutex<HashMap<String, Look>>,
     /// Sources whose stored scans missed a file that the compiler read.
     distrusted: Mutex<HashSet<String>>,
     /// The commands that failed in this attempt. Several builds may use one.
@@ -239,6 +239,13 @@ struct Common {
     /// What makes `import std` work, for C++ only.
     cxx: Vec<String>,
     module_unit: Vec<String>,
+}
+
+/// What the text of a source shows without a scan.
+#[derive(Clone, Copy)]
+struct Look {
+    is_module_unit: bool,
+    has_import: bool,
 }
 
 /// What an action leaves for those that depend on it.
@@ -398,7 +405,7 @@ impl Runner<'_> {
             args.extend(common.cxx.iter().cloned());
         }
         args.extend(flags.cloned());
-        if language == Language::Cxx && self.is_module_unit(source)? {
+        if language == Language::Cxx && self.look(source)?.is_module_unit {
             args.extend(common.module_unit.iter().cloned());
         }
         Ok(toolchain.arguments(language, args))
@@ -419,15 +426,16 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn is_module_unit(&self, source: &str) -> Result<bool> {
-        if let Some(known) = self.module_units.lock().unwrap().get(source) {
+    fn look(&self, source: &str) -> Result<Look> {
+        if let Some(known) = self.looks.lock().unwrap().get(source) {
             return Ok(*known);
         }
         let bytes =
             std::fs::read(self.ws.root.join(source)).map_err(|e| Error(format!("cannot read {source}: {e}")))?;
-        let answer = is_module_unit(&String::from_utf8_lossy(&bytes));
-        self.module_units.lock().unwrap().insert(source.into(), answer);
-        Ok(answer)
+        let text = String::from_utf8_lossy(&bytes);
+        let look = Look { is_module_unit: is_module_unit(&text), has_import: has_import(&text) };
+        self.looks.lock().unwrap().insert(source.into(), look);
+        Ok(look)
     }
 
     /// What `Toolchain::search_folders` says, asked once in a run. Builds often share their platform.

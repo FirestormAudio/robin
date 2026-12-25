@@ -206,6 +206,8 @@ impl Scanner<'_> {
         let mut requires: Vec<String> = rule.requires.into_iter().map(|m| m.logical_name).collect();
         requires.sort();
         requires.dedup();
+        let checked = self.toolchain.compiler.check_requires(&requires);
+        checked.map_err(|e| Error(format!("cannot scan {source}: {e}")))?;
         let provides = rule.provides.into_iter().next().map(|m| m.logical_name);
         Ok(Some(Scan { deps, provides, requires, said: String::new(), failed: None }))
     }
@@ -456,12 +458,25 @@ fn strings(text: &str) -> Vec<String> {
 
 /// Whether a line of `text` imports `module`.
 pub fn imports(text: &str, module: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim_start();
-        let line = line.strip_prefix("export").map_or(line, str::trim_start);
-        let name = line.strip_prefix("import").map(str::trim_start).and_then(|rest| rest.strip_prefix(module));
-        name.is_some_and(|rest| rest.trim_start().starts_with(';'))
+    let is_it = |rest: &str| rest.trim_start().strip_prefix(module).is_some_and(|r| r.trim_start().starts_with(';'));
+    text.lines().filter_map(after_import).any(is_it)
+}
+
+/// Whether a line of `text` imports anything. It may say so of one that a comment or an `#if` hides.
+pub fn has_import(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let is_name = |c: char| c.is_alphabetic() || c == '_';
+    // Comments may stand before and after the word, so each end of one may be where the line really starts.
+    text.lines().flat_map(|line| line.split("*/")).filter_map(after_import).any(|rest| {
+        let name = rest.trim_start();
+        name.starts_with([':', '<', '"', '/', '\\']) || (name.len() < rest.len() && name.starts_with(is_name))
     })
+}
+
+/// What follows `import` in a line that starts with it.
+fn after_import(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    line.strip_prefix("export").map_or(line, str::trim_start).strip_prefix("import")
 }
 
 /// The warning about a directive that names no file outright.
@@ -726,6 +741,37 @@ mod tests {
             "#define A \\\nmodule a;\nint x;",
         ] {
             assert!(!is_module_unit(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn import_detection() {
+        for yes in [
+            "import a;",
+            "int x;\n\texport import a.b;",
+            "import :part;",
+            "import<h>;",
+            "#if X\nimport _a;\n#endif",
+            "\u{feff}import a;",
+            "/* c */ import a;",
+            "import/**/a;",
+            "import /* c */ a;",
+            "/* c\n d */ import a;",
+            "/* c */ /* d */ export /* e */ import /* f */ a;",
+            "import \\\n a;",
+        ] {
+            assert!(has_import(yes), "{yes:?}");
+        }
+        for no in [
+            "",
+            "// import a;",
+            "int important;\nimportant = 1;",
+            "import = 1;",
+            "import(1);",
+            "#import <a>",
+            "/* c */ int a;",
+        ] {
+            assert!(!has_import(no), "{no:?}");
         }
     }
 
