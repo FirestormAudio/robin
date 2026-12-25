@@ -239,6 +239,49 @@ fn a_standard_header_after_an_import_gives_a_hint() {
     s.build(&["debug:late"]);
 }
 
+#[test]
+fn programs_import_the_standard_library() {
+    if !gcc() {
+        return;
+    }
+    let s = Space::small();
+    s.put(
+        "say/robin.toml",
+        "[library.words]\nsources = [\"words.cppm\"]\n\
+         [executable.new]\nsources = [\"new.cpp\"]\ndeps = [\"words\"]\n\
+         [executable.old]\nsources = [\"old.cpp\"]\ndeps = [\"words\"]\n",
+    );
+    s.put(
+        "say/words.cppm",
+        "export module words;\nimport std;\n\
+         export std::vector<std::string> words() { return {\"one\", \"two\"}; }\n",
+    );
+    let new = "#include <cstdio>\nimport std;\nimport words;\n\
+               int main() { for (const auto& word : words()) std::println(\"{}\", word); std::fflush(stdout); }\n";
+    s.put("say/new.cpp", new);
+    // Only `std.compat` has the names of C outside `std`.
+    let old = "import std.compat;\nimport words;\nint main() { ::printf(\"%zu\\n\", words().size()); }\n";
+    s.put("say/old.cpp", old);
+    let said = |name: &str| {
+        let out = Command::new(s.root.join(".robin/out/debug").join(name)).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let targets = ["debug:new", "debug:old"];
+    let list = s.build(&targets).list();
+    assert_eq!((said("new"), said("old")), ("one\ntwo\n".into(), "2\n".into()));
+    assert!(list.iter().any(|ran| ran.ends_with("/std.compat.cc")), "{list:?}");
+    assert_eq!(s.build(&targets).list(), [""; 0]);
+
+    // By its name, it is another path to the same files.
+    let out = Command::new(program(&compiler())).arg("-print-file-name=libstdc++.modules.json").output().unwrap();
+    let manifest = fs::canonicalize(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    s.edit("robin.toml", "manifest = \"auto\"", &format!("manifest = {:?}", manifest.display().to_string()));
+    fs::remove_dir_all(s.root.join(".robin/out")).unwrap();
+    s.build(&targets);
+    assert_eq!((said("new"), said("old")), ("one\ntwo\n".into(), "2\n".into()));
+}
+
 /// Puts a program in the place of the one at `path`, which does the same and says that it is `version`.
 fn wrap(path: &Path, real: &Path, version: u32) {
     script(path, &format!("# {version}\nexec {} \"$@\"\n", real.display()));
