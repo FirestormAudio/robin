@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/FirestormAudio/robin-build/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FirestormAudio/robin-build/actions/workflows/ci.yml)
 
-ROBIN (Reusable Objectstore Build INfrastructure) is a build system for C++23 and C++26 modules, written in Rust and designed around Clang.
+ROBIN (Reusable Objectstore Build INfrastructure) is a build system for C++23 and C++26 modules, written in Rust and designed around Clang. It also works with GCC on Linux.
 
 - **Modules without setup.** Robin scans your sources to find what they import, including `import std`. You never list
   modules or their order.
@@ -14,7 +14,8 @@ ROBIN (Reusable Objectstore Build INfrastructure) is a build system for C++23 an
 
 ## Requirements
 
-- Clang 23.1 or newer, with `clang-scan-deps`, `llvm-ar` and `lld`
+- Clang 23.1 or newer, with `clang-scan-deps`, `llvm-ar` and `lld`, or, on Linux, [GCC](docs/manifest.md#gcc) 16.1 or
+  newer (tried with 16.2)
 - Linux, macOS or Windows (on Windows, for cross-compiling only)
 - Rust 1.97 or newer, to build Robin itself
 
@@ -169,6 +170,17 @@ clice builds the modules itself, so neither applies to it. For its sake, a modul
 its own is in the file once for each set of flags. clangd takes the first, which is the module's own, and clang-tidy
 checks the module once for each.
 
+With GCC, Robin builds no modules here, since none of these tools can read GCC's. The commands of sources that use
+modules are for editors, and do not run as they are.
+
+- clice needs nothing more.
+- clangd needs the option `--experimental-modules-support`.
+- clang-tidy does not know all the flags of such a build, and cannot follow imports. `clice lint` runs its checks, and
+  can.
+
+The file then also lists the modules of the standard library that your sources need. After a change of flags or of the
+toolchain, run `robin compdb` without files. Otherwise old commands for those modules stay in the file.
+
 ### For scripts
 
 `robin query debug` prints the targets, sources, flags, included files, imports and tests of a build as JSON, without
@@ -217,6 +229,9 @@ reads them would have to.
 - On a Mac, a process that a test starts in a session of its own is stopped if the test times out, but not noticed if
   the test ends by itself.
 - Flags that read more flags from a file (`@file` and `--config`) are refused.
+- With `--coverage` or `-gsplit-dwarf`, objects are different each time they are compiled, and the `.gcno` or `.dwo`
+  files are not kept.
+- With GCC, there is no `lto` and no `sanitize_ignore`, and [some other things](docs/manifest.md#gcc) are different.
 - Changing a generated header recompiles every source that has the header's folder on its include path.
 
 ## Development
