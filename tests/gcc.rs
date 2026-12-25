@@ -72,7 +72,7 @@ fn checkouts_with_toolchains_of_their_own_share() {
         copy_toolchain(&tools);
         let cc1plus = own_cc1plus(&tools);
         // GCC finds these by paths that name the checkout, if anything does.
-        fs::write(cc1plus.with_file_name("my.specs"), "*cc1plus:\n+ -DMORE=1\n\n").unwrap();
+        fs::write(own_specs(&tools).join("my.specs"), "*cc1plus:\n+ -DMORE=1\n\n").unwrap();
         wrap(&tools.join("own/cc1plus"), &cc1plus.canonicalize().unwrap(), 1);
         let include = tools.join("include");
         let real = include.canonicalize().unwrap();
@@ -367,11 +367,23 @@ fn use_toolchain(s: &Space, tools: &Path) {
     s.edit("robin.toml", &toolchain(), &toolchain_at(&format!("{:?}", tools.display().to_string())));
 }
 
-/// Where the driver in the toolchain `tools` finds `cc1plus`. The links on the way there become folders of links, so
-/// that the file can be another one.
+/// Where the driver in the toolchain `tools` finds `cc1plus`. Its folder of libraries, which can be another one, becomes
+/// the toolchain's own as well.
 fn own_cc1plus(tools: &Path) -> PathBuf {
+    own_specs(tools);
+    own_part(tools, "-print-prog-name=cc1plus")
+}
+
+/// Where that driver looks for specs files, beside its own library. Debian has `cc1plus` in another folder.
+fn own_specs(tools: &Path) -> PathBuf {
+    own_part(tools, "-print-file-name=libgcc.a").parent().unwrap().to_path_buf()
+}
+
+/// The path with which that driver answers `question`. The links on the way there become folders of links, so that the
+/// file can be another one.
+fn own_part(tools: &Path, question: &str) -> PathBuf {
     let driver = tools.join("bin").join(compiler());
-    let out = Command::new(driver).args(["-no-canonical-prefixes", "-print-prog-name=cc1plus"]).output().unwrap();
+    let out = Command::new(driver).args(["-no-canonical-prefixes", question]).output().unwrap();
     let said = String::from_utf8(out.stdout).unwrap();
     let inside = said.trim().strip_prefix(&format!("{}/bin/../", tools.display())).expect("it is in the toolchain");
     let path = tools.join(inside);
@@ -767,11 +779,11 @@ fn the_shared_libraries_of_a_linker_count() {
         return;
     }
     let (s, tools) = checkout_with_tools();
-    // Makes a folder of links of `lib`, which gets two more libraries.
+    // Makes a folder of links of `lib`, which gets two more libraries. The assembler counts neither.
     own_cc1plus(&tools);
     let library = |name: &str, version: &str| fs::write(tools.join("lib").join(name), version).unwrap();
-    library("libbfd-of-robin.so", "1 libsframe-of-robin.so\0");
-    library("libsframe-of-robin.so", "1");
+    library("libbfd-of-robin.so", "1 libctf-of-robin.so\0");
+    library("libctf-of-robin.so", "1");
     library("libbfd-of-others.so", "1");
     script(
         &tools.join("bin/ld"),
@@ -781,9 +793,9 @@ fn the_shared_libraries_of_a_linker_count() {
     assert_eq!(s.build(&["debug:prog"]).list(), [""; 0]);
     library("libbfd-of-others.so", "2");
     assert_eq!(s.build(&["debug:prog"]).list(), [""; 0], "it does not load that one");
-    library("libbfd-of-robin.so", "2 libsframe-of-robin.so\0");
+    library("libbfd-of-robin.so", "2 libctf-of-robin.so\0");
     assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"]);
-    library("libsframe-of-robin.so", "2");
+    library("libctf-of-robin.so", "2");
     assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"], "the other library loads it");
 }
 
@@ -927,13 +939,14 @@ fn a_cross_compiler_counts_the_linker_that_it_takes_from_path() {
     }
 }
 
-/// A toolchain of the workspace's own whose folder for GCC's parts can be changed, and that folder.
+/// A toolchain of the workspace's own whose folder for specs files can be changed, and that folder.
 fn own_toolchain(s: &Space) -> (PathBuf, PathBuf) {
     let tools = s.dir.path().join("tools");
     copy_toolchain(&tools);
-    let parts = own_cc1plus(&tools).parent().unwrap().to_path_buf();
+    own_cc1plus(&tools);
+    let specs = own_specs(&tools);
     use_toolchain(s, &tools);
-    (tools, parts)
+    (tools, specs)
 }
 
 /// Puts in `file` a specs file that has every C++ compile define MORE.
@@ -1334,7 +1347,6 @@ fn a_command_can_ask_gcc_with_a_specs_file() {
 /// More flags than fit on a command line go into a file.
 #[test]
 fn a_long_question_leaves_the_workspace_alone() {
-    use std::os::unix::fs::PermissionsExt;
     if !gcc() {
         return;
     }
@@ -1344,11 +1356,22 @@ fn a_long_question_leaves_the_workspace_alone() {
     let long = "x".repeat(20_000);
     let flags = format!("flags = [\"-specs=my.specs\", \"-DA={long}\", \"-DB={long}\"]");
     put_more(&s, &flags);
-    let may = |mode: u32| fs::set_permissions(&s.root, fs::Permissions::from_mode(mode)).unwrap();
-    may(0o555);
-    let out = s.try_build(&["debug:more"]);
-    may(0o755);
-    assert!(out.status.success(), "{}", stderr(&out));
+    let tools = s.dir.path().join("tools");
+    copy_toolchain(&tools);
+    use_toolchain(&s, &tools);
+    // Says where each file with arguments is. That no such file could be made would not stop root.
+    let named = s.dir.path().join("named");
+    let text = format!(
+        "case \"$1\" in @*) echo \"$1\" >> {};; esac\nexec {} \"$@\"\n",
+        named.display(),
+        program(&compiler()).display()
+    );
+    script(&tools.join("bin").join(compiler()), &text);
+    s.build(&["debug:more"]);
+    let named = fs::read_to_string(named).unwrap();
+    let scratch = format!("@{}/", s.root.canonicalize().unwrap().join(".robin/tmp").display());
+    // One for the question, and one each for the scan and the compile.
+    assert!(named.lines().count() >= 3 && named.lines().all(|path| path.starts_with(&scratch)), "{named}");
 }
 
 /// Those that the flags for compiles name are no matter for whoever links.
