@@ -57,6 +57,11 @@ const MAPPER: &str = "CXX_MODULE_MAPPER";
 /// Keeps rules about modules out of the list of files. Only C++ knows the flag.
 const PLAIN_LIST: &str = "-Mno-modules";
 
+/// Keeps GCC from precompiled headers. It would take `x.h.gch` for `x.h` without a look at whether that has changed
+/// since, and list neither of them. It does so only for the first file that is included, so an empty one comes before
+/// all others, those of the user's own `-imacros` too. It leaves no trace but its name, and that only with `-g3`.
+const NO_PRECOMPILED: [&str; 2] = ["-imacros", "/dev/null"];
+
 /// `system` is the one that Robin runs on.
 pub fn check_can_build(profile: &Profile, system: &str) -> Result<()> {
     if system != "linux" {
@@ -119,8 +124,10 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
     for ((question, is_needed), part) in PARTS.iter().zip(parts) {
         let part = String::from_utf8_lossy(&part?.stdout).trim().to_string();
         // Only a name means the program of that name on PATH. The others can be relative, by a relative `-B`.
-        let part = if part.contains('/') { ws.root.join(part) } else { bin.join(part) };
-        if part.is_file() {
+        let is_found = part.contains('/');
+        let part = if is_found { ws.root.join(part) } else { bin.join(part) };
+        // On PATH, one that cannot be run is passed over for the next.
+        if (is_found && part.is_file()) || can_run(&part) {
             id.extend([question.to_string(), hash(&part)?]);
             if BINUTILS.contains(question) {
                 binutils.push(part);
@@ -266,6 +273,29 @@ fn command(toolchain: &Toolchain, args: Vec<String>, root: &Path) -> Cmd {
     Cmd { program, args, cwd: root.into(), env, long: Long::File }
 }
 
+/// A command that leaves files if it is stopped, as the driver's programs hand their work on in some. They go into
+/// `scratch`, which the next run clears. No output tells of that folder, so no key has it.
+fn working_command(toolchain: &Toolchain, args: Vec<String>, scratch: &Path, root: &Path) -> Cmd {
+    let mut cmd = command(toolchain, args, root);
+    cmd.env.insert("TMPDIR".into(), scratch.display().to_string());
+    cmd
+}
+
+/// The folder that `aside` starts the names of files in.
+fn folder(aside: &str) -> &Path {
+    Path::new(aside).parent().expect("it is in the scratch folder")
+}
+
+/// Those that have to come before all others.
+pub fn first_flags(language: Language) -> &'static [&'static str] {
+    match language {
+        // With `-fmodules`, it takes no precompiled header.
+        Language::Cxx => &[],
+        Language::C | Language::PreprocessedAsm => &NO_PRECOMPILED,
+        Language::Asm => &[],
+    }
+}
+
 pub fn language_flags(language: Language) -> &'static [&'static str] {
     match language {
         // It does not know every name that a module's interface may have.
@@ -274,6 +304,13 @@ pub fn language_flags(language: Language) -> &'static [&'static str] {
         Language::Asm => &["-x", "assembler"],
         Language::PreprocessedAsm => &["-x", "assembler-with-cpp"],
     }
+}
+
+/// Leaves out the empty file, which is no input.
+pub fn read_list(list: &str) -> Vec<String> {
+    let mut files = parse_depfile(list);
+    files.retain(|file| file != NO_PRECOMPILED[1]);
+    files
 }
 
 pub fn scan(toolchain: &Toolchain, args: &[String], source: &str, aside: &Path, root: &Path) -> Scanning {
@@ -363,7 +400,7 @@ pub fn compile(toolchain: &Toolchain, what: &Compile, aside: &str, root: &Path) 
     if is_cxx {
         args.push(PLAIN_LIST.into());
     }
-    let mut cmd = command(toolchain, args, root);
+    let mut cmd = working_command(toolchain, args, folder(aside), root);
     if is_cxx {
         // Also if there are none: without a map, GCC looks for modules and headers in its folder `gcm.cache`.
         let mut modules: String =
@@ -388,16 +425,16 @@ pub fn finish_bmi(file: &Path) -> Result<()> {
 pub fn archive(toolchain: &Toolchain, members: &[&str], output: &str, folder: &Path) -> Cmd {
     // `q` adds without looking for members to replace, and `D` leaves out times and owners.
     let args = ["qcsD", output].iter().chain(members).map(|arg| arg.to_string()).collect();
-    let (program, env) = (toolchain.ar.clone(), toolchain.env.clone());
-    Cmd { program, args, cwd: folder.into(), env, long: Long::File }
+    // It passes on arguments from a file in another one.
+    Cmd { program: toolchain.ar.clone(), ..working_command(toolchain, args, folder, folder) }
 }
 
 /// What GCC says of a link with `flags`: what it reads, where it looks and the command that it would run.
-fn ask_of_link(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<String> {
+fn ask_of_link(toolchain: &Toolchain, flags: &[String], root: &Path, scratch: &Path) -> Result<String> {
     // With the first it runs nothing. The object does not have to be there.
     let args = [ABOUT].into_iter().chain(flags.iter().map(String::as_str)).chain(["x.o"]).map(String::from).collect();
     // If it got them in a file, it would pass some of them on in another, and not show them.
-    let done = run(&Cmd { long: Long::Direct, ..command(toolchain, args, root) }, root)?;
+    let done = run(&Cmd { long: Long::Direct, ..working_command(toolchain, args, scratch, root) }, root)?;
     let said = String::from_utf8_lossy(&done.stderr);
     if said.contains("because linking not done") {
         fail!("GCC does not link");
@@ -413,14 +450,19 @@ fn ask_of_link(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<S
 /// Finds the linker that GCC starts for a link, and the specs files, of which it reads some only to link. GCC is asked in
 /// every build that links: the answer can change though the driver does not, as when a linker comes to be in a folder
 /// that it searches first.
-pub fn about_link(toolchain: &Toolchain, what: &Link, root: &Path) -> Result<AboutLink> {
+pub fn about_link(toolchain: &Toolchain, what: &Link, root: &Path, scratch: &Path) -> Result<AboutLink> {
     let flags = link_flags(toolchain, what);
     let find = || -> Result<AboutLink> {
-        let said = ask_of_link(toolchain, &flags, root)?;
+        let said = ask_of_link(toolchain, &flags, root, scratch)?;
         let hidden_files = read_specs(&said).map(String::from).collect();
         Ok(AboutLink { linker: find_linker(toolchain, &said, root)?, hidden_files })
     };
     find().map_err(|e| Error(format!("toolchain `{}`: a link with the flags {}: {e}", toolchain.name, flags.join(" "))))
+}
+
+/// Whether GCC would start `program`. It passes over a file that cannot be run, and looks for another.
+fn can_run(program: &Path) -> bool {
+    program.is_file() && files::is_executable(program, true)
 }
 
 /// Which linker GCC starts, by what it `said` of the link.
@@ -444,20 +486,20 @@ fn find_linker(toolchain: &Toolchain, said: &str, root: &Path) -> Result<String>
         Some(name) => format!("ld.{name}"),
     };
     let told = |start: &str| said.lines().find_map(|line| line.strip_prefix(start));
-    let is_file = |path: &String| root.join(path).is_file();
+    let is_there = |path: &String| can_run(&root.join(path));
 
     // One that GCC was built for comes before all others.
     let built_for = told("Configured with: ").and_then(|all| all.split(' ').find_map(|o| o.strip_prefix("--with-ld=")));
     if let Some(built_for) = built_for {
         let ending = name.strip_prefix("ld").unwrap_or_default();
-        if let Some(found) = [format!("{built_for}{ending}"), built_for.to_string()].into_iter().find(is_file) {
+        if let Some(found) = [format!("{built_for}{ending}"), built_for.to_string()].into_iter().find(is_there) {
             return Ok(found);
         }
     }
     let folders = told("COMPILER_PATH=").unwrap_or_default().split(':').filter(|folder| !folder.is_empty());
     let names = FIRST_LINKERS.into_iter().chain([name.as_str()]);
     let mut places = names.flat_map(|name| folders.clone().map(move |folder| format!("{folder}{name}")));
-    if let Some(found) = places.find(is_file) {
+    if let Some(found) = places.find(is_there) {
         return Ok(found);
     }
     // Then come the folders of PATH, where the toolchain's is first.
@@ -466,10 +508,10 @@ fn find_linker(toolchain: &Toolchain, said: &str, root: &Path) -> Result<String>
         && let Some(target) = told("Target: ")
     {
         let own = format!("{target}-{name}");
-        let is_there =
-            std::env::split_paths(&toolchain.env["PATH"]).any(|folder| root.join(folder).join(&own).is_file());
+        let is_on_path =
+            std::env::split_paths(&toolchain.env["PATH"]).any(|folder| can_run(&root.join(folder).join(&own)));
         // A compiler for the machine itself takes the other one, though this may be there too.
-        if is_there && ask(toolchain, vec!["-dumpspecs".into()], root)?.contains("*cross_compile:\n1") {
+        if is_on_path && ask(toolchain, vec!["-dumpspecs".into()], root)?.contains("*cross_compile:\n1") {
             return Ok(in_bin(&own));
         }
     }
@@ -507,8 +549,8 @@ fn shown_arguments(line: &str) -> Vec<String> {
 /// Reads the linker at `path`, which `about_link` gave.
 pub fn linker(toolchain: &Toolchain, path: &str, root: &Path, files: &Files) -> Result<Linker> {
     let program = root.join(path);
-    if !program.is_file() {
-        fail!("toolchain `{}`: there is no {path} to link with", toolchain.name);
+    if !can_run(&program) {
+        fail!("toolchain `{}`: there is no {path} to link with, or it cannot be run", toolchain.name);
     }
     let mut parts = vec![program];
     // Libraries that are not beside it do not count, such as Debian's libbfd.
@@ -553,7 +595,7 @@ pub fn link(toolchain: &Toolchain, args: &[String], aside: &str, root: &Path) ->
     let (output, list) = (format!("{aside}.out"), format!("{aside}.d"));
     let mut args = args.to_vec();
     args.extend([format!("-Wl,--dependency-file={list}"), "-o".into(), output.clone()]);
-    Linking { cmd: command(toolchain, args, root), output, list }
+    Linking { cmd: working_command(toolchain, args, folder(aside), root), output, list }
 }
 
 pub fn read_link_list(list: &[u8]) -> Vec<String> {
@@ -567,7 +609,8 @@ pub fn database_entry(toolchain: &Toolchain, what: &Compile, output: &str) -> Ve
     // To Clang, the first asks for modules made of headers, which fails for the C library's. It needs none for others.
     // It does not know the second, for which clang-tidy fails.
     let left_out = ["-fmodules", "-fno-canonical-system-headers"];
-    args.extend(what.args.iter().filter(|arg| !left_out.contains(&arg.as_str())).cloned());
+    let given = what.args.strip_prefix(&NO_PRECOMPILED.map(String::from)).unwrap_or(what.args);
+    args.extend(given.iter().filter(|arg| !left_out.contains(&arg.as_str())).cloned());
     if what.provides.is_some_and(|module| module == "std" || module.starts_with("std.")) {
         // With `-Werror`, clangd would give up on the module. GCC does not mind a `-Wno-` that it does not know.
         args.extend(Compiler::Clang.std_flags().iter().map(|flag| flag.to_string()));

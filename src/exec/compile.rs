@@ -119,7 +119,7 @@ impl Runner<'_> {
         let known: HashSet<String> = inputs.chain(&compiling.own).map(|path| files::normal(path)).collect();
         let is_bmi = |path: &str| path.ends_with(&format!(".{}", toolchain.compiler.bmi_ending()));
         let real = |path: &str| std::fs::canonicalize(self.ws.root.join(path)).ok();
-        for path in parse_depfile(&listed) {
+        for path in toolchain.read_list(&listed) {
             if known.contains(&files::normal(&path)) || is_bmi(&path) {
                 continue;
             }

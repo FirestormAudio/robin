@@ -47,7 +47,7 @@ impl Runner<'_> {
             }
         }
         for library in libraries.iter().filter(|l| pool.contains(&l.name)) {
-            // Clang says nothing of a folder that is not there. One in a command's outputs is that command's affair.
+            // Compilers say nothing of a folder that is not there. One in a command's outputs is that command's affair.
             let missing = |dir: &&String| !dir.contains('{') && !self.ws.root.join(dir).is_dir();
             if let Some(dir) = library.include_dirs.iter().find(missing) {
                 fail!(

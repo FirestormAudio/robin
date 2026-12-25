@@ -33,7 +33,7 @@ pub struct Scanner<'a> {
     pub root: &'a Path,
     /// A folder for files that last no longer than one scan.
     pub scratch: &'a Path,
-    /// The folders clang searches for headers without being told to.
+    /// The folders the compiler searches for headers without being told to.
     pub system: &'a [String],
     /// What each header asks for, by its contents. Many sources read the same ones.
     pub asked: Mutex<HashMap<Hash, Arc<Asks>>>,
@@ -54,7 +54,7 @@ pub struct Asks {
     names: BTreeSet<String>,
     /// Whether some `__has_include` is of a name only the preprocessor knows.
     any: bool,
-    /// The names in `#embed`. Some versions of clang do not list these files.
+    /// The names in `#embed`. Some compilers do not list these files.
     data: BTreeSet<String>,
     /// The files its inline assembly reads, and whether each is assembly too.
     embeds: BTreeSet<(String, bool)>,
@@ -117,8 +117,8 @@ impl Scanner<'_> {
             scan.said.truncate(scan.said.trim_end().len());
             asks.names.extend(asks.embeds.iter().map(|(name, _)| name.clone()));
             let (candidates, dirs) = self.candidates(&scan, &asks, &folders);
-            // A header added while clang ran may be among the candidates and yet not have been found. The last round's
-            // are from before this scan, so if they are the same, nothing that matters was added.
+            // A header added while the compiler ran may be among the candidates and yet not have been found. The last
+            // round's are from before this scan, so if they are the same, nothing that matters was added.
             if whole && (!self.files.forget_changed(&dirs, start) || before == Some(candidates)) {
                 break (scan, peak, asks, candidates);
             }
@@ -193,7 +193,7 @@ impl Scanner<'_> {
         let rule = answer.rules.into_iter().next().unwrap_or_default();
 
         let mut deps = Vec::new();
-        for path in parse_depfile(&listed) {
+        for path in self.toolchain.read_list(&listed) {
             if !self.add(&mut deps, &path, start)? {
                 return Ok(None);
             }
@@ -285,7 +285,7 @@ impl Scanner<'_> {
         Ok(true)
     }
 
-    /// Adds to `scan` the files that `#embed` reads and clang did not list. False if one changed.
+    /// Adds to `scan` the files that `#embed` reads and the compiler did not list. False if one changed.
     fn add_data(&self, scan: &mut Scan, mut data: BTreeSet<String>) -> Result<bool> {
         for (path, _) in &scan.deps {
             data.remove(&files::normal(path));
@@ -299,8 +299,8 @@ impl Scanner<'_> {
         Ok(true)
     }
 
-    /// The files that the assembler may mean by `name`: from the root, where clang runs, or in the include folders.
-    /// Which of several it takes depends on the flags' kinds, so all of them count.
+    /// The files that the assembler may mean by `name`: from the root, where the compiler runs, or in the include
+    /// folders. Which of several it takes depends on the flags' kinds, so all of them count.
     fn find(&self, name: &str, folders: &[String]) -> Vec<String> {
         let places = std::iter::once(name.to_string()).chain(folders.iter().map(|f| format!("{f}/{name}")));
         places.map(|p| files::normal(&p)).filter(|p| self.files.is_file(p)).collect()
@@ -330,7 +330,7 @@ impl Scanner<'_> {
         }
         let own = read.iter().map(|path| path.rsplit_once('/').map_or(".", |(dir, _)| dir).to_string());
         let mut dirs: BTreeSet<String> = folders.iter().map(|f| files::normal(f)).chain(own).collect();
-        // Clang's folders go by their number: a toolchain may be somewhere else in every checkout.
+        // The compiler's folders go by their number: a toolchain may be somewhere else in every checkout.
         let system = self.system.iter().filter(|d| !dirs.contains(*d)).cloned().collect::<Vec<_>>();
 
         let mut found: BTreeSet<String> = BTreeSet::new();

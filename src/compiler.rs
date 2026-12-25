@@ -9,6 +9,7 @@ use crate::files::{self, Files, Hash};
 use crate::manifest::{CompilerName, Profile, Workspace};
 use crate::process::{Cmd, Long, run};
 use crate::resolve::Language;
+use crate::scan::parse_depfile;
 use crate::toolchain::Toolchain;
 use crate::{Result, fail, layout};
 use std::collections::BTreeMap;
@@ -273,12 +274,21 @@ impl Toolchain {
 
     /// The arguments that count for a scan or a compile, if the build gives it `flags`.
     pub fn arguments(&self, language: Language, mut flags: Vec<String>) -> Vec<String> {
-        let own = match self.compiler {
-            Compiler::Clang => clang::language_flags(language),
-            Compiler::Gcc => gcc::language_flags(language),
+        let (first, last) = match self.compiler {
+            Compiler::Clang => (&[][..], clang::language_flags(language)),
+            Compiler::Gcc => (gcc::first_flags(language), gcc::language_flags(language)),
         };
-        flags.extend(own.iter().map(|flag| flag.to_string()));
+        flags.splice(0..0, first.iter().map(|flag| flag.to_string()));
+        flags.extend(last.iter().map(|flag| flag.to_string()));
         flags
+    }
+
+    /// The files that a scan or a compile says it read, from the contents of its list.
+    pub fn read_list(&self, list: &str) -> Vec<String> {
+        match self.compiler {
+            Compiler::Clang => parse_depfile(list),
+            Compiler::Gcc => gcc::read_list(list),
+        }
     }
 
     /// Scans `source`, given its `arguments`. The names of the files it leaves start with `aside`.
@@ -322,11 +332,12 @@ impl Toolchain {
         }
     }
 
-    /// What only the compiler can tell of a link with the flags of `what`, whose inputs do not matter.
-    pub fn about_link(&self, what: &Link, root: &Path) -> Result<AboutLink> {
+    /// What only the compiler can tell of a link with the flags of `what`, whose inputs do not matter. `scratch` is a
+    /// folder for unfinished files.
+    pub fn about_link(&self, what: &Link, root: &Path, scratch: &Path) -> Result<AboutLink> {
         match self.compiler {
             Compiler::Clang => Ok(AboutLink { linker: clang::LINKER.into(), hidden_files: vec![] }),
-            Compiler::Gcc => gcc::about_link(self, what, root),
+            Compiler::Gcc => gcc::about_link(self, what, root, scratch),
         }
     }
 
