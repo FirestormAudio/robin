@@ -2,7 +2,7 @@
 use crate::cache::{Cache, Kind};
 use crate::compiler::{Compiler, Opening};
 use crate::files::{Files, Hash};
-use crate::manifest::{CompilerName, Folder, Workspace};
+use crate::manifest::{Folder, Workspace};
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{expand, link};
 use crate::{Error, Result, fail};
@@ -40,11 +40,7 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
         make_link(&ws.root.join(link(name, other)), &find(folder)?)?;
     }
 
-    let compiler = match spec.compiler {
-        CompilerName::Clang => Compiler::Clang,
-        CompilerName::Gcc { .. } => Compiler::Gcc,
-    };
-    compiler.open(&Opening { ws, name, root: &root, files, cache })
+    Compiler::of(&spec.compiler).open(&Opening { ws, name, root: &root, files, cache })
 }
 
 /// The flags that a toolchain's part of the manifest gives every compile.

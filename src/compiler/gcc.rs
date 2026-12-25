@@ -2,6 +2,7 @@
 use super::{Compile, Compiler, Compiling, Link, LinkArguments, Linker, Linking, Opening, Scanning, gcm};
 use crate::cache::{Cache, Kind};
 use crate::files::{Files, Hash};
+use crate::manifest::Profile;
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{Language, link as link_to};
 use crate::scan::parse_depfile;
@@ -39,6 +40,18 @@ const MAPPER: &str = "CXX_MODULE_MAPPER";
 
 /// Keeps rules about modules out of the list of files. Only C++ knows the flag.
 const PLAIN_LIST: &str = "-Mno-modules";
+
+/// `system` is the one that Robin runs on.
+pub fn check_can_build(profile: &Profile, system: &str) -> Result<()> {
+    if system != "linux" {
+        fail!("`compiler` is GCC, which Robin builds with on Linux only");
+    }
+    let settings = [("lto", profile.lto.is_some()), ("sanitize_ignore", profile.sanitize_ignore.is_some())];
+    if let Some((setting, _)) = settings.iter().find(|(_, is_set)| *is_set) {
+        fail!("Robin has no `{setting}` with GCC");
+    }
+    Ok(())
+}
 
 pub fn open(what: &Opening) -> Result<Toolchain> {
     let Opening { ws, name, root, files, cache } = *what;
@@ -309,6 +322,15 @@ mod tests {
         }
         for old in ["16.0.1", "9.5.0", "4.9.4", "none"] {
             assert!(check_version(old).is_err(), "{old}");
+        }
+    }
+
+    #[test]
+    fn only_linux_will_do() {
+        let profile = toml::from_str("").unwrap();
+        check_can_build(&profile, "linux").unwrap();
+        for other in ["macos", "windows"] {
+            assert!(check_can_build(&profile, other).unwrap_err().to_string().contains("`compiler`"));
         }
     }
 

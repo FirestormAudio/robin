@@ -6,7 +6,7 @@
 //! arguments count, and the second makes the command, with the names of unfinished files in it.
 use crate::cache::Cache;
 use crate::files::{self, Files, Hash};
-use crate::manifest::Workspace;
+use crate::manifest::{CompilerName, Profile, Workspace};
 use crate::process::{Cmd, Long, run};
 use crate::resolve::Language;
 use crate::toolchain::Toolchain;
@@ -113,6 +113,21 @@ pub struct Linking {
 }
 
 impl Compiler {
+    pub fn of(name: &CompilerName) -> Compiler {
+        match name {
+            CompilerName::Clang => Compiler::Clang,
+            CompilerName::Gcc { .. } => Compiler::Gcc,
+        }
+    }
+
+    /// Fails if a build with this profile needs what the compiler cannot do, or cannot do on this system.
+    pub fn check_can_build(self, profile: &Profile) -> Result<()> {
+        match self {
+            Compiler::Clang => Ok(()),
+            Compiler::Gcc => gcc::check_can_build(profile, std::env::consts::OS),
+        }
+    }
+
     /// Finds the programs of a toolchain, what stands for their contents, and the flags for every compile.
     pub fn open(self, what: &Opening) -> Result<Toolchain> {
         match self {

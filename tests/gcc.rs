@@ -240,6 +240,22 @@ fn a_standard_header_after_an_import_gives_a_hint() {
 }
 
 #[test]
+fn a_build_that_needs_nothing_that_gcc_lacks_is_not_refused() {
+    if !gcc() {
+        return;
+    }
+    let s = Space::small();
+    let lto = "\n[profile.linked]\nlto = \"full\"\n[build.small]\nplatform = \"host\"\nprofile = \"linked\"\n";
+    s.put("robin.toml", &(s.read("robin.toml") + lto));
+    // Together with one that is refused, it does not start either.
+    let out = s.try_build(&["debug:text", "small:text", "-v"]);
+    let said = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("build `small`") && !said.contains(&common::shown_compiler()), "{said}");
+    s.build(&["debug:text"]);
+}
+
+#[test]
 fn programs_import_the_standard_library() {
     if !gcc() {
         return;
