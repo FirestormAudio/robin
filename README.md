@@ -2,7 +2,8 @@
 
 [![CI](https://github.com/FirestormAudio/robin-build/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FirestormAudio/robin-build/actions/workflows/ci.yml)
 
-ROBIN (Reusable Objectstore Build INfrastructure) is a build system for C++23 and C++26 modules, written in Rust and designed around Clang.
+ROBIN (Reusable Objectstore Build INfrastructure) is a build system for C++23 and C++26 modules, written in
+Rust and designed around Clang. It also works with GCC on Linux.
 
 - **Modules without setup.** Robin scans your sources to find what they import, including `import std`. You never list
   modules or their order.
@@ -14,7 +15,9 @@ ROBIN (Reusable Objectstore Build INfrastructure) is a build system for C++23 an
 
 ## Requirements
 
-- Clang 23.1 or newer, with `clang-scan-deps`, `llvm-ar` and `lld`
+- Clang 23.1 or newer, with `clang-scan-deps`, `llvm-ar` and `lld`, or, on Linux, GCC 16.1 or newer (tried with 16.2),
+  which a toolchain's [`compiler`](docs/manifest.md#gcc) names. The `g++-16` of Ubuntu 26.04 is 16.0.1, which is too
+  old. If GCC links with GNU `ld`, that has to be 2.35 or newer
 - Linux, macOS or Windows (on Windows, for cross-compiling only)
 - Rust 1.97 or newer, to build Robin itself
 
@@ -159,15 +162,26 @@ robin compdb debug greet/greet.cppm    # replace only the commands of these sour
 ```
 
 [clangd](https://clangd.llvm.org), [clice](https://github.com/clice-io/clice), clang-tidy and similar tools read this
-file. Robin also builds the modules that the commands need, so that `import` works, but links nothing. If some code does
-not compile, Robin says so, still writes the commands, and exits with 3.
+file. Robin links nothing for it. If it finds an error in some code, it says so, still writes the commands, and exits
+with 3.
 
-clangd and clang-tidy read the modules that Robin built. They have to be of the same version as the Clang of the build,
-and after you change a module's interface, run `robin compdb` again to see the change in the sources that import it.
+With Clang, Robin also builds the modules that the commands need, so that `import` works. clangd and clang-tidy read
+those. They have to be of the same version as the Clang of the build, and after you change a module's interface, run
+`robin compdb` again to see the change in the sources that import it.
 
 clice builds the modules itself, so neither applies to it. For its sake, a module that is imported with other flags than
 its own is in the file once for each set of flags. clangd takes the first, which is the module's own, and clang-tidy
 checks the module once for each.
+
+With GCC, Robin builds no modules here, since none of these tools can read GCC's. The commands of sources that use
+modules are for editors, and do not run as they are.
+
+- clice needs nothing more.
+- clangd needs the option `--experimental-modules-support`.
+- clang-tidy cannot check sources that import modules. `clice lint` runs the same checks, and can.
+
+The file then also lists the modules of the standard library that your sources need. After a change of flags or of the
+toolchain, run `robin compdb` without files. Otherwise old commands for those modules stay in the file.
 
 ### For scripts
 
@@ -217,6 +231,9 @@ reads them would have to.
 - On a Mac, a process that a test starts in a session of its own is stopped if the test times out, but not noticed if
   the test ends by itself.
 - Flags that read more flags from a file (`@file` and `--config`) are refused.
+- With `--coverage`, `-fprofile-arcs` or `-gsplit-dwarf`, objects are different each time they are compiled, and the
+  `.gcno` or `.dwo` files are not kept. Programs write their `.gcda` files into `.robin/tmp`.
+- With GCC, there is no `lto` and no `sanitize_ignore`, and [some other things](docs/manifest.md#gcc) are different.
 - Changing a generated header recompiles every source that has the header's folder on its include path.
 
 ## Development
@@ -229,7 +246,7 @@ The tests use the Clang in `/usr`. Set `ROBIN_TEST_LLVM` to use another. With `R
 small standard library that they use on Windows.
 
 With `ROBIN_TEST_COMPILER=gcc` they use the `g++` in `/usr`, and leave out what is only about Clang. Set
-`ROBIN_TEST_GCC` if it has another name, such as `g++-16`, and `ROBIN_TEST_GCC_ROOT` if it is in another folder.
+`ROBIN_TEST_GCC` if it has another name, and `ROBIN_TEST_GCC_ROOT` if it is in another folder.
 
 One test needs clice: `ROBIN_TEST_CLICE=/path/to/clice cargo test --test compdb -- --ignored`.
 

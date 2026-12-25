@@ -239,6 +239,8 @@ fn a_gcc_build_gets_commands_without_modules() {
         assert!(!text.contains(".gcm") && !text.contains("module-mapper"), "{entry:#}");
         // For Clang, which reads the commands in every editor, this is about modules made of headers.
         assert!(!has_arg(entry, "-fmodules"), "{entry:#}");
+        // clang-tidy fails for a flag that Clang does not know.
+        assert!(!has_arg(entry, "-fno-canonical-system-headers"), "{entry:#}");
     }
     // Those without modules still run as they are.
     for file in ["app/other.cpp", "prog/plain.c"] {
@@ -295,6 +297,31 @@ fn naming_a_file_of_a_gcc_build_keeps_the_standard_modules_of_the_others() {
     }
 }
 
+/// Only a program compiles `std` for itself. For a library alone, there is only what its sources import.
+#[test]
+fn the_standard_module_of_a_gcc_build_has_the_same_flags_whichever_file_is_named() {
+    let s = Space::small();
+    s.put("text/src/length.cpp", "module text;\nimport std;\nint length(const char* text) { return *text; }\n");
+    s.put("prog/main.cpp", "import std;\nint main() {}\n");
+    s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\n");
+    if !common::gcc() {
+        // Clang's tools read the module that Robin builds, so its database has no such entry, with a program or without.
+        assert_eq!(std_entries(&write(&s, &["debug"])), []);
+        std::fs::remove_dir_all(s.root.join("prog")).unwrap();
+        assert_eq!(std_entries(&write(&s, &["debug", "text/src/length.cpp"])), []);
+        assert_eq!(std_entries(&write(&s, &["debug"])), []);
+        return;
+    }
+    let own = |all: &[Value]| all.iter().find(|entry| name(entry).ends_with("/std.cc")).unwrap().clone();
+    let whole = own(&write(&s, &["debug"]));
+    assert!(has_arg(&whole, "-Werror"), "{whole:#}");
+    for file in ["text/src/length.cpp", "prog/main.cpp"] {
+        assert_eq!(own(&write(&s, &["debug", file])), whole, "{file}");
+    }
+    std::fs::remove_dir_all(s.root.join("prog")).unwrap();
+    assert_eq!(own(&write(&s, &["debug"])), whole);
+}
+
 /// Runs `clangd --check` on a source, with the modules it makes itself. Returns whether all is well, and what it said.
 fn clangd(s: &Space, file: &str) -> (bool, String) {
     let mut command = Command::new("clangd");
@@ -326,8 +353,11 @@ fn clangd_follows_imports_of_a_gcc_build() {
     let s = Space::small();
     // Clang makes modules of the headers in the C library if it is told `-fmodules`, and cannot with this one.
     s.edit("text/src/words.cppm", "module;\n", "module;\n#include <cinttypes>\n");
+    // A program's `std` has the build's `-Werror`, and Clang warns of that name.
+    s.put("prog/main.cpp", "import std;\nint main() { std::println(\"{}\", 1); }\n");
+    s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\n");
     write(&s, &["debug"]);
-    for file in ["app/app.cpp", "text/src/text.cppm"] {
+    for file in ["app/app.cpp", "text/src/text.cppm", "prog/main.cpp"] {
         let (good, said) = clangd(&s, file);
         assert!(good && said.contains("0 errors"), "{said}");
     }

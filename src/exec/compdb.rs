@@ -160,14 +160,22 @@ impl Runner<'_> {
             })
         });
 
-        // In a build without programs nothing compiles `std` for itself, but an importer may have the same flags.
-        let std_context = graph::context(plan.toolchain.id, &flags::context_flags(&plan.resolved.std_flags));
+        // Without a program nothing compiles `std` for itself, but an importer may have the same flags, as far as they
+        // matter to it. It then gets all of the build's, so that its command does not depend on what else is listed.
+        let std_flags = flags::context_flags(&plan.resolved.std_flags);
+        let std_context = graph::context(plan.toolchain.id, &std_flags);
         let mut placed: HashSet<Hash> = HashSet::new();
         let mut entries = Vec::new();
         for i in listed {
             let node = &nodes[i];
+            let is_std = is_std(node);
+            let is_own = node.action != Action::Bmi || is_std && node.context == std_context;
+            let flags: Vec<&String> = match is_own && node.action == Action::Bmi {
+                true => plan.resolved.std_flags.iter().chain(&node.flags[std_flags.len()..]).collect(),
+                false => node.flags.iter().collect(),
+            };
             let args =
-                self.arguments(&plan.toolchain, &plan.common, node.language, &node.subject, node.flags.iter())?;
+                self.arguments(&plan.toolchain, &plan.common, node.language, &node.subject, flags.into_iter())?;
             let modules: BTreeMap<String, Hash> = inputs(i).into_iter().flat_map(|made| made.modules).collect();
             for bmi in modules.values() {
                 if placed.insert(*bmi) {
@@ -175,8 +183,6 @@ impl Runner<'_> {
                 }
             }
             let folder = format!("{}/{}/{}", layout::COMPDB, plan.build, node.library);
-            let is_std = is_std(node);
-            let is_own = node.action != Action::Bmi || is_std && node.context == std_context;
             let output = match is_own {
                 true => format!("{folder}/{}.o", member(&node.subject)),
                 false => format!("{folder}/{}.{:.8}.o", member(&node.subject), node.context.to_string()),
