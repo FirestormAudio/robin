@@ -1,14 +1,14 @@
 //! GCC, which scans by itself. `g++` is only a driver: it starts the programs that do the work.
 use super::{Compile, Compiler, Compiling, Link, LinkArguments, Linker, Linking, Opening, Scanning, gcm};
-use crate::cache::{Cache, Kind};
 use crate::files::{Files, Hash};
-use crate::process::{Cmd, Long, run};
+use crate::flags::TAKES_VALUE;
+use crate::process::{Cmd, Done, Long, run};
 use crate::resolve::{Language, link as link_to};
 use crate::scan::parse_depfile;
-use crate::toolchain::{Toolchain, by_link, chosen_flags, linked_program, text};
+use crate::toolchain::{Toolchain, by_link, chosen_flags, libraries, linked_program, text};
 use crate::{Error, Result, fail};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The oldest GCC Robin supports.
 const OLDEST: (u32, u32) = (16, 1);
@@ -20,7 +20,7 @@ pub const BMI: &str = "gcm";
 pub const LINKER: &str = "ld";
 
 /// How the driver is asked for the programs that do its work, and whether there is no toolchain without them. The
-/// shared libraries that they load do not count.
+/// shared libraries that the compilers load, such as GMP, do not count.
 const PARTS: [(&str, bool); 8] = [
     ("-print-prog-name=cc1plus", true),
     ("-print-prog-name=as", true),
@@ -32,6 +32,9 @@ const PARTS: [(&str, bool); 8] = [
     ("-print-prog-name=lto-wrapper", false),
     ("-print-file-name=liblto_plugin.so", false),
 ];
+
+/// Those of them that come with GNU binutils, which have shared libraries of their own.
+const BINUTILS: [&str; 2] = ["-print-prog-name=as", "-print-prog-name=ar"];
 
 /// The variable that names the file which says where modules are. As a flag, that would be written into every object
 /// with `-g`, and the file has another name in every run.
@@ -65,45 +68,46 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
 
     let linked = linked_program(name, root, compiler.program())?;
     let as_named: &[&str] = if linked.is_some() { &["-no-canonical-prefixes"] } else { &[] };
-    let ask = |question: &[&str]| -> Result<String> {
-        let args = as_named.iter().chain(question).map(|arg| arg.to_string()).collect();
+    // A `-B` among them says where to look for programs.
+    let chosen = chosen_flags(ws, name, cache)?;
+    // Asked in every build: the answers can change when the driver does not, such as when a program is put where it
+    // looks first. Side by side, the questions take some 10 ms.
+    let ask = |question: &str| -> Result<Done> {
+        let args = as_named.iter().map(|flag| flag.to_string()).chain(chosen.iter().cloned());
+        let args = args.chain([question.to_string()]).collect();
         let cmd = Cmd { program: driver.clone(), args, cwd: ws.root.clone(), env: env.clone(), long: Long::Direct };
-        let done = run(&cmd, &ws.root)?;
-        if !done.ok {
-            let said = String::from_utf8_lossy(&done.stderr);
-            fail!("{} {} failed: {said}", driver.display(), question.join(" "));
-        }
-        Ok(String::from_utf8_lossy(&done.stdout).trim().to_string())
+        answer(&cmd, &ws.root)
     };
-    // Each answer costs a process, and they only change with the driver.
-    let driver_id = files.hash(text(&driver)?)?.to_string();
-    let key = Hash::of(&[b"gcc 1", driver_id.as_bytes(), text(&driver)?.as_bytes()]);
-    // Only a name means the program of that name on PATH.
-    let place = |answer: &String| if answer.contains('/') { PathBuf::from(answer) } else { bin.join(answer) };
-    let known = cache.get::<(String, Vec<String>)>(Kind::Actions, key);
-    // One that was missing may have been installed since.
-    let known = known.filter(|(_, parts)| parts.iter().all(|part| place(part).is_file()));
-    let (version, parts) = match known {
-        Some(known) => known,
-        None => {
-            // The second is for those too old to know the first.
-            let version = ask(&["-dumpfullversion", "-dumpversion"])?;
-            check_version(&version).map_err(|e| Error(format!("{} is {e}", driver.display())))?;
-            let parts = PARTS.iter().map(|(question, _)| ask(&[question])).collect::<Result<_>>()?;
-            cache.put(Kind::Actions, key, &(&version, &parts))?;
-            (version, parts)
-        }
-    };
-    check_version(&version).map_err(|e| Error(format!("{} is {e}", driver.display())))?;
+    let (about, parts) = std::thread::scope(|scope| {
+        let ask = &ask;
+        let parts = PARTS.map(|(question, _)| scope.spawn(move || ask(question)));
+        (ask("-v"), parts.map(|part| part.join().expect("asking does not panic")))
+    });
+    let about = about?;
+    let about = String::from_utf8_lossy(&about.stderr);
+    check_version(&about).map_err(|e| Error(format!("{} is {e}", driver.display())))?;
 
-    let mut id = vec!["gcc".to_string(), driver_id, files.hash(text(&ar)?)?.to_string()];
-    for ((question, is_needed), part) in PARTS.iter().zip(&parts) {
-        let part = place(part);
+    let hash = |path: &Path| -> Result<String> { Ok(files.hash(text(path)?)?.to_string()) };
+    let mut id = vec!["gcc".to_string(), hash(&driver)?, hash(&ar)?];
+    let mut binutils = Vec::new();
+    for ((question, is_needed), part) in PARTS.iter().zip(parts) {
+        let part = String::from_utf8_lossy(&part?.stdout).trim().to_string();
+        // Only a name means the program of that name on PATH. The others can be relative, by a relative `-B`.
+        let part = if part.contains('/') { ws.root.join(part) } else { bin.join(part) };
         if part.is_file() {
-            id.extend([question.to_string(), files.hash(text(&part)?)?.to_string()]);
+            id.extend([question.to_string(), hash(&part)?]);
+            if BINUTILS.contains(question) {
+                binutils.push(part);
+            }
         } else if *is_needed {
             fail!("there is no {}, which {} starts", part.display(), driver.display());
         }
+    }
+    for library in libraries(&["libbfd", "libopcodes"], &[root.join("lib"), root.join("lib64")], &binutils) {
+        id.push(hash(&library)?);
+    }
+    for specs in read_specs(&about) {
+        id.extend(["specs".to_string(), hash(&ws.root.join(specs))?]);
     }
     let id = Hash::of(&id.iter().map(|part| part.as_bytes()).collect::<Vec<_>>());
 
@@ -111,12 +115,17 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
     base_flags.push("-ffile-prefix-map=/proc/self/cwd=.".into());
     // It would otherwise resolve the paths of the standard library's headers, if that makes them shorter.
     base_flags.push("-fno-canonical-system-headers".into());
-    base_flags.extend(chosen_flags(ws, name, cache)?);
+    base_flags.extend(chosen);
     let cxx = linked.unwrap_or(driver);
     Ok(Toolchain { name: name.into(), compiler: Compiler::Gcc, id, scanner: cxx.clone(), cxx, ar, base_flags, env })
 }
 
-fn check_version(version: &str) -> Result<()> {
+/// `about` is what the driver says of itself.
+fn check_version(about: &str) -> Result<()> {
+    let version = about.lines().find_map(|line| line.strip_prefix("gcc version ")?.split(' ').next());
+    let Some(version) = version else {
+        fail!("no GCC:\n{}", about.trim_end());
+    };
     let mut numbers = version.split('.').map(|number| number.parse::<u32>().unwrap_or(0));
     if (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) < OLDEST {
         fail!("GCC {version}; Robin needs GCC {}.{} or newer", OLDEST.0, OLDEST.1);
@@ -124,35 +133,83 @@ fn check_version(version: &str) -> Result<()> {
     Ok(())
 }
 
+/// The specs files that the driver says it reads, those that others include among them.
+fn read_specs(about: &str) -> impl Iterator<Item = &str> {
+    about.lines().filter_map(|line| line.strip_prefix("Reading specs from "))
+}
+
+/// The flags in `args` that name specs files, beyond the toolchain's own, whose files count for it.
+pub fn specs_flags(toolchain: &Toolchain, args: &[String]) -> Vec<String> {
+    let find = |args: &[String]| -> Vec<String> {
+        let mut found = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            if arg.starts_with("-specs=") || arg.starts_with("--specs=") {
+                found.push(arg.clone());
+            } else if arg == "-specs" || arg == "--specs" {
+                found.push(arg.clone());
+                found.extend(args.next().cloned());
+            } else if TAKES_VALUE.contains(&arg.as_str()) {
+                args.next();
+            }
+        }
+        found
+    };
+    let found = find(args);
+    // GCC cannot read every file twice.
+    found.strip_prefix(find(&toolchain.base_flags).as_slice()).map(<[String]>::to_vec).unwrap_or(found)
+}
+
+/// The files that it reads for `specs_flags`. It finds them in folders of its own, so only it can tell.
+pub fn specs_files(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<Vec<String>> {
+    let question = [&toolchain.base_flags[..], flags, &["-v".to_string()]].concat();
+    let done = answer(&command(toolchain, question, root), root)?;
+    Ok(read_specs(&String::from_utf8_lossy(&done.stderr)).map(String::from).collect())
+}
+
+/// Refuses a flag that says where GCC's programs are, since those have to be known before anything else is.
+pub fn refuse_flags(flags: &[String]) -> Result<()> {
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        if flag.starts_with("-B") || flag == "--prefix" || flag.starts_with("--prefix=") {
+            fail!("the flag `{flag}` can give GCC other programs; put it in the toolchain's `flags`");
+        }
+        if TAKES_VALUE.contains(&flag.as_str()) {
+            flags.next();
+        }
+    }
+    Ok(())
+}
+
 /// Asks GCC for the manifest of its library, which can be another one for each processor.
-pub fn std_manifest(toolchain: &Toolchain, platform_flags: &[String], root: &Path, cache: &Cache) -> Result<String> {
+pub fn std_manifest(toolchain: &Toolchain, platform_flags: &[String], root: &Path) -> Result<String> {
     const NAME: &str = "libstdc++.modules.json";
     let mut args = toolchain.base_flags.clone();
     args.extend(platform_flags.iter().cloned());
     args.push(format!("-print-file-name={NAME}"));
-    let (id, cxx) = (toolchain.id.to_string(), toolchain.cxx.display().to_string());
-    let mut parts = vec![b"std manifest".as_slice(), id.as_bytes(), cxx.as_bytes()];
-    parts.extend(args.iter().map(|a| a.as_bytes()));
-    let key = Hash::of(&parts);
-    if let Some(known) = cache.get::<String>(Kind::Actions, key)
-        && root.join(&known).is_file()
-    {
-        return Ok(known);
-    }
-    let said = ask(toolchain, args, root)?;
+    let found = ask(toolchain, args, root)?;
     // Only its name means that there is none.
-    if !said.contains('/') || !root.join(&said).is_file() {
+    if !found.contains('/') || !root.join(&found).is_file() {
         fail!("toolchain `{}`: GCC finds no {NAME}; name one with std.manifest", toolchain.name);
     }
-    let found = by_link(&toolchain.name, &root.join(said), root)?;
-    cache.put(Kind::Actions, key, &found)?;
-    Ok(found)
+    by_link(&toolchain.name, &root.join(found), root)
 }
 
 /// What the driver answers to the last of `args`.
 fn ask(toolchain: &Toolchain, args: Vec<String>, root: &Path) -> Result<String> {
-    let cmd = command(toolchain, args, root);
-    Ok(String::from_utf8_lossy(&run(&cmd, root)?.stdout).trim().to_string())
+    let done = answer(&command(toolchain, args, root), root)
+        .map_err(|e| Error(format!("toolchain `{}`: {e}", toolchain.name)))?;
+    Ok(String::from_utf8_lossy(&done.stdout).trim().to_string())
+}
+
+/// Runs `cmd`, whose last argument is a question for the driver.
+fn answer(cmd: &Cmd, root: &Path) -> Result<Done> {
+    let done = run(cmd, root)?;
+    if !done.ok {
+        let (driver, question) = (cmd.program.display(), cmd.args.last().map_or("", String::as_str));
+        fail!("{driver} {question} failed:\n{}", String::from_utf8_lossy(&done.stderr).trim_end());
+    }
+    Ok(done)
 }
 
 fn command(toolchain: &Toolchain, args: Vec<String>, root: &Path) -> Cmd {
@@ -304,11 +361,24 @@ mod tests {
 
     #[test]
     fn versions_are_compared_by_their_numbers() {
-        for good in ["16.1.0", "16.2.1", "17.0.1", "100.1.0"] {
-            check_version(good).unwrap();
+        let check = |version: &str| check_version(&format!("Target: x\ngcc version {version} (GCC) \n"));
+        for good in ["16.1.0", "16.2.1 20261122", "17.0.1", "100.1.0"] {
+            check(good).unwrap();
         }
         for old in ["16.0.1", "9.5.0", "4.9.4", "none"] {
-            assert!(check_version(old).is_err(), "{old}");
+            assert!(check(old).is_err(), "{old}");
+        }
+        assert!(check_version("clang version 23.1.7\n").is_err());
+    }
+
+    #[test]
+    fn only_flags_of_gcc_itself_name_folders_of_programs() {
+        let refuse = |flags: &[&str]| refuse_flags(&flags.iter().map(|flag| flag.to_string()).collect::<Vec<_>>());
+        for flags in [&["-Bown"][..], &["-B", "own"], &["--prefix=own"], &["-Xlinker", "x", "--prefix", "own"]] {
+            assert!(refuse(flags).is_err(), "{flags:?}");
+        }
+        for flags in [&["-Xlinker", "-Bstatic"][..], &["-Wl,-Bstatic"], &["-b", "-fno-PIC"]] {
+            refuse(flags).unwrap();
         }
     }
 

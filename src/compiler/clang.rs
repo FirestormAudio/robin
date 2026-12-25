@@ -5,9 +5,9 @@ use crate::files::{self, Files, Hash, plain};
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{Language, link as toolchain_link};
 use crate::scan::parse_depfile;
-use crate::toolchain::{Toolchain, by_link, chosen_flags, linked_program, real, text, xcrun};
+use crate::toolchain::{Toolchain, by_link, chosen_flags, libraries, linked_program, text, xcrun};
 use crate::{Error, Result, fail};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The oldest clang Robin supports.
 const OLDEST: (u32, u32) = (23, 1);
@@ -17,6 +17,9 @@ pub const BMI: &str = "pcm";
 
 /// A Mac's own linker is the one that knows its systems best.
 pub const LINKER: &str = if cfg!(target_os = "macos") { "ld" } else { "ld.lld" };
+
+/// What the names of LLVM's own libraries start with.
+const LIBRARIES: [&str; 3] = ["libLLVM", "libclang-cpp", "liblld"];
 
 /// What makes clang take any file for a module's interface.
 const MODULE: [&str; 2] = ["-x", "c++-module"];
@@ -32,7 +35,7 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
     }
 
     let mut parts = vec![clang.clone(), scan_deps.clone(), ar.clone()];
-    parts.extend(libraries(&[root.join("lib"), root.join("lib64")], &parts));
+    parts.extend(libraries(&LIBRARIES, &[root.join("lib"), root.join("lib64")], &parts));
     let mut id = Vec::new();
     for part in &parts {
         id.push(files.hash(text(part)?)?.to_string());
@@ -97,36 +100,6 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
         base_flags,
         env: Default::default(),
     })
-}
-
-/// The LLVM libraries in `folders` that `programs` load. A distribution's clang is a small program around shared
-/// libraries, so those are part of what it is; but it can have several versions installed side by side.
-fn libraries(folders: &[PathBuf], programs: &[PathBuf]) -> Vec<PathBuf> {
-    let is_library = |n: &str| {
-        ["libLLVM", "libclang-cpp", "liblld"].iter().any(|l| n.starts_with(l))
-            && (n.contains(".so") || n.ends_with(".dylib"))
-    };
-    let mut all: Vec<(String, PathBuf)> = Vec::new();
-    for entry in folders.iter().flat_map(std::fs::read_dir).flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_library(&name) && entry.path().is_file() {
-            all.push((name, entry.path()));
-        }
-    }
-    // A program names each library it loads. A large one has most of LLVM inside, and is not worth searching.
-    let small = |p: &&PathBuf| std::fs::metadata(p).is_ok_and(|m| m.len() < 10 << 20);
-    let texts: Vec<Vec<u8>> = programs.iter().filter(small).filter_map(|p| std::fs::read(p).ok()).collect();
-    let named = |name: &str| {
-        let wanted = format!("{name}\0").into_bytes();
-        texts.iter().any(|t| t.windows(wanted.len()).any(|w| w == wanted))
-    };
-    let loaded: Vec<_> = all.iter().filter(|(name, _)| named(name)).cloned().collect();
-    // If none is named, it is unclear which matter, so all do.
-    let used = if loaded.is_empty() { all } else { loaded };
-    let mut found: Vec<PathBuf> = used.into_iter().filter_map(|(_, path)| real(&path).ok()).collect();
-    found.sort();
-    found.dedup();
-    found
 }
 
 fn check_version(text: &str) -> Result<()> {
@@ -250,7 +223,7 @@ pub fn linker(toolchain: &Toolchain, name: &str, root: &Path, files: &Files, cac
     }
     let mut parts = vec![program];
     let home = root.join(home);
-    parts.extend(libraries(&[home.join("lib"), home.join("lib64")], &parts));
+    parts.extend(libraries(&LIBRARIES, &[home.join("lib"), home.join("lib64")], &parts));
     let mut id = Vec::new();
     for part in &parts {
         id.push(files.hash(text(part)?)?.to_string());
@@ -334,27 +307,5 @@ mod tests {
     fn reads_dependency_info() {
         let text = b"\x00ld-1200\0\x10/usr/lib/a.dylib\0\x11/none/b.dylib\0\x10m.o\0\x40out\0";
         assert_eq!(parse_dependency_info(text), ["/usr/lib/a.dylib", "m.o"]);
-    }
-
-    #[test]
-    fn only_the_libraries_a_program_loads_count() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        for name in ["libLLVM.so.22.1", "libLLVM.so.23.1", "libLLVM.so.23.10", "libclang-cpp.so.23.1", "libz.so"] {
-            std::fs::write(at(name), name).unwrap();
-        }
-        std::fs::write(at("clang"), "\x7fELF\0libclang-cpp.so.23.1\0libLLVM.so.23.1\0libz.so\0").unwrap();
-        std::fs::write(at("static"), "\x7fELF\0").unwrap();
-        let names = |program: &str| -> Vec<String> {
-            let found = libraries(&[dir.path().join("lib"), dir.path().into()], &[at(program)]);
-            found.iter().map(|p| p.file_name().unwrap().to_str().unwrap().into()).collect()
-        };
-        assert_eq!(names("clang"), ["libLLVM.so.23.1", "libclang-cpp.so.23.1"]);
-        assert_eq!(names("static").len(), 4, "in doubt, all count");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("libLLVM.so.22.1", at("libLLVM-22.so")).unwrap();
-            assert_eq!(names("static").len(), 4, "a link is not another library");
-        }
     }
 }

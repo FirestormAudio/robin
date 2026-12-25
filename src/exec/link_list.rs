@@ -72,7 +72,7 @@ impl Runner<'_> {
         let parts: Vec<_> = std::iter::once(target).chain(plan.resolved.linked(name)).collect();
         let link_flags = plan.link_flags(name);
         let mut files = Vec::new();
-        for path in self.flag_files(&link_flags) {
+        for path in self.flag_files(&plan.toolchain, &link_flags)? {
             let hash = self.files.hash(&path)?.to_string();
             files.push(Named { path, hash });
         }
@@ -101,7 +101,7 @@ impl Runner<'_> {
         about.add("the path of the compiler", &list.compiler);
         about.add("the options", serde_json::json!(list.options));
         self.add_inputs(&mut about, plan, node, inputs);
-        for path in self.flag_files(&list.link_flags) {
+        for path in self.flag_files(&plan.toolchain, &list.link_flags)? {
             about.file(&path, self.files.hash(&path)?);
         }
         let key = Hash::of(&[b"list", path.as_bytes(), &text]);

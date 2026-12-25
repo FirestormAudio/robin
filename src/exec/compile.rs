@@ -27,7 +27,7 @@ impl Runner<'_> {
             key.add(path);
             key.add(hash);
         }
-        let key = self.with_flag_files(key.finish(), &args)?;
+        let key = self.with_flag_files(&plan.toolchain, key.finish(), &args)?;
         let what = format!("{kind} {}", node.subject);
         let known = || {
             let known = self.cache.get::<Compiled>(Kind::Actions, key);
@@ -40,7 +40,7 @@ impl Runner<'_> {
             parts.add("the toolchain", plan.toolchain.id);
             modules.iter().for_each(|(name, bmi)| parts.add(format!("module {name}"), bmi));
             scan.deps.iter().for_each(|(path, hash)| parts.file(path, *hash));
-            for path in self.flag_files(&args) {
+            for path in self.flag_files(&plan.toolchain, &args)? {
                 parts.file(&path, self.files.hash(&path)?);
             }
             self.begin(&id, &parts);
@@ -87,7 +87,7 @@ impl Runner<'_> {
         };
         let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
         let compiling = toolchain.compile(&what, &aside, root)?;
-        let flag_files = self.flag_files(&compiling.cmd.args);
+        let flag_files = self.flag_files(toolchain, &compiling.cmd.args)?;
         let (done, said) =
             self.run(&compiling.cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
         self.check_reads(toolchain, &node.subject, &compiling, scan)?;

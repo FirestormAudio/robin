@@ -184,7 +184,31 @@ impl Toolchain {
     pub fn std_manifest(&self, platform_flags: &[String], root: &Path, cache: &Cache) -> Result<String> {
         match self.compiler {
             Compiler::Clang => clang::std_manifest(self, platform_flags, root, cache),
-            Compiler::Gcc => gcc::std_manifest(self, platform_flags, root, cache),
+            Compiler::Gcc => gcc::std_manifest(self, platform_flags, root),
+        }
+    }
+
+    /// Fails if `flags`, which are not the toolchain's own, have one that only those can have.
+    pub fn refuse_flags(&self, flags: &[String]) -> Result<()> {
+        match self.compiler {
+            Compiler::Clang => Ok(()),
+            Compiler::Gcc => gcc::refuse_flags(flags),
+        }
+    }
+
+    /// The flags in `args` that name files which only the compiler can find.
+    pub fn flags_of_hidden_files(&self, args: &[String]) -> Vec<String> {
+        match self.compiler {
+            Compiler::Clang => vec![],
+            Compiler::Gcc => gcc::specs_flags(self, args),
+        }
+    }
+
+    /// The files that those `flags` have it read.
+    pub fn hidden_files(&self, flags: &[String], root: &Path) -> Result<Vec<String>> {
+        match self.compiler {
+            Compiler::Clang => Ok(vec![]),
+            Compiler::Gcc => gcc::specs_files(self, flags, root),
         }
     }
 
