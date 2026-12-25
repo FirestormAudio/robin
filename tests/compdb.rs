@@ -45,6 +45,17 @@ fn entry<'v>(all: &'v [Value], file: &str) -> &'v Value {
     all.iter().find(|e| name(e) == file).unwrap_or_else(|| panic!("no {file} in {:?}", sources(all)))
 }
 
+/// The entries for the standard library's modules in a GCC build, as the file's name and whether it has `-fno-rtti`.
+fn std_entries(all: &[Value]) -> Vec<(&str, bool)> {
+    let file = |entry: &'_ Value| name(entry).rsplit('/').next().is_some_and(|f| f.starts_with("std."));
+    let listed = all.iter().filter(|entry| file(entry));
+    listed.map(|entry| (name(entry).rsplit('/').next().unwrap(), has_arg(entry, "-fno-rtti"))).collect()
+}
+
+fn has_arg(entry: &Value, arg: &str) -> bool {
+    entry["arguments"].as_array().unwrap().iter().any(|a| a == arg)
+}
+
 fn bmis(s: &Space) -> usize {
     files(&s.root.join(".robin/bmi")).len()
 }
@@ -96,7 +107,7 @@ fn every_command_runs_as_written() {
 fn a_module_has_an_entry_for_each_way_it_is_built() {
     let s = Space::small();
     let of = |all: &[Value], file: &str| -> Vec<Value> { all.iter().filter(|e| name(e) == file).cloned().collect() };
-    let without_rtti = |e: &Value| e["arguments"].as_array().unwrap().iter().any(|a| a == "-fno-rtti");
+    let without_rtti = |e: &Value| has_arg(e, "-fno-rtti");
     let all = write(&s, &["debug"]);
     for file in ["text/src/text.cppm", "text/src/words.cppm"] {
         let both = of(&all, file);
@@ -203,6 +214,127 @@ fn a_broken_module_does_not_stop_the_rest() {
     // It gets the modules that there are.
     let app = entry(&all, "app/app.cpp").to_string();
     assert!(app.contains("-fmodule-file=std=") && !app.contains("-fmodule-file=text="), "{app}");
+}
+
+/// Editors make GCC's modules themselves, so Robin does not, and what is wrong in one is theirs to say.
+#[test]
+fn a_gcc_build_gets_commands_without_modules() {
+    if !common::gcc() {
+        return;
+    }
+    let s = Space::small();
+    s.put("prog/main.cpp", "import std;\nint main() {}\n");
+    s.put("prog/plain.c", "int plain(void) { return sizeof 'a' == sizeof(int); }\n");
+    s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\", \"plain.c\"]\ndeps = [\"text\"]\n");
+    s.edit("robin.toml", "flags = [\"-std=c++23\", ", "cxx_flags = [\"-std=c++23\"]\nflags = [");
+    s.edit("text/src/text.cppm", "export int length", "export itn length");
+    let all = write(&s, &["debug"]);
+    let mut expected = ALL.to_vec();
+    expected.extend(["prog/main.cpp", "prog/plain.c"]);
+    expected.sort();
+    assert_eq!(sources(&all), expected);
+    assert_eq!(bmis(&s), 0);
+    for entry in &all {
+        let text = entry.to_string();
+        assert!(!text.contains(".gcm") && !text.contains("module-mapper"), "{entry:#}");
+        // For Clang, which reads the commands in every editor, this is about modules made of headers.
+        assert!(!has_arg(entry, "-fmodules"), "{entry:#}");
+    }
+    // Those without modules still run as they are.
+    for file in ["app/other.cpp", "prog/plain.c"] {
+        let out = run(entry(&all, file));
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(s.root.join(entry(&all, file)["output"].as_str().unwrap()).is_file());
+    }
+}
+
+#[test]
+fn a_gcc_build_lists_the_standard_modules_it_needs() {
+    if !common::gcc() {
+        return;
+    }
+    let s = Space::small();
+    // Only `app` imports it, without RTTI.
+    assert_eq!(std_entries(&write(&s, &["debug"])), [("std.cc", true)]);
+    // By way of another module, and of `std.compat`, which imports `std`. The flags it has in a program come first.
+    s.edit("text/src/text.cppm", "export import :words;", "export import :words;\nimport std.compat;");
+    let all = write(&s, &["debug"]);
+    let mut listed = std_entries(&all);
+    let first = |file: &str| std_entries(&all).into_iter().find(|(name, _)| *name == file);
+    assert_eq!((first("std.cc"), first("std.compat.cc")), (Some(("std.cc", false)), Some(("std.compat.cc", false))));
+    listed.sort();
+    assert_eq!(listed, [("std.cc", false), ("std.cc", true), ("std.compat.cc", false), ("std.compat.cc", true)]);
+    let outputs: std::collections::BTreeSet<&str> = all.iter().map(|e| e["output"].as_str().unwrap()).collect();
+    assert_eq!(outputs.len(), all.len(), "each has an output of its own");
+    // The same if a program links it.
+    s.put("prog/main.cpp", "import std;\nint main() {}\n");
+    s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\n");
+    let all = write(&s, &["debug"]);
+    let mut again = std_entries(&all);
+    again.sort();
+    assert_eq!(again, listed);
+    // Nobody needs it.
+    let s = Space::small();
+    s.put("app/app.cpp", "import text;\n");
+    assert_eq!(std_entries(&write(&s, &["debug"])), []);
+}
+
+#[test]
+fn naming_a_file_of_a_gcc_build_keeps_the_standard_modules_of_the_others() {
+    if !common::gcc() {
+        return;
+    }
+    let s = Space::small();
+    s.put("text/src/length.cpp", "module text;\nimport std;\nint length(const char* text) { return *text; }\n");
+    assert_eq!(std_entries(&write(&s, &["debug", "app/other.cpp"])), []);
+    assert_eq!(std_entries(&write(&s, &["debug", "app/app.cpp"])), [("std.cc", true)]);
+    // clangd takes the first, whichever was named first.
+    let both = [("std.cc", false), ("std.cc", true)];
+    for file in ["text/src/length.cpp", "app/app.cpp", "app/other.cpp", "text/src/length.cpp"] {
+        assert_eq!(std_entries(&write(&s, &["debug", file])), both, "{file}");
+    }
+}
+
+/// Runs `clangd --check` on a source, with the modules it makes itself. Returns whether all is well, and what it said.
+fn clangd(s: &Space, file: &str) -> (bool, String) {
+    let mut command = Command::new("clangd");
+    command.arg(format!("--check={}", s.root.join(file).display()));
+    command.arg("--experimental-modules-support").arg(format!("--compile-commands-dir={}", s.root.display()));
+    // It keeps files there.
+    command.env("HOME", s.dir.path()).env("XDG_CACHE_HOME", s.dir.path().join("clangd")).current_dir(&s.root);
+    let out = command.output().unwrap();
+    (out.status.success(), stderr(&out))
+}
+
+/// Whether there is a clangd as new as the Clang that Robin needs. Older ones cannot read GCC's library.
+fn has_clangd() -> bool {
+    let Ok(out) = Command::new("clangd").arg("--version").output() else { return false };
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let version = said.split("version ").nth(1).and_then(|rest| rest.split('.').next()?.parse::<u32>().ok());
+    version.is_some_and(|version| version >= 23)
+}
+
+#[test]
+fn clangd_follows_imports_of_a_gcc_build() {
+    if !common::gcc() {
+        return;
+    }
+    if !has_clangd() {
+        println!("skipped: there is no clangd 23 or newer");
+        return;
+    }
+    let s = Space::small();
+    // Clang makes modules of the headers in the C library if it is told `-fmodules`, and cannot with this one.
+    s.edit("text/src/words.cppm", "module;\n", "module;\n#include <cinttypes>\n");
+    write(&s, &["debug"]);
+    for file in ["app/app.cpp", "text/src/text.cppm"] {
+        let (good, said) = clangd(&s, file);
+        assert!(good && said.contains("0 errors"), "{said}");
+    }
+    // It would find nothing either if it had looked at nothing.
+    s.edit("app/app.cpp", "loud);", "loud).nope;");
+    let (good, said) = clangd(&s, "app/app.cpp");
+    assert!(!good && said.contains("no member named 'nope'"), "{said}");
 }
 
 #[test]

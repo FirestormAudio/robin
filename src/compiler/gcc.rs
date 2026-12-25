@@ -290,10 +290,16 @@ pub fn read_link_list(list: &[u8]) -> Vec<String> {
     parse_depfile(&String::from_utf8_lossy(list))
 }
 
-/// Without a map of modules: no editor reads GCC's BMIs, and those that build modules find them by their sources.
+/// Without a map of modules: no editor reads GCC's BMIs, and those that build modules find them by their sources. They
+/// do that with Clang, so the flags are such that it can.
 pub fn database_entry(toolchain: &Toolchain, what: &Compile, output: &str) -> Vec<String> {
     let mut args = vec![toolchain.cxx.display().to_string()];
-    args.extend(what.args.iter().cloned());
+    // To Clang, this flag asks for modules made of headers, which fails for the C library's. It needs none for others.
+    args.extend(what.args.iter().filter(|arg| *arg != "-fmodules").cloned());
+    if what.provides.is_some_and(|module| module == "std" || module.starts_with("std.")) {
+        // With `-Werror`, clangd would give up on the module. GCC does not mind a `-Wno-` that it does not know.
+        args.extend(Compiler::Clang.std_flags().iter().map(|flag| flag.to_string()));
+    }
     args.extend(["-c", what.source, "-o", output].map(String::from));
     args
 }

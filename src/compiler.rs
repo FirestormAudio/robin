@@ -141,6 +141,15 @@ impl Compiler {
         }
     }
 
+    /// Whether editors read the BMIs that a build makes. If not, they make their own from the sources in a compilation
+    /// database, which then has to list all of them.
+    pub fn editors_read_bmis(self) -> bool {
+        match self {
+            Compiler::Clang => true,
+            Compiler::Gcc => false,
+        }
+    }
+
     /// Fails if a scan found imports, which it `requires`, that no build of Robin's can have.
     pub fn check_requires(self, requires: &[String]) -> Result<()> {
         match self {
