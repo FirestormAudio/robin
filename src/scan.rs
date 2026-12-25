@@ -193,7 +193,7 @@ impl Scanner<'_> {
         let rule = answer.rules.into_iter().next().unwrap_or_default();
 
         let mut deps = Vec::new();
-        for path in parse_depfile(&listed) {
+        for path in self.toolchain.read_list(&listed) {
             if !self.add(&mut deps, &path, start)? {
                 return Ok(None);
             }

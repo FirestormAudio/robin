@@ -57,6 +57,11 @@ const MAPPER: &str = "CXX_MODULE_MAPPER";
 /// Keeps rules about modules out of the list of files. Only C++ knows the flag.
 const PLAIN_LIST: &str = "-Mno-modules";
 
+/// Keeps GCC from precompiled headers. It would take `x.h.gch` for `x.h` without a look at whether that has changed
+/// since, and list neither of them. It does so only for the first file that is included, so an empty one comes before all
+/// others, those of the user's own `-imacros` too. It leaves no trace but its name, and that only with `-g3`.
+const NO_PRECOMPILED: [&str; 2] = ["-imacros", "/dev/null"];
+
 /// `system` is the one that Robin runs on.
 pub fn check_can_build(profile: &Profile, system: &str) -> Result<()> {
     if system != "linux" {
@@ -266,6 +271,16 @@ fn command(toolchain: &Toolchain, args: Vec<String>, root: &Path) -> Cmd {
     Cmd { program, args, cwd: root.into(), env, long: Long::File }
 }
 
+/// Those that have to come before all others.
+pub fn first_flags(language: Language) -> &'static [&'static str] {
+    match language {
+        // With `-fmodules`, it takes no precompiled header.
+        Language::Cxx => &[],
+        Language::C | Language::PreprocessedAsm => &NO_PRECOMPILED,
+        Language::Asm => &[],
+    }
+}
+
 pub fn language_flags(language: Language) -> &'static [&'static str] {
     match language {
         // It does not know every name that a module's interface may have.
@@ -274,6 +289,13 @@ pub fn language_flags(language: Language) -> &'static [&'static str] {
         Language::Asm => &["-x", "assembler"],
         Language::PreprocessedAsm => &["-x", "assembler-with-cpp"],
     }
+}
+
+/// Leaves out the empty file, which is no input.
+pub fn read_list(list: &str) -> Vec<String> {
+    let mut files = parse_depfile(list);
+    files.retain(|file| file != NO_PRECOMPILED[1]);
+    files
 }
 
 pub fn scan(toolchain: &Toolchain, args: &[String], source: &str, aside: &Path, root: &Path) -> Scanning {
@@ -565,7 +587,8 @@ pub fn read_link_list(list: &[u8]) -> Vec<String> {
 pub fn database_entry(toolchain: &Toolchain, what: &Compile, output: &str) -> Vec<String> {
     let mut args = vec![toolchain.cxx.display().to_string()];
     // To Clang, this flag asks for modules made of headers, which fails for the C library's. It needs none for others.
-    args.extend(what.args.iter().filter(|arg| *arg != "-fmodules").cloned());
+    let given = what.args.strip_prefix(&NO_PRECOMPILED.map(String::from)).unwrap_or(what.args);
+    args.extend(given.iter().filter(|arg| *arg != "-fmodules").cloned());
     if what.provides.is_some_and(|module| module == "std" || module.starts_with("std.")) {
         // With `-Werror`, clangd would give up on the module. GCC does not mind a `-Wno-` that it does not know.
         args.extend(Compiler::Clang.std_flags().iter().map(|flag| flag.to_string()));

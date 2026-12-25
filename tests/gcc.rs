@@ -1376,3 +1376,71 @@ fn a_link_list_has_the_specs_files_of_its_link_flags() {
     assert_eq!(files("\"-specs=hidden.specs\""), ["hidden.specs"]);
     assert_eq!(files("\"-specs\", \"near.specs\""), ["near.specs", "inner.specs"]);
 }
+
+/// GCC takes one without a look at the header, which may have changed since, and says nothing of either.
+#[test]
+fn precompiled_headers_are_not_used() {
+    if !gcc() {
+        return;
+    }
+    // Each folder with its way to include `h.h`, the flags for that, and where the precompiled one is.
+    let ways = [
+        ("quoted", "#include \"h.h\"", "", "h.h.gch"),
+        ("searched", "#include <h.h>", "include_dirs = [\".\"]", "h.h.gch"),
+        ("first", "", "flags = [\"-include\", \"first/h.h\"]", "h.h.gch"),
+        ("macros", "", "flags = [\"-imacros\", \"macros/h.h\"]", "h.h.gch"),
+        ("nested", "#include \"outer.h\"", "", "h.h.gch"),
+        ("in_folder", "#include \"h.h\"", "", "h.h.gch/any"),
+        ("earlier", "#include <h.h>", "include_dirs = [\"other\", \".\"]", "other/h.h.gch"),
+    ];
+    let driver = |s: &Space, args: &[&str]| {
+        let out = Command::new(program(&compiler())).args(args).current_dir(&s.root).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    };
+    for (language, ending) in [("c", "c"), ("c++", "cpp"), ("c", "S")] {
+        for more in ["", ", \"-save-temps=obj\""] {
+            // The one checkout has precompiled headers, and the other has none.
+            let (s, clean) = (Space::small(), Space::small());
+            for s in [&s, &clean] {
+                s.edit(
+                    "robin.toml",
+                    "flags = [\"-std=c++23\", \"-Wall\", \"-Werror\"]",
+                    "cxx_flags = [\"-std=c++23\"]",
+                );
+                s.edit("robin.toml", "flags = [\"-g\"]\nspeed = [\"-Og\"]", &format!("flags = [\"-g\"{more}]"));
+                for (name, include, flags, _) in ways {
+                    s.put(&format!("{name}/robin.toml"), &format!("[library.{name}]\nsources = [\"u.*\"]\n{flags}\n"));
+                    let value =
+                        if ending == "S" { ".data\n.globl value\nvalue: .long V\n" } else { "int value = V;\n" };
+                    s.put(&format!("{name}/u.{ending}"), &format!("{include}\n{value}"));
+                    s.put(&format!("{name}/outer.h"), "#include \"h.h\"\n");
+                    s.put(&format!("{name}/other/none.h"), "");
+                    s.put(&format!("{name}/h.h"), "#define V 2\n");
+                }
+            }
+            for (name, .., precompiled) in ways {
+                let (header, to) = (format!("{name}/h.h"), format!("{name}/{precompiled}"));
+                s.put(&header, "#define V 1\n");
+                fs::create_dir_all(s.root.join(&to).parent().unwrap()).unwrap();
+                let std: &[&str] = if language == "c" { &[] } else { &["-std=c++23"] };
+                driver(&s, &[std, &["-g", "-x", &format!("{language}-header"), &header, "-o", &to]].concat());
+                s.put(&header, "#define V 2\n");
+            }
+            if ending == "c" {
+                // GCC by itself does take it.
+                driver(&s, &["-g", "-x", "c", "-c", "quoted/u.c", "-o", "with.o"]);
+                driver(&clean, &["-g", "-x", "c", "-c", "quoted/u.c", "-o", "with.o"]);
+                assert!(fs::read(s.root.join("with.o")).unwrap() != fs::read(clean.root.join("with.o")).unwrap());
+            }
+            let targets: Vec<String> = ways.iter().map(|(name, ..)| format!("debug:{name}")).collect();
+            let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+            s.build(&targets);
+            clean.build(&targets);
+            println!("{ending} {more}");
+            same(&s.outputs(), &clean.outputs());
+            // The header counts, whatever is beside it.
+            s.put("quoted/h.h", "#define V 3\n");
+            assert_eq!(s.build(&targets).list(), ["archive quoted", &format!("compile quoted/u.{ending}")]);
+        }
+    }
+}
