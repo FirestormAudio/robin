@@ -239,6 +239,28 @@ fn a_standard_header_after_an_import_gives_a_hint() {
     s.build(&["debug:late"]);
 }
 
+/// Those in the source itself, also of what a module declares.
+#[test]
+fn an_ordinary_redefinition_gets_no_hint() {
+    if !gcc() {
+        return;
+    }
+    let s = Space::small();
+    s.put("late/robin.toml", "[library.late]\nsources = [\"held.cppm\", \"use.cpp\"]\n");
+    s.put("late/held.cppm", "export module held;\nexport extern \"C++\" struct Held { int one; };\n");
+    for (text, what) in [
+        ("import held;\nint twice() { return 1; }\nint twice() { return 2; }\n", "redefinition of 'int twice()'"),
+        ("import held;\nstruct Held { long two; };\n", "of module held, imported at late/use.cpp:1"),
+    ] {
+        s.put("late/use.cpp", text);
+        let said = stderr(&s.try_build(&["debug:late"]));
+        // GCC starts the line with "In" or "of".
+        let said = said.replace("In module", "of module");
+        assert!(said.contains(what) && said.contains("redefinition of"), "{said}");
+        assert!(!said.contains("include standard headers"), "{said}");
+    }
+}
+
 #[test]
 fn a_build_that_needs_nothing_that_gcc_lacks_is_not_refused() {
     if !gcc() {

@@ -212,6 +212,26 @@ pub fn scan_hint(said: &str) -> Option<&'static str> {
     is_cxx_flag.then_some("put flags for C++ alone in `cxx_flags`")
 }
 
+/// GCC reads a header of the standard library that a module has too, if it comes before the import. After it, it takes
+/// what the header declares for something else of the same name. It then says where the module has it from.
+pub fn compile_hint(said: &str, source: &str) -> Option<&'static str> {
+    // Whether the last error is such a clash in a header, and whether what follows it is from a module.
+    let (mut clashes, mut is_imported) = (false, false);
+    for line in said.lines() {
+        if let Some((place, what)) = line.split_once(": error: ") {
+            // One in the source itself is its own.
+            let in_header = !place.strip_prefix(source).is_some_and(|rest| rest.starts_with(':'));
+            clashes = in_header && ["redefinition of ", "conflicting declaration "].iter().any(|w| what.starts_with(w));
+            is_imported = false;
+        } else if line.starts_with("of module ") || line.starts_with("In module ") {
+            is_imported = true;
+        } else if clashes && is_imported && line.contains(": note: ") {
+            return Some("with GCC, include standard headers before the first `import`");
+        }
+    }
+    None
+}
+
 pub fn compile(toolchain: &Toolchain, what: &Compile, aside: &str, root: &Path) -> Result<Compiling> {
     let named = |ending: &str| format!("{aside}.{ending}");
     let (object, bmi) = (what.object.then(|| named("o")), what.provides.map(|_| named(BMI)));
@@ -332,6 +352,45 @@ mod tests {
         for other in ["macos", "windows"] {
             assert!(check_can_build(&profile, other).unwrap_err().to_string().contains("`compiler`"));
         }
+    }
+
+    #[test]
+    fn a_header_that_a_module_has_too_gets_a_hint() {
+        // From GCC 16.2.1, for a header after `import std` and for one after a module of one's own.
+        let redefined = "\
+In file included from /usr/include/c++/16/cstdint:40,
+                 from use.cpp:2:
+/usr/include/c++/16/bits/c++config.h:355:15: error: redefinition of 'void std::__terminate()'
+  355 |   inline void __terminate() _GLIBCXX_USE_NOEXCEPT
+      |               ^~~~~~~~~~~
+In file included from /usr/include/c++/16/cctype:46,
+                 from /usr/include/c++/16/bits/std.cc:26,
+of module std, imported at use.cpp:1:
+/usr/include/c++/16/bits/c++config.h:355:15: note: 'void std::__terminate()' previously defined here
+";
+        let conflicting = "\
+In file included from use.cpp:2:
+own.h:2:8: error: conflicting declaration 'struct Own'
+    2 | struct Own { int a; };
+      |        ^~~
+In file included from held.cppm:2,
+of module held, imported at use.cpp:1:
+own.h:2:8: note: previous declaration as 'struct Own'
+";
+        for said in [redefined, conflicting] {
+            assert!(compile_hint(said, "use.cpp").is_some(), "{said}");
+        }
+        // Without a module, and with one that another error is about.
+        let twice = "\
+In file included from use.cpp:2:
+own.h:2:8: error: redefinition of 'struct Own'
+own.h:1:8: note: previous definition of 'struct Own'
+In module held, imported at use.cpp:1:
+held.cppm: In instantiation of 'T held@held(T) [with T = int]':
+held.cppm:6:48: error: request for member 'nothing' in 't', which is of non-class type 'int'
+held.cppm:6:40: note: something else
+";
+        assert_eq!(compile_hint(twice, "use.cpp"), None);
     }
 
     #[test]

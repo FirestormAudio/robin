@@ -88,8 +88,11 @@ impl Runner<'_> {
         let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
         let compiling = toolchain.compile(&what, &aside, root)?;
         let flag_files = self.flag_files(&compiling.cmd.args);
-        let (done, said) =
-            self.run(&compiling.cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject))?;
+        let ran = self.run(&compiling.cmd, &format!("{} {}", if bmi_only { "bmi" } else { "compile" }, node.subject));
+        let (done, said) = ran.map_err(|e| match toolchain.compiler.compile_hint(&e.0, &node.subject) {
+            Some(hint) => Error(format!("{e}\n{hint}")),
+            None => e,
+        })?;
         self.check_reads(toolchain, &node.subject, &compiling, scan)?;
         self.check_unchanged(scan.deps.iter().map(|(path, _)| path).chain(&flag_files))?;
         let Compiling { object, bmi, depfile, own, .. } = compiling;
