@@ -458,11 +458,24 @@ fn strings(text: &str) -> Vec<String> {
 
 /// Whether a line of `text` imports `module`.
 pub fn imports(text: &str, module: &str) -> bool {
-    text.lines().any(|line| {
+    let is_it = |rest: &str| rest.trim_start().strip_prefix(module).is_some_and(|r| r.trim_start().starts_with(';'));
+    after_imports(text).any(is_it)
+}
+
+/// Whether a line of `text` imports anything. It may be one that a comment or an `#if` hides.
+pub fn has_import(text: &str) -> bool {
+    let is_name = |c: char| c.is_alphabetic() || c == '_';
+    after_imports(text).any(|rest| {
+        let name = rest.trim_start();
+        name.starts_with([':', '<', '"']) || (name.len() < rest.len() && name.starts_with(is_name))
+    })
+}
+
+/// What follows `import` in the lines that start with it.
+fn after_imports(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|line| {
         let line = line.trim_start();
-        let line = line.strip_prefix("export").map_or(line, str::trim_start);
-        let name = line.strip_prefix("import").map(str::trim_start).and_then(|rest| rest.strip_prefix(module));
-        name.is_some_and(|rest| rest.trim_start().starts_with(';'))
+        line.strip_prefix("export").map_or(line, str::trim_start).strip_prefix("import")
     })
 }
 
@@ -728,6 +741,18 @@ mod tests {
             "#define A \\\nmodule a;\nint x;",
         ] {
             assert!(!is_module_unit(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn import_detection() {
+        for yes in
+            ["import a;", "int x;\n\texport import a.b;", "import :part;", "import<h>;", "#if X\nimport _a;\n#endif"]
+        {
+            assert!(has_import(yes), "{yes:?}");
+        }
+        for no in ["", "// import a;", "int important;\nimportant = 1;", "import = 1;", "import(1);", "#import <a>"] {
+            assert!(!has_import(no), "{no:?}");
         }
     }
 

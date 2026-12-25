@@ -1,6 +1,7 @@
 //! Gets a build ready to run: runs its commands, scans its sources and orders its actions.
 use super::commands::Commands;
 use super::*;
+use crate::compiler::Compiler;
 
 impl Runner<'_> {
     pub(super) fn plan(&self, request: &Request) -> Result<Planned> {
@@ -54,7 +55,8 @@ impl Runner<'_> {
         }
         for library in &mut libraries {
             if let Some(size) = library.unity {
-                library.units = self.batch(&library.name, std::mem::take(&mut library.units), size)?;
+                library.units =
+                    self.batch(toolchain.compiler, &library.name, std::mem::take(&mut library.units), size)?;
             }
             let mut fill = || -> Result<()> {
                 for flag in library.link_flags.iter_mut() {
@@ -162,7 +164,7 @@ impl Runner<'_> {
 
     /// Puts the C++ units of a library in batches of `size`, in their order and after those that have to stay by
     /// themselves. Each batch is a file that includes its sources.
-    fn batch(&self, library: &str, units: Vec<Unit>, size: usize) -> Result<Vec<Unit>> {
+    fn batch(&self, compiler: Compiler, library: &str, units: Vec<Unit>, size: usize) -> Result<Vec<Unit>> {
         let (mut alone, mut together) = (Vec::new(), Vec::new());
         for unit in units {
             // A module's declaration has to come first in its file.
@@ -173,6 +175,8 @@ impl Runner<'_> {
                     Err(_) if self.problems.is_some() => false,
                     is_module => !is_module?,
                 };
+            // The headers of the next source in the batch would come after its imports.
+            let joins = joins && (compiler.reads_headers_after_imports() || !has_import(&self.text(&unit.source)?));
             if joins { together.push(unit) } else { alone.push(unit) }
         }
         for (number, batch) in together.chunks(size).enumerate() {

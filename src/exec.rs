@@ -8,7 +8,7 @@ use crate::graph::{self, Action, Node, Wanted};
 use crate::manifest::Workspace;
 use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
-use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
+use crate::scan::{Scan, Scanner, has_import, imports, is_module_unit, parse_depfile};
 use crate::schedule::{AGAIN, LARGE, SMALL, Turn, schedule};
 use crate::toolchain::{self, Toolchain};
 use crate::{Error, Result, fail, flags, layout, progress, std_provider, tidy, trim, why};
@@ -423,11 +423,15 @@ impl Runner<'_> {
         if let Some(known) = self.module_units.lock().unwrap().get(source) {
             return Ok(*known);
         }
-        let bytes =
-            std::fs::read(self.ws.root.join(source)).map_err(|e| Error(format!("cannot read {source}: {e}")))?;
-        let answer = is_module_unit(&String::from_utf8_lossy(&bytes));
+        let answer = is_module_unit(&self.text(source)?);
         self.module_units.lock().unwrap().insert(source.into(), answer);
         Ok(answer)
+    }
+
+    fn text(&self, source: &str) -> Result<String> {
+        let bytes =
+            std::fs::read(self.ws.root.join(source)).map_err(|e| Error(format!("cannot read {source}: {e}")))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// What `Toolchain::search_folders` says, asked once in a run. Builds often share their platform.

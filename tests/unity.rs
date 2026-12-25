@@ -76,6 +76,30 @@ fn batch_that_imports_is_scanned() {
     assert_eq!(list.iter().filter(|r| r.starts_with("compile ") && r.contains("many")).count(), 1, "{list:?}");
 }
 
+/// GCC cannot read a standard header after an import, which the next source in a batch would have it do.
+#[test]
+fn with_gcc_sources_that_import_stay_out() {
+    let s = many();
+    s.edit("many/robin.toml", "sources = [", "sources = [\"held.cppm\", ");
+    s.put(
+        "many/held.cppm",
+        "module;\n#include <vector>\nexport module held;\nexport inline std::vector<int> held() { return {1}; }\n",
+    );
+    s.put("many/e.cpp", "#include \"many.h\"\n  import held;\nint e() { return held().front(); }\n");
+    s.put("many/d.cpp", "#include <vector>\nint d() { return std::vector<int>{1}.front(); }\n");
+    // This one only looks like it.
+    s.put("many/c.cpp", "int imported;\nint c() {\n\timported = 1;\n\treturn imported; // import held;\n}\n");
+    s.build(&["debug:many"]);
+    let (batched, first) = if common::gcc() {
+        (vec![vec!["many/d.cpp", "many/c.cpp"], vec!["many/b.cpp", "many/a.cpp"]], "many__e.cpp.o")
+    } else {
+        let all = vec![vec!["many/e.cpp", "many/d.cpp"], vec!["many/c.cpp", "many/b.cpp"], vec!["many/a.cpp"]];
+        (all, "many_unity_0.cpp.o")
+    };
+    assert_eq!(batches(&s), batched);
+    assert_eq!(members(&s)[..2], ["many__held.cppm.o", first]);
+}
+
 #[test]
 fn edit_recompiles_only_its_batch() {
     let s = many();

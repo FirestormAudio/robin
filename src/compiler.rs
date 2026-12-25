@@ -128,6 +128,14 @@ impl Compiler {
         }
     }
 
+    /// Whether a source can include a header of the standard library after it has imported a module.
+    pub fn reads_headers_after_imports(self) -> bool {
+        match self {
+            Compiler::Clang => true,
+            Compiler::Gcc => false,
+        }
+    }
+
     /// Finds the programs of a toolchain, what stands for their contents, and the flags for every compile.
     pub fn open(self, what: &Opening) -> Result<Toolchain> {
         match self {
