@@ -1,9 +1,8 @@
 //! Finds the sources of `import std`.
-use crate::cache::{Cache, Kind};
-use crate::files::{self, Hash, plain};
+use crate::cache::Cache;
+use crate::files;
 use crate::graph::StdModules;
-use crate::process::{Cmd, Long, run};
-use crate::resolve::{Language, Resolved, Unit, link};
+use crate::resolve::{Language, Resolved, Unit};
 use crate::toolchain::Toolchain;
 use crate::{Error, Result, fail};
 use serde::Deserialize;
@@ -40,7 +39,7 @@ pub fn find(
     let Some(std) = &resolved.std else { return Ok(StdModules::default()) };
     let mut modules = Vec::new();
     let mut add = |name: &str, source: String, folders: Vec<String>| {
-        let mut local_flags = vec!["-Wno-reserved-module-identifier".to_string()];
+        let mut local_flags: Vec<String> = toolchain.compiler.std_flags().iter().map(|f| f.to_string()).collect();
         local_flags.extend(folders.into_iter().flat_map(|f| ["-isystem".to_string(), f]));
         let unit = Unit {
             library: "std".into(),
@@ -64,7 +63,7 @@ pub fn find(
     }
     let path = match std.manifest.as_deref() {
         None => return Ok(StdModules::default()),
-        Some("auto") => ask(resolved, toolchain, root, cache)?,
+        Some("auto") => toolchain.std_manifest(&resolved.platform_flags, root, cache)?,
         Some(path) => path.to_string(),
     };
     let text =
@@ -81,52 +80,4 @@ pub fn find(
         add(&module.logical_name, from_manifest(&module.source_path), folders);
     }
     Ok(StdModules { modules })
-}
-
-/// Asks clang for the manifest of the library the platform's flags choose.
-fn ask(resolved: &Resolved, toolchain: &Toolchain, root: &Path, cache: &Cache) -> Result<String> {
-    let llvm = resolved.platform_flags.iter().any(|f| f == "-stdlib=libc++") || cfg!(target_os = "macos");
-    let name = if llvm { "libc++.modules.json" } else { "libstdc++.modules.json" };
-    let mut args = toolchain.base_flags.clone();
-    args.extend(resolved.platform_flags.iter().cloned());
-    args.push(format!("-print-file-name={name}"));
-    let id = toolchain.id.to_string();
-    let clang = toolchain.cxx.display().to_string();
-    let mut parts = vec![b"std manifest".as_slice(), id.as_bytes(), clang.as_bytes()];
-    parts.extend(args.iter().map(|a| a.as_bytes()));
-    let key = Hash::of(&parts);
-    if let Some(known) = cache.get::<String>(Kind::Actions, key)
-        && root.join(&known).is_file()
-    {
-        return Ok(known);
-    }
-    let question = args.len() - 1;
-    let mut ask = |text: String| -> Result<String> {
-        args[question] = text;
-        let (program, args) = (toolchain.cxx.clone(), args.clone());
-        let cmd = Cmd { program, args, cwd: root.into(), env: Default::default(), long: Long::File };
-        Ok(String::from_utf8_lossy(&run(&cmd, root)?.stdout).trim().to_string())
-    };
-    // Which of these knows depends on the system and the library. Homebrew's clang does not look in its own folder.
-    let places = [
-        ask("-print-library-module-manifest-path".into())?,
-        ask(format!("-print-file-name={name}"))?,
-        format!("{}/lib/c++/{name}", link(&resolved.toolchain, "root")),
-    ];
-    let is_it = |place: &&String| files::name(&place.replace('\\', "/")) == name && root.join(place).is_file();
-    let Some(real) = places.iter().find(is_it).and_then(|p| std::fs::canonicalize(root.join(p)).ok()).map(plain) else {
-        fail!("toolchain `{}`: clang finds no {name}; name one with std.manifest", resolved.toolchain);
-    };
-    // Through the workspace's own link where possible, so that every checkout sees the same path.
-    let home = link(&resolved.toolchain, "root");
-    let inside = std::fs::canonicalize(root.join(&home))
-        .ok()
-        .and_then(|h| Some(real.strip_prefix(plain(h)).ok()?.to_path_buf()));
-    let found = match inside {
-        Some(rest) => format!("{home}/{}", rest.display()),
-        None => real.display().to_string(),
-    };
-    let found = found.replace('\\', "/");
-    cache.put(Kind::Actions, key, &found)?;
-    Ok(found)
 }

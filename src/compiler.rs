@@ -1,5 +1,6 @@
 //! What Robin knows of each compiler: which commands to give it, and how to read what comes of them. The runner keeps
-//! what is the same for all, such as the graph and the cache's keys, and adds no flags of its own.
+//! what is the same for all, such as the graph and the cache's keys. The only flags it writes itself are those that all
+//! compilers share, such as `-I`.
 //!
 //! A key is made before anyone knows whether something has to run. So an operation has two steps: the first says which
 //! arguments count, and the second makes the command, with the names of unfinished files in it.
@@ -7,6 +8,7 @@ use crate::Result;
 use crate::cache::Cache;
 use crate::files::{Files, Hash};
 use crate::layout;
+use crate::manifest::Workspace;
 use crate::process::Cmd;
 use crate::resolve::Language;
 use crate::toolchain::Toolchain;
@@ -18,6 +20,16 @@ mod clang;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compiler {
     Clang,
+}
+
+/// What a compiler needs to know to open a toolchain.
+pub struct Opening<'a> {
+    pub ws: &'a Workspace,
+    pub name: &'a str,
+    /// The toolchain's folder itself, which the workspace's link to it leads to by now.
+    pub root: &'a Path,
+    pub files: &'a Files,
+    pub cache: &'a Cache,
 }
 
 /// The command of a scan, and what it leaves.
@@ -99,6 +111,20 @@ pub struct Linking {
 }
 
 impl Compiler {
+    /// Finds the programs of a toolchain, what stands for their contents, and the flags for every compile.
+    pub fn open(self, what: &Opening) -> Result<Toolchain> {
+        match self {
+            Compiler::Clang => clang::open(what),
+        }
+    }
+
+    /// Flags for the standard library's own modules, whose names are reserved.
+    pub fn std_flags(self) -> &'static [&'static str] {
+        match self {
+            Compiler::Clang => &["-Wno-reserved-module-identifier"],
+        }
+    }
+
     /// Where the compiler can read a BMI.
     pub fn bmi(self, hash: Hash) -> String {
         layout::bmi(hash, self.bmi_ending())
@@ -119,6 +145,20 @@ impl Compiler {
 }
 
 impl Toolchain {
+    /// The folders it searches for headers when compiling with `flags`, those that do not exist included.
+    pub fn search_folders(&self, flags: &[String], root: &Path) -> Result<Vec<String>> {
+        match self.compiler {
+            Compiler::Clang => clang::search_folders(self, flags, root),
+        }
+    }
+
+    /// The manifest of the standard library that the platform's flags choose.
+    pub fn std_manifest(&self, platform_flags: &[String], root: &Path, cache: &Cache) -> Result<String> {
+        match self.compiler {
+            Compiler::Clang => clang::std_manifest(self, platform_flags, root, cache),
+        }
+    }
+
     /// The arguments that count for a scan or a compile, if the build gives it `flags`.
     pub fn arguments(&self, language: Language, mut flags: Vec<String>) -> Vec<String> {
         let own = match self.compiler {

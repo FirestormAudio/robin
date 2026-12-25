@@ -430,14 +430,14 @@ impl Runner<'_> {
         Ok(answer)
     }
 
-    /// What `toolchain::search_folders` says, asked once in a run. Builds often share their platform.
+    /// What `Toolchain::search_folders` says, asked once in a run. Builds often share their platform.
     fn search_folders(&self, toolchain: &Toolchain, flags: Vec<String>) -> Result<Vec<String>> {
         let key: Vec<String> = std::iter::once(toolchain.cxx.display().to_string()).chain(flags).collect();
         let mut known = self.search_folders.lock().unwrap();
         if let Some(folders) = known.get(&key) {
             return Ok(folders.clone());
         }
-        let folders = toolchain::search_folders(toolchain, &key[1..], &self.ws.root)?;
+        let folders = toolchain.search_folders(&key[1..], &self.ws.root)?;
         known.insert(key, folders.clone());
         Ok(folders)
     }

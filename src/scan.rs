@@ -678,7 +678,7 @@ mod tests {
             args.push("-std=c++23".into());
             args.extend(flags.iter().map(|f| f.to_string()));
             let scratch = ws.root.join(layout::TMP);
-            let system = &toolchain::search_folders(&toolchain, &args, &ws.root)?;
+            let system = &toolchain.search_folders(&args, &ws.root)?;
             let scanner = Scanner {
                 toolchain: &toolchain,
                 files: &files,
