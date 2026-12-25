@@ -300,13 +300,18 @@ fn naming_a_file_of_a_gcc_build_keeps_the_standard_modules_of_the_others() {
 /// Only a program compiles `std` for itself. For a library alone, there is only what its sources import.
 #[test]
 fn the_standard_module_of_a_gcc_build_has_the_same_flags_whichever_file_is_named() {
-    if !common::gcc() {
-        return;
-    }
     let s = Space::small();
     s.put("text/src/length.cpp", "module text;\nimport std;\nint length(const char* text) { return *text; }\n");
     s.put("prog/main.cpp", "import std;\nint main() {}\n");
     s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\n");
+    if !common::gcc() {
+        // Clang's tools read the module that Robin builds, so its database has no such entry, with a program or without.
+        assert_eq!(std_entries(&write(&s, &["debug"])), []);
+        std::fs::remove_dir_all(s.root.join("prog")).unwrap();
+        assert_eq!(std_entries(&write(&s, &["debug", "text/src/length.cpp"])), []);
+        assert_eq!(std_entries(&write(&s, &["debug"])), []);
+        return;
+    }
     let own = |all: &[Value]| all.iter().find(|entry| name(entry).ends_with("/std.cc")).unwrap().clone();
     let whole = own(&write(&s, &["debug"]));
     assert!(has_arg(&whole, "-Werror"), "{whole:#}");
