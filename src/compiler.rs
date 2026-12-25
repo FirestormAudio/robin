@@ -230,11 +230,12 @@ impl Toolchain {
         }
     }
 
-    /// The name of the linker for a link with these `flags`, the platform's among them. Links with one name share it.
-    pub fn linker_name(&self, _flags: &[String]) -> &str {
+    /// The name of the linker for a link that the build gives `flags`, the platform's among them. Links with one name
+    /// share it.
+    pub fn linker_name(&self, flags: &[String]) -> String {
         match self.compiler {
-            Compiler::Clang => clang::LINKER,
-            Compiler::Gcc => gcc::LINKER,
+            Compiler::Clang => clang::LINKER.into(),
+            Compiler::Gcc => gcc::linker_name(self, flags),
         }
     }
 

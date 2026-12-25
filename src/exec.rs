@@ -226,7 +226,7 @@ impl Planned {
     }
 
     /// Which of the linkers links `target`.
-    fn linker_name(&self, target: &str) -> &str {
+    fn linker_name(&self, target: &str) -> String {
         self.toolchain.linker_name(&[&self.resolved.platform_flags[..], &self.link_flags(target)].concat())
     }
 }
@@ -276,7 +276,7 @@ impl Runner<'_> {
             let ready = || -> Result<Planned> {
                 let mut plan = self.plan(request)?;
                 for node in plan.nodes.iter().filter(|n| n.action == Action::Link) {
-                    let name = plan.linker_name(&node.subject).to_string();
+                    let name = plan.linker_name(&node.subject);
                     if !plan.linkers.contains_key(&name) {
                         let linker = plan.toolchain.linker(&name, &self.ws.root, &self.files, self.cache)?;
                         plan.linkers.insert(name, linker);

@@ -420,3 +420,186 @@ fn both_compilers_build_a_library_in_one_workspace() {
     assert_ne!(outputs["debug/libtext.a"], outputs["other/libtext.a"]);
     assert_eq!(s.build(&["debug:text", "other:text"]).list(), [""; 0]);
 }
+
+/// Puts a linker at `path` that does what GNU's does, says that it is `version`, and adds its own path to the list `ran`.
+fn put_linker(s: &Space, path: &Path, version: u32) {
+    let ran = s.dir.path().join("ran");
+    let real = program("ld").canonicalize().unwrap();
+    script(path, &format!("# {version}\necho \"$0\" >> {}\nexec {} \"$@\"\n", ran.display(), real.display()));
+}
+
+/// Which of the linkers of `put_linker` ran since the last call, by their real paths.
+fn linkers_that_ran(s: &Space) -> Vec<PathBuf> {
+    let ran = s.dir.path().join("ran");
+    let list = fs::read_to_string(&ran).unwrap_or_default();
+    let _ = fs::remove_file(ran);
+    list.lines().map(|path| s.root.join(path).canonicalize().unwrap()).collect()
+}
+
+/// A checkout that builds with a toolchain of its own, whose folder it gives too.
+fn checkout_with_tools() -> (Space, PathBuf) {
+    let s = checkout("w");
+    let tools = s.dir.path().canonicalize().unwrap().join("tools");
+    copy_toolchain(&tools);
+    use_toolchain(&s, &tools);
+    (s, tools)
+}
+
+/// Where the driver in `tools` looks for a linker before it looks in `bin`. Nothing is there.
+fn first_place(tools: &Path) -> PathBuf {
+    // From there on it goes by `..`, which has to stay in `tools`.
+    own_cc1plus(tools);
+    let out = Command::new(program(&compiler())).arg("-dumpmachine").output().unwrap();
+    let folder = tools.join(String::from_utf8(out.stdout).unwrap().trim());
+    if folder.is_symlink() {
+        fs::remove_file(&folder).unwrap();
+    }
+    folder.join("bin/ld")
+}
+
+#[test]
+fn each_program_counts_the_linker_that_its_flags_name() {
+    if !gcc() {
+        return;
+    }
+    let (s, tools) = checkout_with_tools();
+    let bin = |name: &str| tools.join("bin").join(name);
+    for name in ["ld", "ld.gold", "ld.bfd"] {
+        put_linker(&s, &bin(name), 1);
+    }
+    // The last one counts.
+    s.put(
+        "other/robin.toml",
+        "[executable.other]\nsources = [\"main.cpp\"]\nlink_flags = [\"-fuse-ld=gold\", \"-fuse-ld=bfd\"]\n",
+    );
+    s.put("other/main.cpp", "int main() {}\n");
+    let build = || s.build(&["debug:prog", "debug:other"]).list();
+    let all = build();
+    assert!(all.contains(&"link prog".into()) && all.contains(&"link other".into()), "{all:?}");
+    let mut ran = linkers_that_ran(&s);
+    ran.sort();
+    assert_eq!(ran, [bin("ld"), bin("ld.bfd")]);
+    assert_eq!(build(), [""; 0]);
+    for (name, relinked) in [("ld", vec!["link prog"]), ("ld.bfd", vec!["link other"]), ("ld.gold", vec![])] {
+        put_linker(&s, &bin(name), 2);
+        assert_eq!(build(), relinked, "{name}");
+    }
+    linkers_that_ran(&s);
+
+    // The toolchain's flags come first, and count for those that name none.
+    let root = format!("root = {:?}", tools.display().to_string());
+    s.edit("robin.toml", &root, &format!("{root}\nflags = [\"-fuse-ld=gold\"]"));
+    build();
+    let mut ran = linkers_that_ran(&s);
+    ran.sort();
+    assert_eq!(ran, [bin("ld.bfd"), bin("ld.gold")]);
+    put_linker(&s, &bin("ld.gold"), 3);
+    assert_eq!(build(), ["link prog"]);
+}
+
+#[test]
+fn a_linker_that_is_not_there_is_named() {
+    if !gcc() {
+        return;
+    }
+    let (s, tools) = checkout_with_tools();
+    let refused = |name: &str| {
+        let out = s.try_build(&["debug:prog", "-v"]);
+        let said = stderr(&out);
+        assert!(!out.status.success() && !said.contains(" -c "), "{said}");
+        assert!(said.contains("toolchain `host`") && said.contains(&format!("bin/{name} to link with")), "{said}");
+    };
+    // One that is elsewhere on PATH, as this can be, is not the toolchain's.
+    s.edit("prog/robin.toml", "deps", "link_flags = [\"-fuse-ld=bfd\"]\ndeps");
+    refused("ld.bfd");
+    s.edit("prog/robin.toml", "-fuse-ld=bfd", "-O1");
+    fs::remove_file(tools.join("bin/ld")).unwrap();
+    refused("ld");
+    // Nothing is linked for a library.
+    s.build(&["debug:text"]);
+}
+
+/// Neither changes the driver, by which alone an answer of the last build could be known.
+#[test]
+fn the_linker_is_looked_for_in_every_build() {
+    if !gcc() {
+        return;
+    }
+    let (s, tools) = checkout_with_tools();
+    let (in_bin, first) = (tools.join("bin/ld"), first_place(&tools));
+    put_linker(&s, &in_bin, 1);
+    s.build(&["debug:prog"]);
+    assert_eq!(linkers_that_ran(&s), [in_bin]);
+    put_linker(&s, &first, 2);
+    assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"]);
+    assert_eq!(linkers_that_ran(&s), [first]);
+
+    // The driver becomes a link to that of another toolchain, which has the rest beside it.
+    let others = s.dir.path().canonicalize().unwrap().join("others");
+    copy_toolchain(&others);
+    let first = first_place(&others);
+    put_linker(&s, &first, 3);
+    let driver = tools.join("bin").join(compiler());
+    fs::remove_file(&driver).unwrap();
+    std::os::unix::fs::symlink(others.join("bin").join(compiler()), driver).unwrap();
+    assert!(s.build(&["debug:prog"]).list().contains(&"link prog".into()));
+    assert_eq!(linkers_that_ran(&s), std::slice::from_ref(&first));
+    put_linker(&s, &first, 4);
+    assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"]);
+}
+
+/// Most of a linker can be in one.
+#[test]
+fn the_shared_libraries_of_a_linker_count() {
+    if !gcc() {
+        return;
+    }
+    let (s, tools) = checkout_with_tools();
+    // Makes a folder of links of `lib`, which gets two more libraries.
+    own_cc1plus(&tools);
+    let library = |name: &str, version: &str| fs::write(tools.join("lib").join(name), version).unwrap();
+    library("libbfd-of-robin.so", "1");
+    library("libbfd-of-others.so", "1");
+    script(
+        &tools.join("bin/ld"),
+        &format!("exec {} \"$@\"\nexit\n\0libbfd-of-robin.so\0", program("ld").canonicalize().unwrap().display()),
+    );
+    s.build(&["debug:prog"]);
+    assert_eq!(s.build(&["debug:prog"]).list(), [""; 0]);
+    library("libbfd-of-others.so", "2");
+    assert_eq!(s.build(&["debug:prog"]).list(), [""; 0], "it does not load that one");
+    library("libbfd-of-robin.so", "2");
+    assert_eq!(s.build(&["debug:prog"]).list(), ["link prog"]);
+}
+
+/// With `-g`, by the profile of `debug`.
+#[test]
+fn checkouts_link_the_same_program_with_every_linker() {
+    if !gcc() {
+        return;
+    }
+    for flags in ["-fuse-ld=bfd", "-fuse-ld=lld", "-fuse-ld=gold", "-fuse-ld=mold", "-flto"] {
+        if let Some(name) = flags.strip_prefix("-fuse-ld=").map(|name| format!("ld.{name}"))
+            && !program(&name).is_file()
+        {
+            println!("skipped: there is no {name}");
+            continue;
+        }
+        let (first, mut second) = (checkout("w"), checkout("a-checkout-with-a-much-longer-path"));
+        for s in [&first, &second] {
+            s.edit("prog/robin.toml", "deps", &format!("link_flags = [{flags:?}]\ndeps"));
+            if flags == "-flto" {
+                s.edit("robin.toml", "flags = [\"-g\"]", "flags = [\"-g\", \"-flto\"]");
+            }
+            assert!(s.build(&["debug:prog"]).list().contains(&"link prog".into()), "{flags}");
+            assert_eq!(s.build(&["debug:prog"]).list(), [""; 0], "{flags}");
+        }
+        let program = first.root.join(".robin/out/debug/prog");
+        assert_eq!(Command::new(program).output().unwrap().stdout, b"4\n", "{flags}");
+        assert!(first.outputs() == second.outputs(), "{flags}");
+        second.cache = first.cache.clone();
+        fs::remove_dir_all(second.root.join(".robin")).unwrap();
+        assert_eq!(second.build(&["debug:prog"]).list(), [""; 0], "{flags}");
+        assert!(first.outputs() == second.outputs(), "{flags}");
+    }
+}

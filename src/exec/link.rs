@@ -15,7 +15,7 @@ impl Runner<'_> {
     /// Links `node`'s inputs, in their order, into an executable or a plugin.
     pub(super) fn link(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
         let name = &node.subject;
-        let linker = &plan.linkers[plan.linker_name(name)];
+        let linker = &plan.linkers[&plan.linker_name(name)];
         // Named by their contents, so that no other build changes them, and the same in every checkout.
         let program = plan.resolved.library(name);
         let (mut objects, mut listed) = (Vec::new(), Vec::new());

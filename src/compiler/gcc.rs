@@ -5,7 +5,7 @@ use crate::files::{Files, Hash};
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{Language, link as link_to};
 use crate::scan::parse_depfile;
-use crate::toolchain::{Toolchain, by_link, chosen_flags, linked_program, text};
+use crate::toolchain::{Toolchain, by_link, chosen_flags, libraries, linked_program, real, text};
 use crate::{Error, Result, fail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,8 +16,11 @@ const OLDEST: (u32, u32) = (16, 1);
 /// How the name of a BMI ends.
 pub const BMI: &str = "gcm";
 
-/// The linker that GCC takes unless a flag names another.
-pub const LINKER: &str = "ld";
+/// How the names of the shared libraries start that have most of a linker in them, GNU's or LLVM's.
+const LINKER_LIBRARIES: [&str; 4] = ["libbfd", "libctf", "liblld", "libLLVM"];
+
+/// The linkers that load none of those.
+const WHOLE_LINKERS: [&str; 2] = ["ld.gold", "ld.mold"];
 
 /// How the driver is asked for the programs that do its work, and whether there is no toolchain without them. The
 /// shared libraries that they load do not count.
@@ -247,7 +250,15 @@ pub fn archive(toolchain: &Toolchain, members: &[&str], output: &str, folder: &P
     Cmd { program, args, cwd: folder.into(), env, long: Long::File }
 }
 
-/// Finds the linker that GCC starts by itself. One that a `-fuse-ld=` names does not count yet.
+/// Of several flags that name a linker, the last counts.
+pub fn linker_name(toolchain: &Toolchain, flags: &[String]) -> String {
+    let mut all = toolchain.base_flags.iter().chain(flags).rev();
+    // `-print-prog-name=ld` does not follow all of these flags, so the linker is asked for by its own name.
+    all.find_map(|flag| flag.strip_prefix("-fuse-ld=")).map_or("ld".into(), |name| format!("ld.{name}"))
+}
+
+/// Finds the linker `name` that GCC starts. GCC is asked in every build that links: the answer can change though the
+/// driver does not, as when a linker comes to be in a folder that it searches first.
 pub fn linker(toolchain: &Toolchain, name: &str, root: &Path, files: &Files) -> Result<Linker> {
     let mut args = toolchain.base_flags.clone();
     args.push(format!("-print-prog-name={name}"));
@@ -258,7 +269,18 @@ pub fn linker(toolchain: &Toolchain, name: &str, root: &Path, files: &Files) -> 
     if !program.is_file() {
         fail!("toolchain `{}`: there is no {path} to link with", toolchain.name);
     }
-    Ok(Linker { id: files.hash(text(&program)?)?, path })
+    let mut parts = vec![program];
+    // Libraries that are not beside it do not count, such as Debian's libbfd.
+    if let Some(home) = real(&parts[0])?.parent().and_then(Path::parent)
+        && !WHOLE_LINKERS.contains(&name)
+    {
+        parts.extend(libraries(&LINKER_LIBRARIES, &[home.join("lib"), home.join("lib64")], &parts));
+    }
+    let mut id = Vec::new();
+    for part in &parts {
+        id.push(files.hash(text(part)?)?.to_string());
+    }
+    Ok(Linker { path, id: Hash::of(&id.iter().map(|part| part.as_bytes()).collect::<Vec<_>>()) })
 }
 
 pub fn link_arguments(toolchain: &Toolchain, what: &Link) -> LinkArguments {
