@@ -2,7 +2,7 @@
 use crate::cache::Cache;
 use crate::exec::{self, Options, Request, compdb};
 use crate::fetch::Fetcher;
-use crate::{Error, Result, budget, fail, layout, manifest, process, resolve, test, trim, why};
+use crate::{Error, Result, budget, fail, graph, layout, manifest, process, resolve, scan, test, trim, why};
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -319,6 +319,14 @@ fn compdb(args: &CompdbArgs) -> Outcome<bool> {
         let users: Vec<String> = resolved.libraries.iter().filter(has_it).map(|l| l.name.clone()).collect();
         if users.is_empty() {
             return Err(mistake(Error(format!("no target has the source {file}"))));
+        }
+        // Those that import a module say which flags it is built with.
+        if std::fs::read(ws.root.join(file)).is_ok_and(|t| scan::is_module_unit(&String::from_utf8_lossy(&t))) {
+            let imports = |target: &String| {
+                let reached = graph::reachable(&resolved, std::slice::from_ref(target));
+                users.iter().any(|user| reached.contains(user.as_str()))
+            };
+            targets.extend(everything(&ws, &resolved).into_iter().filter(imports));
         }
         targets.extend(users);
     }

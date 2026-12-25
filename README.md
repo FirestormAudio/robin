@@ -158,10 +158,16 @@ robin compdb debug                     # write compile_commands.json for every s
 robin compdb debug greet/greet.cppm    # replace only the commands of these sources
 ```
 
-clangd, clang-tidy and similar tools read this file. Robin also builds the modules that the commands need, so that
-`import` works, but links nothing. Run it again after you change a module's interface, to see the change in the sources
-that import it. If some code does not compile, Robin says so, still writes the commands, and exits with 3. clangd and
-clang-tidy have to be of the same version as the Clang of the build, or they cannot read its modules.
+[clangd](https://clangd.llvm.org), [clice](https://github.com/clice-io/clice), clang-tidy and similar tools read this
+file. Robin also builds the modules that the commands need, so that `import` works, but links nothing. If some code does
+not compile, Robin says so, still writes the commands, and exits with 3.
+
+clangd and clang-tidy read the modules that Robin built. They have to be of the same version as the Clang of the build,
+and after you change a module's interface, run `robin compdb` again to see the change in the sources that import it.
+
+clice builds the modules itself, so neither applies to it. For its sake, a module that is imported with other flags than
+its own is in the file once for each set of flags. clangd takes the first, which is the module's own, and clang-tidy
+checks the module once for each.
 
 ### For scripts
 
@@ -221,6 +227,8 @@ cargo test
 
 The tests use the Clang in `/usr`. Set `ROBIN_TEST_LLVM` to use another. With `ROBIN_TEST_SMALL_STD=1` they take the
 small standard library that they use on Windows.
+
+One test needs clice: `ROBIN_TEST_CLICE=/path/to/clice cargo test --test compdb -- --ignored`.
 
 ## License
 

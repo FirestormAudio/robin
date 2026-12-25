@@ -47,8 +47,16 @@ fn bmis(s: &Space) -> usize {
     files(&s.root.join(".robin/bmi")).len()
 }
 
-const ALL: [&str; 5] =
-    ["app/app.cpp", "app/other.cpp", "text/src/length.cpp", "text/src/text.cppm", "text/src/words.cppm"];
+/// The modules are there twice, since `app` imports them without RTTI.
+const ALL: [&str; 7] = [
+    "app/app.cpp",
+    "app/other.cpp",
+    "text/src/length.cpp",
+    "text/src/text.cppm",
+    "text/src/text.cppm",
+    "text/src/words.cppm",
+    "text/src/words.cppm",
+];
 
 #[test]
 fn every_command_runs_as_written() {
@@ -74,6 +82,28 @@ fn every_command_runs_as_written() {
     if !cfg!(windows) {
         assert!(!s.build(&["debug"]).list().iter().any(|r| r.contains(".cppm")));
     }
+}
+
+#[test]
+fn a_module_has_an_entry_for_each_way_it_is_built() {
+    let s = Space::small();
+    let of = |all: &[Value], file: &str| -> Vec<Value> { all.iter().filter(|e| name(e) == file).cloned().collect() };
+    let without_rtti = |e: &Value| e["arguments"].as_array().unwrap().iter().any(|a| a == "-fno-rtti");
+    let all = write(&s, &["debug"]);
+    for file in ["text/src/text.cppm", "text/src/words.cppm"] {
+        let both = of(&all, file);
+        // clangd takes the first, which is the module's own.
+        assert_eq!(both.iter().map(without_rtti).collect::<Vec<_>>(), [false, true]);
+        assert_ne!(both[0]["output"], both[1]["output"]);
+    }
+    // Naming the module replaces both, though no one names `app`.
+    let again = write(&s, &["debug", "text/src/text.cppm"]);
+    assert_eq!(sources(&again), ALL);
+    assert_eq!(of(&again, "text/src/text.cppm"), of(&all, "text/src/text.cppm"));
+    // With the same flags, one is enough.
+    s.edit("app/robin.toml", "flags = [\"-fno-rtti\"]\n", "");
+    let all = write(&s, &["debug"]);
+    assert_eq!(of(&all, "text/src/text.cppm").len(), 1);
 }
 
 #[test]
@@ -166,7 +196,10 @@ fn a_module_that_cannot_be_scanned_does_not_stop_the_rest() {
     assert_eq!(out.status.code(), Some(3));
     let said = stderr(&out);
     assert!(said.contains("missing.h") && !said.contains("nothing in this build provides"), "{said}");
-    assert_eq!(sources(&entries(&s)), ALL);
+    // Nobody can tell that `text` imports `words`, and so that this is also built for `app`.
+    let mut expected = ALL.to_vec();
+    expected.pop();
+    assert_eq!(sources(&entries(&s)), expected);
 
     // One that nothing provides is named.
     let s = Space::small();
@@ -204,4 +237,30 @@ fn runs_at_once_keep_each_others_commands() {
         });
         assert_eq!(sources(&entries(&s)), ALL);
     }
+}
+
+/// clice makes the modules itself, from the sources in the list and the toolchain's `std`. For `app` it needs the
+/// entries that have the flags of `app`.
+#[test]
+#[ignore = "needs clice, whose path is in ROBIN_TEST_CLICE"]
+fn clice_follows_imports() {
+    let clice = std::env::var_os("ROBIN_TEST_CLICE").expect("ROBIN_TEST_CLICE is the path of clice");
+    let s = Space::small();
+    write(&s, &["debug"]);
+    std::fs::remove_dir_all(s.root.join(".robin/bmi")).unwrap();
+    let lint = || {
+        let mut command = Command::new(&clice);
+        command.args(["lint", "--workspace"]).arg(&s.root).current_dir(&s.root);
+        // It keeps files there.
+        command.env("HOME", s.dir.path()).env("XDG_CACHE_HOME", s.dir.path().join("clice"));
+        let out = command.output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned() + &stderr(&out))
+    };
+    let (code, said) = lint();
+    assert_eq!(code, Some(0), "{said}");
+    // It would find nothing either if it had looked at nothing.
+    s.put("app/other.cpp", "import text;\nimport std;\nint other() { return std::string(\"a\").nope; }\n");
+    let (code, said) = lint();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("app/other.cpp:3:") && said.contains("no member named 'nope'"), "{said}");
 }

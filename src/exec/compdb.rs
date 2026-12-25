@@ -12,8 +12,9 @@ struct Entry {
     output: String,
 }
 
-/// Writes the commands for the sources of `request`'s targets to `output`, or replaces only those of `files`. The
-/// modules that the commands name are built. Returns how many commands it wrote, and lists what went wrong.
+/// Writes the commands for the sources of `request`'s targets to `output`, or replaces only those of `files`. A module
+/// that others import with other flags has a command for each. The modules that the commands name are built. Returns
+/// how many commands it wrote, and lists what went wrong.
 pub fn write(
     ws: &Workspace,
     request: &Request,
@@ -94,12 +95,15 @@ impl Runner<'_> {
         // Without the outputs of a command that failed, there is no telling.
         let is_unknown = |text: &String| plan.resolved.commands.keys().any(|c| text.contains(&format!("{{{c}}}")));
         let is_listed = |node: &Node| {
-            matches!(node.action, Action::Compile { .. })
+            matches!(node.action, Action::Compile { .. } | Action::Bmi)
                 && !(node.broken && node.flags.iter().chain([&node.subject]).any(is_unknown))
                 && libraries.contains(node.library.as_str())
                 && (files.is_empty() || files.contains(&node.subject))
         };
-        let listed: Vec<usize> = (0..nodes.len()).filter(|i| is_listed(&nodes[*i])).collect();
+        // A module has an entry for each set of flags that it is built with, so that a tool which builds modules itself
+        // finds one that its importer can read. Its own comes first, since clangd takes no other.
+        let mut listed: Vec<usize> = (0..nodes.len()).filter(|i| is_listed(&nodes[*i])).collect();
+        listed.sort_by_key(|i| nodes[*i].action == Action::Bmi);
 
         // The modules they import, directly or not. Each node comes after those it depends on.
         let mut needed = vec![false; nodes.len()];
@@ -149,7 +153,10 @@ impl Runner<'_> {
                 arguments.extend(MODULE.map(String::from));
             }
             let folder = format!("{}/{}/{}", layout::COMPDB, plan.build, node.library);
-            let output = format!("{folder}/{}.o", member(&node.subject));
+            let output = match node.action {
+                Action::Bmi => format!("{folder}/{}.{:.8}.o", member(&node.subject), node.context.to_string()),
+                _ => format!("{folder}/{}.o", member(&node.subject)),
+            };
             // Whoever runs the command as it is needs the folder.
             std::fs::create_dir_all(self.ws.root.join(&folder))
                 .map_err(|e| Error(format!("cannot create {folder}: {e}")))?;
