@@ -249,7 +249,11 @@ fn script(path: &Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let _ = fs::remove_file(path);
-    fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
+    // Copied by another process, as `copy_toolchain` does and for its reason.
+    let aside = path.with_added_extension("new");
+    fs::write(&aside, format!("#!/bin/sh\n{text}")).unwrap();
+    assert!(Command::new("cp").arg(&aside).arg(path).status().unwrap().success());
+    fs::remove_file(aside).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 

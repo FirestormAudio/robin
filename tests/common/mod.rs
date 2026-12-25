@@ -234,7 +234,9 @@ fn copy_gcc(to: &Path) {
     for name in programs() {
         let place = to.join("bin").join(&name);
         if [compiler(), archiver()].contains(&name) {
-            fs::copy(program(&name), place).unwrap();
+            // Not by this process: a child that another thread starts meanwhile would keep the file open for writing for
+            // a moment, and then nobody can run it.
+            assert!(Command::new("cp").arg(program(&name)).arg(place).status().unwrap().success());
         } else {
             symlink(program(&name), place).unwrap();
         }
