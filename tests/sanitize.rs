@@ -74,18 +74,8 @@ fn space() -> Space {
     std::fs::create_dir(&dep).unwrap();
     std::fs::write(dep.join("dep.cppm"), "export module dep;\nimport std;\nexport int dep(int x);\n").unwrap();
     std::fs::write(dep.join("dep.cpp"), "module dep;\nint dep(int x) { return x; }\n").unwrap();
-    let git = |args: &[&str]| {
-        let mut command = std::process::Command::new("git");
-        command.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).current_dir(&dep);
-        let out = command.env("GIT_CONFIG_GLOBAL", dep.join("none")).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
-        assert!(out.status.success(), "{}", stderr(&out));
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    };
-    git(&["init", "-q"]);
-    git(&["add", "."]);
-    git(&["commit", "-q", "-m", "one"]);
     let manifest = MANIFEST.replace("DEP", &dep.display().to_string());
-    s.put("robin.toml", &manifest.replace("COMMIT", &git(&["rev-parse", "HEAD"])));
+    s.put("robin.toml", &manifest.replace("COMMIT", &common::commit(&dep)));
     s.put("dep.toml", "[library.dep]\nsources = [\"dep.cppm\", \"dep.cpp\"]\n");
     s.put("ignore.txt", "# nothing yet\n");
     s.put("sum.cpp", "int sum(int a, int b) { return a + b; }\n");

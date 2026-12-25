@@ -222,6 +222,10 @@ cargo test
 The tests use the Clang in `/usr`. Set `ROBIN_TEST_LLVM` to use another. With `ROBIN_TEST_SMALL_STD=1` they take the
 small standard library that they use on Windows.
 
+`tests/run.sh` runs them faster, several test programs at a time. `tests/expected` has the flags that some of the tests'
+sources have to be compiled with. If a change to them is right, run the tests with `ROBIN_UPDATE_EXPECTED=1` and commit
+the files.
+
 ## License
 
 Robin is free software under the GNU General Public License, version 3 or any later version. See [LICENSE](LICENSE).
