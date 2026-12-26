@@ -13,6 +13,8 @@ const FOLDERS: [&str; 4] = [layout::BMI, layout::GEN, layout::LINK, layout::RUN]
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long an unused file stays, so that going back and forth between branches costs nothing.
 const UNUSED: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// How long what a link list named stays after that, for whoever still links by the list as it was.
+const READ: Duration = Duration::from_secs(60 * 60);
 /// The files of a build's outputs, each with the target that made it, or `of_test`.
 pub type Placed = BTreeMap<String, String>;
 
@@ -60,6 +62,80 @@ pub fn sweep(root: &Path, cache: &Cache) {
             is_removed(&folder);
         }
     }
+}
+
+/// The file in the folder of a link list's archive or object that says since when no list names it.
+const UNLISTED: &str = "unlisted";
+
+/// What whoever lists or removes that folder has to claim.
+pub fn listed_claim(folder: &Path) -> Hash {
+    Hash::of(&[b"listed", folder.display().to_string().as_bytes()])
+}
+
+/// Keeps that folder for a list that is yet to be written. For whoever has claimed it.
+pub fn will_list(folder: &Path) {
+    let _ = std::fs::remove_file(folder.join(UNLISTED));
+}
+
+/// Removes the archives and objects that link lists named once and none does now. They are large, and there is a new one
+/// after each change.
+pub fn unlisted(root: &Path, cache: &Cache) {
+    let mut listed = BTreeSet::new();
+    // Without knowing all that is listed, nothing can go.
+    if !add_listed(&root.join(layout::OUT), &mut listed) {
+        return;
+    }
+    let claims = Claims::new(cache);
+    // The other link inputs are files.
+    for name in names(&root.join(layout::LINK)) {
+        let path = format!("{}/{name}", layout::LINK);
+        let folder = root.join(&path);
+        if !folder.is_dir() {
+            continue;
+        }
+        if listed.contains(&path) {
+            will_list(&folder);
+            continue;
+        }
+        let mark = folder.join(UNLISTED);
+        if !mark.exists() {
+            let _ = std::fs::write(&mark, "");
+            continue;
+        }
+        let is_old = || std::fs::metadata(&mark).is_ok_and(|about| since(about.modified()) > READ);
+        // Another build may be about to list it, and has then removed the mark.
+        if is_old()
+            && let Ok(Some(_claim)) = claims.try_claim(listed_claim(&folder))
+            && is_old()
+        {
+            is_removed(&folder);
+        }
+    }
+}
+
+/// Adds the folders of all that the link lists in `folder` name. False if one cannot be read.
+fn add_listed(folder: &Path, listed: &mut BTreeSet<String>) -> bool {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    entries.into_iter().all(|entry| {
+        let Ok(entry) = entry else { return false };
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            return add_listed(&path, listed);
+        }
+        if !path.to_string_lossy().ends_with(layout::LIST_ENDING) {
+            return true;
+        }
+        let Ok(bytes) = std::fs::read(&path) else { return false };
+        let Ok(list) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+        for key in ["archives", "objects"] {
+            let paths = list[key].as_array().into_iter().flatten().filter_map(|named| named["path"].as_str());
+            listed.extend(paths.filter_map(|path| Some(path.rsplit_once('/')?.0.to_string())));
+        }
+        true
+    })
 }
 
 /// Removes the folders for the outputs of compile commands whose targets or builds the workspace no longer has.

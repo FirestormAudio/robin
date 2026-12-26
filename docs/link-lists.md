@@ -14,7 +14,9 @@ writes that file only if its contents change, which they do whenever an archive 
 time does nothing after a build that changed nothing.
 
 The files that the list names never change. A build that fails, or another one at the same time, leaves the list and all
-it names as they were. Robin removes such files once no build has used them for two weeks.
+it names as they were. Once no list names such a file any more, it stays
+for at least an hour, for a tool that still links by the list as it was. The next build after that removes it.
+Files that no build has used for two weeks go too.
 
 ## The file
 

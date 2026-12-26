@@ -55,7 +55,7 @@ impl Kind {
         match self {
             Kind::Library | Kind::Cargo => format!("lib{name}.a"),
             Kind::Executable => name.into(),
-            Kind::LinkList => format!("{name}.link.json"),
+            Kind::LinkList => format!("{name}{}", crate::layout::LIST_ENDING),
             Kind::Plugin => file.map_or(format!("{name}.so"), String::from),
         }
     }

@@ -25,6 +25,8 @@ pub const CARGO: &str = ".robin/cargo";
 /// Each build's folder of outputs, and for each a list of what Robin has put there.
 pub const OUT: &str = ".robin/out";
 pub const PLACED: &str = ".robin/placed";
+/// How the name of a link list ends.
+pub const LIST_ENDING: &str = ".link.json";
 /// The folders for the outputs of compile commands.
 pub const COMPDB: &str = ".robin/compdb";
 pub const COMPDB_LOCK: &str = ".robin/compdb.lock";

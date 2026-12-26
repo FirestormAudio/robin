@@ -115,6 +115,71 @@ fn a_failed_build_leaves_the_list_and_its_files_as_they_were() {
     assert!(contents() == before);
 }
 
+/// Makes it so that every file no list names has not been named for `minutes`.
+fn unlisted_for(s: &Space, minutes: u64) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(minutes * 60);
+    for path in common::files(&s.root.join(".robin/link")).iter().filter(|path| path.ends_with("unlisted")) {
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
+    }
+}
+
+/// A program that links by an older list may still be at it.
+#[test]
+fn an_archive_goes_an_hour_after_the_last_list_that_names_it() {
+    let s = space();
+    let archives = || texts(&list(&s, "debug")["archives"], "path");
+    let is_there = |path: &str| s.root.join(path).is_file();
+    s.build(&["debug:bundle"]);
+    let first = archives();
+    s.edit("one/one.cpp", "return 1", "return 2");
+    s.build(&["debug:bundle"]);
+    let second = archives();
+    assert!(first[0] == second[0] && first[1] != second[1]);
+    unlisted_for(&s, 50);
+    s.build(&["debug:bundle"]);
+    assert!(is_there(&first[1]));
+    unlisted_for(&s, 70);
+    s.build(&["debug:bundle"]);
+    assert!(!s.root.join(&first[1]).parent().unwrap().exists());
+    assert!(second.iter().all(|path| is_there(path)));
+    // It comes back from the cache.
+    s.edit("one/one.cpp", "return 2", "return 1");
+    s.build(&["debug:bundle"]);
+    assert!(archives() == first && first.iter().all(|path| is_there(path)));
+}
+
+#[test]
+fn an_archive_that_is_listed_again_stays() {
+    let s = space();
+    s.build(&["debug:bundle"]);
+    let first = texts(&list(&s, "debug")["archives"], "path");
+    s.edit("one/one.cpp", "return 1", "return 2");
+    s.build(&["debug:bundle"]);
+    unlisted_for(&s, 70);
+    s.edit("one/one.cpp", "return 2", "return 1");
+    s.build(&["debug:bundle"]);
+    assert!(first.iter().all(|path| s.root.join(path).is_file()));
+    // Its hour begins anew.
+    s.edit("one/one.cpp", "return 1", "return 2");
+    s.build(&["debug:bundle"]);
+    s.build(&["debug:bundle"]);
+    assert!(first.iter().all(|path| s.root.join(path).is_file()));
+}
+
+#[test]
+fn an_archive_in_the_list_of_another_build_stays() {
+    let s = space();
+    s.build(&["debug:bundle", "release:bundle"]);
+    let release = texts(&list(&s, "release")["archives"], "path");
+    let debug = texts(&list(&s, "debug")["archives"], "path");
+    s.edit("one/one.cpp", "return 1", "return 2");
+    s.build(&["debug:bundle"]);
+    unlisted_for(&s, 70);
+    s.build(&["debug:bundle"]);
+    assert!(!s.root.join(&debug[1]).exists());
+    assert!(release.iter().all(|path| s.root.join(path).is_file()));
+}
+
 #[test]
 fn changes_with_a_file_that_its_flags_name() {
     let s = space();
