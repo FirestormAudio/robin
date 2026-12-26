@@ -180,6 +180,99 @@ fn an_archive_in_the_list_of_another_build_stays() {
     assert!(release.iter().all(|path| s.root.join(path).is_file()));
 }
 
+/// `bundle` with a library of two sources.
+#[cfg(target_os = "linux")]
+fn pair() -> Space {
+    let s = space();
+    s.edit("one/robin.toml", "\"one.cpp\"", "\"one.cpp\", \"same.cpp\"");
+    s.put("one/same.cpp", "int same() { return 1; }\n");
+    s
+}
+
+/// The objects of the list's archives, which have to be there.
+#[cfg(target_os = "linux")]
+fn members(s: &Space) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for path in texts(&list(s, "debug")["archives"], "path") {
+        let archive = s.root.join(path);
+        assert!(std::fs::read(&archive).unwrap().starts_with(b"!<thin>\n"));
+        let out = Command::new(common::program(&common::archiver())).arg("t").arg(&archive).output().unwrap();
+        found.extend(String::from_utf8(out.stdout).unwrap().lines().map(|path| s.root.join(path)));
+    }
+    found.into_iter().map(|path| path.canonicalize().unwrap()).collect()
+}
+
+/// A change to one source would otherwise leave a copy of all the others.
+#[cfg(target_os = "linux")]
+#[test]
+fn archives_share_the_objects_that_stay_the_same() {
+    let s = pair();
+    let objects = || {
+        let files = common::files(&s.root.join(".robin/link"));
+        files.into_iter().filter(|path| path.extension().is_some_and(|ending| ending == "o")).count()
+    };
+    s.build(&["debug:bundle"]);
+    let first = members(&s);
+    assert_eq!((first.len(), objects()), (3, 3));
+    s.edit("one/one.cpp", "return 1", "return 2");
+    s.build(&["debug:bundle"]);
+    let second = members(&s);
+    assert_eq!(second.iter().filter(|path| first.contains(path)).count(), 2);
+    assert_eq!(objects(), 4);
+    // One that no list names any more goes, and those that another archive has too stay.
+    unlisted_for(&s, 70);
+    s.build(&["debug:bundle"]);
+    assert_eq!((members(&s), objects()), (second, 3));
+    assert_eq!(list(&s, "debug")["archives"][0]["thin"], true);
+}
+
+/// People copy that one elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_library_in_the_folder_of_outputs_is_whole() {
+    let s = pair();
+    s.build(&["debug:bundle"]);
+    assert!(!s.root.join(".robin/out/debug/libone.a").exists());
+    let made = s.build(&["debug"]).list();
+    assert!(made.contains(&"archive one".into()), "{made:?}");
+    assert!(std::fs::read(s.root.join(".robin/out/debug/libone.a")).unwrap().starts_with(b"!<arch>\n"));
+    s.edit("one/one.cpp", "return 1", "return 2");
+    assert_eq!(s.build(&["debug"]).list(), ["archive one", "compile one/one.cpp", "list bundle"]);
+    members(&s);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn another_checkout_gets_the_objects_too() {
+    let first = pair();
+    let mut second = pair();
+    second.cache = first.cache.clone();
+    first.build(&["debug:bundle"]);
+    assert_eq!(second.build(&["debug:bundle"]).list(), ["list bundle"]);
+    assert_eq!(members(&second).len(), 3);
+    // One that somebody removed comes back.
+    std::fs::remove_file(&members(&second)[0]).unwrap();
+    second.build(&["debug:bundle"]);
+    assert_eq!(members(&second).len(), 3);
+}
+
+/// What an archive that cannot be read names is not known, so nothing goes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_damaged_archive_keeps_everything() {
+    let s = pair();
+    s.build(&["debug:bundle", "release:bundle"]);
+    s.edit("one/one.cpp", "return 1", "return 2");
+    s.build(&["debug:bundle"]);
+    unlisted_for(&s, 70);
+    let count = || common::files(&s.root.join(".robin/link")).len();
+    let before = count();
+    let path = s.root.join(&texts(&list(&s, "release")["archives"], "path")[1]);
+    std::fs::write(path, "!<thin>\nnonsense").unwrap();
+    s.build(&["debug:bundle"]);
+    assert_eq!(count(), before);
+}
+
 #[test]
 fn changes_with_a_file_that_its_flags_name() {
     let s = space();

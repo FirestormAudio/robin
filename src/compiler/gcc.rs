@@ -530,9 +530,7 @@ pub fn finish_bmi(file: &Path) -> Result<()> {
     std::fs::write(file, gcm::without_readme(&bytes)?).map_err(|e| Error(format!("cannot write the new BMI: {e}")))
 }
 
-pub fn archive(toolchain: &Toolchain, members: &[&str], output: &str, folder: &Path) -> Cmd {
-    // `q` adds without looking for members to replace, and `D` leaves out times and owners.
-    let args = ["qcsD", output].iter().chain(members).map(|arg| arg.to_string()).collect();
+pub fn archive(toolchain: &Toolchain, args: Vec<String>, folder: &Path) -> Cmd {
     // It passes on arguments from a file in another one.
     Cmd { program: toolchain.ar.clone(), ..working_command(toolchain, args, folder, folder) }
 }

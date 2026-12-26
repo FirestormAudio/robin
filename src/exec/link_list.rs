@@ -29,6 +29,8 @@ struct Archive {
     target: String,
     kind: String,
     path: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    thin: bool,
     whole: bool,
     hash: String,
 }
@@ -50,26 +52,28 @@ impl Runner<'_> {
             let from = &plan.nodes[*from];
             if let Some(blob) = input.archive {
                 let library = &from.library;
-                let path = kept(blob, &plan.resolved.library(library).output);
-                let Some(_claim) = self.keep(blob)? else { return Ok(Turn::Claimed) };
+                let path = layout::listed(blob, &plan.resolved.library(library).output);
                 match from.action {
                     // Those are not in the cache.
-                    Action::Cargo => self.copy_local(&layout::link_input(blob, "a"), blob, &path)?,
-                    _ => self.place(blob, &path)?,
+                    Action::Cargo => {
+                        let _kept = tidy::keep(&self.claims, &self.ws.root.join(&path))?;
+                        self.copy_local(&layout::link_input(blob, "a"), blob, &path)?;
+                    }
+                    _ => self.place_archive(input, &path)?,
                 }
                 layout::used(&self.ws.root.join(&path));
                 archives.push(Archive {
                     target: library.clone(),
                     kind: plan.resolved.library(library).kind.to_string(),
                     path,
+                    thin: !input.members.is_empty(),
                     whole: is_whole(plan, target, library),
                     hash: blob.to_string(),
                 });
             } else {
                 let blob = input.object.expect("a link's inputs are objects and archives");
-                let path = kept(blob, &format!("{}.o", files::name(&from.subject)));
-                let Some(_claim) = self.keep(blob)? else { return Ok(Turn::Claimed) };
-                self.place(blob, &path)?;
+                let path = layout::listed(blob, &format!("{}.o", files::name(&from.subject)));
+                self.place_listed(blob, &path)?;
                 objects.push(Named { path, hash: blob.to_string() });
             }
         }
@@ -125,16 +129,6 @@ impl Runner<'_> {
         Ok(Turn::Done(Made::default()))
     }
 
-    /// Keeps others from removing the folder of `blob` as one that no list names. None if somebody is at it.
-    fn keep(&self, blob: Hash) -> Result<Option<Claim>> {
-        let folder = self.ws.root.join(layout::by_contents(layout::LINK, blob));
-        let claim = self.claims.try_claim(tidy::listed_claim(&folder))?;
-        if claim.is_some() {
-            tidy::will_list(&folder);
-        }
-        Ok(claim)
-    }
-
     /// The files that `link_flags` name, without those that only the flags for compiles name.
     fn files_of_link_flags(&self, plan: &Planned, link_flags: &[String]) -> Result<Vec<String>> {
         let toolchain = &plan.toolchain;
@@ -154,9 +148,4 @@ impl Runner<'_> {
         }
         Ok(paths)
     }
-}
-
-/// Where a file of a list is.
-fn kept(blob: Hash, name: &str) -> String {
-    format!("{}/{name}", layout::by_contents(layout::LINK, blob))
 }

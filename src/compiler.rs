@@ -340,11 +340,15 @@ impl Toolchain {
         }
     }
 
-    /// Puts `members` in the new archive `output`. All of them are in `folder`. They are all that counts.
-    pub fn archive(&self, members: &[&str], output: &str, folder: &Path) -> Cmd {
+    /// Puts `members` in the new archive `output`, or only their paths from there if it `is_thin`. All of them are in
+    /// `folder`. They are all that counts.
+    pub fn archive(&self, members: &[String], output: &str, is_thin: bool, folder: &Path) -> Cmd {
+        // `q` adds without looking for members to replace, and `D` leaves out times and owners.
+        let how = if is_thin { &["qcsD", "--thin", output][..] } else { &["qcsD", output] };
+        let args = how.iter().map(|arg| arg.to_string()).chain(members.iter().cloned()).collect();
         match self.compiler {
-            Compiler::Clang => clang::archive(self, members, output, folder),
-            Compiler::Gcc => gcc::archive(self, members, output, folder),
+            Compiler::Clang => clang::archive(self, args, folder),
+            Compiler::Gcc => gcc::archive(self, args, folder),
         }
     }
 

@@ -60,6 +60,11 @@ pub fn link_input(hash: impl Display, ending: &str) -> String {
     format!("{LINK}/{hash}.{ending}")
 }
 
+/// Where an archive or an object that a link list may name is. Thin archives rely on that.
+pub fn listed(hash: impl Display, name: &str) -> String {
+    format!("{}/{name}", by_contents(LINK, hash))
+}
+
 /// Where a file in a build's folder of outputs is.
 pub fn output(build: &str, file: &str) -> String {
     format!("{OUT}/{build}/{file}")

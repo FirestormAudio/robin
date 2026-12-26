@@ -1,9 +1,11 @@
 //! Removes Robin's own files that nobody needs any more.
-use crate::budget::Claims;
+use crate::budget::{Claim, Claims};
 use crate::cache::Cache;
 use crate::files::{Hash, write_whole};
 use crate::layout::{self, since};
 use crate::manifest::Workspace;
+use crate::schedule::AGAIN;
+use crate::{Result, thin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
@@ -68,13 +70,24 @@ pub fn sweep(root: &Path, cache: &Cache) {
 const UNLISTED: &str = "unlisted";
 
 /// What whoever lists or removes that folder has to claim.
-pub fn listed_claim(folder: &Path) -> Hash {
+fn listed_claim(folder: &Path) -> Hash {
     Hash::of(&[b"listed", folder.display().to_string().as_bytes()])
 }
 
-/// Keeps that folder for a list that is yet to be written. For whoever has claimed it.
-pub fn will_list(folder: &Path) {
-    let _ = std::fs::remove_file(folder.join(UNLISTED));
+/// Keeps the folder of `path`, an archive or object for a link list, for as long as whoever reads a list may take, even if
+/// no list names it yet. If this returns a claim, hold it until the file is there.
+pub fn keep(claims: &Claims, path: &Path) -> Result<Option<Claim>> {
+    let folder = path.parent().expect("it has a folder of its own");
+    let mark = folder.join(UNLISTED);
+    // It goes only some time after it got a mark. Others hold the claim for as long as it takes to move or copy a file.
+    while mark.exists() {
+        if let Some(claim) = claims.try_claim(listed_claim(folder))? {
+            let _ = std::fs::remove_file(mark);
+            return Ok(Some(claim));
+        }
+        std::thread::sleep(AGAIN);
+    }
+    Ok(None)
 }
 
 /// Removes the archives and objects that link lists named once and none does now. They are large, and there is a new one
@@ -82,7 +95,7 @@ pub fn will_list(folder: &Path) {
 pub fn unlisted(root: &Path, cache: &Cache) {
     let mut listed = BTreeSet::new();
     // Without knowing all that is listed, nothing can go.
-    if !add_listed(&root.join(layout::OUT), &mut listed) {
+    if !add_listed(root, &root.join(layout::OUT), &mut listed) {
         return;
     }
     let claims = Claims::new(cache);
@@ -94,7 +107,7 @@ pub fn unlisted(root: &Path, cache: &Cache) {
             continue;
         }
         if listed.contains(&path) {
-            will_list(&folder);
+            let _ = std::fs::remove_file(folder.join(UNLISTED));
             continue;
         }
         let mark = folder.join(UNLISTED);
@@ -108,13 +121,18 @@ pub fn unlisted(root: &Path, cache: &Cache) {
             && let Ok(Some(_claim)) = claims.try_claim(listed_claim(&folder))
             && is_old()
         {
-            is_removed(&folder);
+            // All at once, so that nobody finds a part of it.
+            let aside = root.join(layout::TMP).join(cache.scratch_name());
+            if std::fs::rename(&folder, &aside).is_ok() {
+                is_removed(&aside);
+            }
         }
     }
 }
 
-/// Adds the folders of all that the link lists in `folder` name. False if one cannot be read.
-fn add_listed(folder: &Path, listed: &mut BTreeSet<String>) -> bool {
+/// Adds the folders of all that the link lists in `folder` name, and of what their archives name. False if one cannot be
+/// read.
+fn add_listed(root: &Path, folder: &Path, listed: &mut BTreeSet<String>) -> bool {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
@@ -123,7 +141,7 @@ fn add_listed(folder: &Path, listed: &mut BTreeSet<String>) -> bool {
         let Ok(entry) = entry else { return false };
         let path = entry.path();
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            return add_listed(&path, listed);
+            return add_listed(root, &path, listed);
         }
         if !path.to_string_lossy().ends_with(layout::LIST_ENDING) {
             return true;
@@ -131,8 +149,18 @@ fn add_listed(folder: &Path, listed: &mut BTreeSet<String>) -> bool {
         let Ok(bytes) = std::fs::read(&path) else { return false };
         let Ok(list) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
         for key in ["archives", "objects"] {
-            let paths = list[key].as_array().into_iter().flatten().filter_map(|named| named["path"].as_str());
-            listed.extend(paths.filter_map(|path| Some(path.rsplit_once('/')?.0.to_string())));
+            for path in list[key].as_array().into_iter().flatten().filter_map(|named| named["path"].as_str()) {
+                let Some((folder, _)) = path.rsplit_once('/') else { continue };
+                // Several builds may list it.
+                if !listed.insert(folder.to_string()) || key == "objects" {
+                    continue;
+                }
+                let Some(members) = thin::members(&root.join(path)) else { return false };
+                listed.extend(members.iter().filter_map(|path| {
+                    let (folder, _) = path.strip_prefix("../")?.split_once('/')?;
+                    Some(format!("{}/{folder}", layout::LINK))
+                }));
+            }
         }
         true
     })
