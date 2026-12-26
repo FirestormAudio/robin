@@ -208,6 +208,11 @@ fn space() -> Option<Space> {
     }
     s.edit("robin.toml", "METER", &meter.display().to_string());
     s.edit("robin.toml", "COMMIT", &commit);
+    s.edit("robin.toml", "root = [\"$ROBIN_TEST_LLVM\", \"/usr\"]", &common::toolchain());
+    if common::gcc() {
+        s.edit("robin.toml", "lto = \"thin\"\n", "");
+        s.edit("robin.toml", "-gline-tables-only", "-g1");
+    }
     let system = if cfg!(target_os = "linux") { "system_libs = [\"pthread\", \"dl\", \"m\"]\n" } else { "" };
     s.edit("sounds/robin.toml", "SYSTEM", system);
     Some(s)
@@ -254,7 +259,7 @@ fn everything_works_together() {
     assert_eq!((again.list(), again.scans), (vec![], 0));
 
     // Only the program with the variant has the fault, and only the checked build sees it.
-    s.edit("engine/gain.cpp", "return x * 4;", "return x * 4 + 0 * (x + 2147483647);");
+    s.edit("engine/gain.cpp", "return x * 4;", "int y = x + 2147483647; return x * 4 + (y == 5);");
     assert_eq!(test(&s, "debug").1, [""; 0]);
     let (_, failed, said) = test(&s, "checked");
     assert_eq!(failed, ["loud"]);
@@ -394,6 +399,9 @@ fn specs_come_and_go() {
 #[cfg(target_os = "linux")]
 #[test]
 fn every_source_gets_the_expected_flags() {
+    if common::only_clang("the expected flags are Clang's") {
+        return;
+    }
     let Some(s) = space() else { return };
     s.check_flags("studio", &["debug", "release", "checked"]);
 }

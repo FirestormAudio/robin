@@ -49,9 +49,9 @@ pub fn by_contents(kind: &str, hash: impl Display) -> String {
     format!("{kind}/{}", &hash.to_string()[..16])
 }
 
-/// Where clang can read a BMI.
-pub fn bmi(hash: impl Display) -> String {
-    format!("{BMI}/{hash}.pcm")
+/// Where the compiler can read a BMI. How its name has to end depends on the compiler.
+pub fn bmi(hash: impl Display, ending: &str) -> String {
+    format!("{BMI}/{hash}.{ending}")
 }
 
 pub fn link_input(hash: impl Display, ending: &str) -> String {

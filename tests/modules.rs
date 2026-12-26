@@ -1,5 +1,5 @@
 mod common;
-use common::{Space, llvm, stderr};
+use common::{Space, program, stderr};
 use std::fs;
 use std::time::{Duration, SystemTime};
 
@@ -11,8 +11,10 @@ fn builds_the_fixture() {
     let names: Vec<&str> = outputs.keys().map(|k| k.as_str()).collect();
     assert_eq!(names, ["debug/libapp.a", "debug/libtext.a", "release/libapp.a", "release/libtext.a"]);
     let list = |lib: &str| {
-        let out =
-            std::process::Command::new(llvm("llvm-ar")).arg("t").arg(s.root.join(".robin/out").join(lib)).output();
+        let out = std::process::Command::new(program(&common::archiver()))
+            .arg("t")
+            .arg(s.root.join(".robin/out").join(lib))
+            .output();
         String::from_utf8(out.unwrap().stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
     };
     let text = ["text__src__length.cpp.o", "text__src__text.cppm.o", "text__src__words.cppm.o"];
@@ -69,7 +71,7 @@ fn touching_everything_runs_nothing() {
 fn editing_an_implementation_unit_runs_one_compile_and_one_archive() {
     let s = Space::small();
     s.build(&["debug"]);
-    s.edit("text/src/length.cpp", "int n = 0;", "int n = 0; // from the start");
+    s.edit("text/src/length.cpp", "int n = 0;", "int n = 0;\n");
     assert_eq!(s.build(&["debug"]).list(), ["archive text", "compile text/src/length.cpp"]);
 }
 
@@ -163,7 +165,10 @@ fn compile_error_prints_command_and_message_and_exits_1() {
     let out = s.try_build(&["debug"]);
     let text = stderr(&out);
     assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(text.contains("nonsense") && text.contains("app/other.cpp") && text.contains(common::CLANG), "{text}");
+    assert!(
+        text.contains("nonsense") && text.contains("app/other.cpp") && text.contains(&common::shown_compiler()),
+        "{text}"
+    );
     assert!(!text.contains("text/src"), "only the failure is shown: {text}");
 }
 
@@ -234,7 +239,8 @@ fn a_command_gets_the_flags_every_compile_starts_with() {
     s.build(&["debug"]);
     let made = common::files(&s.root.join(".robin/gen"));
     let text = fs::read_to_string(&made[0]).unwrap();
-    assert!(text.contains("-resource-dir") && text.contains("-std=c++23"), "{text}");
+    let own = if common::gcc() { "-ffile-prefix-map=" } else { "-resource-dir" };
+    assert!(text.contains(own) && text.contains("-std=c++23"), "{text}");
 }
 
 /// On a system that ignores case, both names open the file, so only the folder's listing tells.
@@ -266,13 +272,18 @@ fn with_extra(manifest: &str, source: &str, text: &str) -> Space {
 
 #[test]
 fn a_file_a_flag_names_is_an_input() {
-    let manifest = "sources = [\"a.cpp\"]\nflags = [\"-fprofile-sample-use=extra/profile.txt\"]\n";
-    let s = with_extra(manifest, "a.cpp", "int a;\n");
-    s.put("extra/profile.txt", "f:100:0\n 0: 100\n");
+    let (flag, file, before, after) = if common::gcc() {
+        ("-specs", "extra/my.specs", "*cc1plus:\n+ -DX=1\n", "*cc1plus:\n+ -DX=2\n")
+    } else {
+        ("-fprofile-sample-use", "extra/profile.txt", "f:100:0\n 0: 100\n", "f:200:0\n 0: 200\n")
+    };
+    let manifest = format!("sources = [\"a.cpp\"]\nflags = [\"{flag}={file}\"]\n");
+    let s = with_extra(&manifest, "a.cpp", "int a;\n");
+    s.put(file, before);
     s.build(&["debug:extra"]);
     assert_eq!(s.build(&["debug:extra"]).list(), [""; 0]);
-    // Clang does not say that it read this.
-    s.put("extra/profile.txt", "f:200:0\n 0: 200\n");
+    // The compiler does not say that it read this.
+    s.put(file, after);
     assert_eq!(s.build(&["debug:extra"]).list(), ["compile extra/a.cpp"]);
 }
 
@@ -416,13 +427,16 @@ fn a_scan_that_missed_a_file_is_made_again() {
 #[test]
 fn std_is_found_where_clang_does_not_look() {
     use std::os::unix::fs::PermissionsExt;
+    if common::only_clang("libc++ and where Clang looks for it") {
+        return;
+    }
     let s = Space::small();
     let tools = s.dir.path().join("llvm");
     fs::create_dir_all(tools.join("bin")).unwrap();
     for tool in ["clang++", "clang-scan-deps", "llvm-ar"] {
         let path = tools.join("bin").join(tool);
         let lost = "case \"$*\" in *-print-file-name=*) echo libc++.modules.json; exit;; *-print-library*) echo '<NOT PRESENT>'; exit;; esac";
-        fs::write(&path, format!("#!/bin/sh\n{lost}\nexec {} \"$@\"\n", llvm(tool).display())).unwrap();
+        fs::write(&path, format!("#!/bin/sh\n{lost}\nexec {} \"$@\"\n", program(tool).display())).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
     common::copy(
@@ -555,13 +569,13 @@ fn a_source_can_import_very_many_modules() {
         use std::os::unix::fs::PermissionsExt;
         let tools = s.dir.path().join("llvm/bin");
         fs::create_dir_all(&tools).unwrap();
-        for tool in ["clang++", "clang-scan-deps", "llvm-ar"] {
-            let path = tools.join(tool);
+        for tool in common::programs() {
+            let path = tools.join(&tool);
             let limit = "all=\"$*\"\nif [ ${#all} -gt 32767 ]; then echo too long >&2; exit 1; fi";
-            fs::write(&path, format!("#!/bin/sh\n{limit}\nexec {} \"$@\"\n", llvm(tool).display())).unwrap();
+            fs::write(&path, format!("#!/bin/sh\n{limit}\nexec {} \"$@\"\n", program(&tool).display())).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        command.env("ROBIN_TEST_LLVM", tools.parent().unwrap());
+        command.env(common::root_variable(), tools.parent().unwrap());
     }
     let out = command.output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));

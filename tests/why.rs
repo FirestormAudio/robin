@@ -91,7 +91,9 @@ fn follows_modules_and_links() {
     );
     s.put("main.cpp", "import solo;\nint main() { return solo() + two() - 3; }\n");
     s.build(&["debug:main"]);
-    s.edit("solo/solo.cppm", "return 2", "return 1 + 1");
+    // The first changes the library's object, and the second the program's: each compiler puts `two` where it is used.
+    s.edit("solo/solo.cppm", "return 1", "return 0");
+    s.edit("solo/solo.cppm", "return 2", "return 3");
     s.build(&["debug:main"]);
     let said = why(&s, &["debug", "main"]);
     assert!(said.contains(&"compile main.cpp: module solo changed".to_string()), "{said:?}");

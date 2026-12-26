@@ -121,12 +121,15 @@ fn a_file_the_linker_finds_counts() {
         s.put("extra.c", &format!("int extra(void) {{ return {value}; }}\n"));
         let at = |name: &str| s.root.join(name);
         let ok = |c: &mut Command| assert!(c.status().unwrap().success());
-        ok(Command::new(common::llvm("clang++"))
+        ok(Command::new(common::program(&common::compiler()))
             .args(["-x", "c", "-c"])
             .arg(at("extra.c"))
             .arg("-o")
             .arg(at("extra.o")));
-        ok(Command::new(common::llvm("llvm-ar")).arg("qcsD").arg(at(&format!("lib{value}.a"))).arg(at("extra.o")));
+        ok(Command::new(common::program(&common::archiver()))
+            .arg("qcsD")
+            .arg(at(&format!("lib{value}.a")))
+            .arg(at("extra.o")));
         std::fs::create_dir_all(at("found")).unwrap();
         std::fs::rename(at(&format!("lib{value}.a")), at("found/libextra.a")).unwrap();
     };
@@ -147,10 +150,10 @@ fn outside(s: &Space, folder: &str, value: u32) {
     s.put("extra.c", &format!("int extra(void) {{ return {value}; }}\n"));
     std::fs::create_dir_all(at(folder)).unwrap();
     let ok = |c: &mut Command| assert!(c.status().unwrap().success());
-    let clang = common::llvm("clang++");
-    ok(Command::new(clang).args(["-x", "c", "-c"]).arg(at("extra.c")).arg("-o").arg(at("extra.o")));
+    let compiler = common::program(&common::compiler());
+    ok(Command::new(compiler).args(["-x", "c", "-c"]).arg(at("extra.c")).arg("-o").arg(at("extra.o")));
     let archive = at(folder).join("libextra.a");
-    ok(Command::new(common::llvm("llvm-ar")).arg("qcsD").arg(archive).arg(at("extra.o")));
+    ok(Command::new(common::program(&common::archiver())).arg("qcsD").arg(archive).arg(at("extra.o")));
 }
 
 #[test]
@@ -236,7 +239,9 @@ fn only_a_program_can_link_a_library_whole() {
 fn a_linker_script_counts() {
     let s = chain("deps");
     s.put("prog/value.x", "value_from_script = 3;\n");
-    s.edit("prog/robin.toml", "private_deps", "link_flags = [\"-Wl,-T,prog/value.x\", \"-no-pie\"]\nprivate_deps");
+    // After -T, GNU's linker does without its own script, and this one says nothing of where code goes.
+    let script = if common::gcc() { "-Wl,prog/value.x" } else { "-Wl,-T,prog/value.x" };
+    s.edit("prog/robin.toml", "private_deps", &format!("link_flags = [\"{script}\", \"-no-pie\"]\nprivate_deps"));
     let main = "extern char value_from_script;\nint main() { return (int)(long)&value_from_script; }\n";
     s.put("prog/main.cpp", main);
     s.edit("robin.toml", "\"-Wall\"", "\"-Wall\", \"-fno-pie\"");

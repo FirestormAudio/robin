@@ -6,6 +6,9 @@ use common::Space;
 use std::collections::BTreeMap;
 use std::process::Command;
 
+/// Why GCC does not run these.
+const WHY: &str = "--target, -flto=thin and lld are Clang's";
+
 const MANIFEST: &str = r#"
 [toolchain.board]
 root = ["$ROBIN_TEST_LLVM", "/usr"]
@@ -128,6 +131,9 @@ const FAST: u32 = 0x2002_0000;
 
 #[test]
 fn each_function_is_in_its_memory_and_in_its_instruction_set() {
+    if common::only_clang(WHY) {
+        return;
+    }
     let s = space();
     s.build(&["release:image"]);
     let (at, _) = link(&s);
@@ -143,6 +149,9 @@ fn each_function_is_in_its_memory_and_in_its_instruction_set() {
 
 #[test]
 fn code_moves_with_the_list_and_new_files_are_found() {
+    if common::only_clang(WHY) {
+        return;
+    }
     let s = space();
     s.build(&["release:image"]);
     s.put("slow.txt", "src/core/setup.cpp\nsrc/dsp/mix.cpp\n");
@@ -160,6 +169,9 @@ fn code_moves_with_the_list_and_new_files_are_found() {
 
 #[test]
 fn options_reach_the_sources_they_name() {
+    if common::only_clang(WHY) {
+        return;
+    }
     let s = space();
     s.build(&["release:image"]);
     let (_, before) = link(&s);
@@ -174,6 +186,9 @@ fn options_reach_the_sources_they_name() {
 /// Neither gets anything from the other.
 #[test]
 fn two_checkouts_link_the_same_image() {
+    if common::only_clang(WHY) {
+        return;
+    }
     let [first, second] = [0, 1].map(|_| {
         let s = space();
         s.build(&["release:image"]);
@@ -184,5 +199,8 @@ fn two_checkouts_link_the_same_image() {
 
 #[test]
 fn every_source_gets_the_expected_flags() {
+    if common::only_clang(WHY) {
+        return;
+    }
     space().check_flags("firmware", &["release"]);
 }

@@ -15,6 +15,8 @@ struct List<'a> {
     options: &'a BTreeMap<String, crate::manifest::Value>,
     /// For what needs a program that comes with it.
     compiler: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archiver: Option<String>,
     archives: Vec<Archive>,
     objects: Vec<Named>,
     files: Vec<Named>,
@@ -70,13 +72,14 @@ impl Runner<'_> {
             }
         }
         let parts: Vec<_> = std::iter::once(target).chain(plan.resolved.linked(name)).collect();
-        let own = parts.iter().flat_map(|p| &p.link_flags);
-        let link_flags: Vec<String> = plan.resolved.link_flags.iter().chain(own).cloned().collect();
+        let link_flags = plan.link_flags(name);
         let mut files = Vec::new();
-        for path in self.flag_files(&link_flags) {
-            let hash = self.files.hash(&path)?.to_string();
-            files.push(Named { path, hash });
+        let paths = self.files_of_link_flags(plan, &link_flags)?;
+        for path in &paths {
+            let hash = self.files.hash(path)?.to_string();
+            files.push(Named { path: path.clone(), hash });
         }
+        let shown = |path: &Path| path.display().to_string().replace('\\', "/");
         let list = List {
             version: VERSION,
             name,
@@ -84,7 +87,8 @@ impl Runner<'_> {
             platform: &plan.resolved.platform,
             profile: &plan.resolved.profile,
             options: &plan.resolved.options,
-            compiler: plan.toolchain.clang.display().to_string().replace('\\', "/"),
+            compiler: shown(&plan.toolchain.cxx),
+            archiver: plan.toolchain.listed_archiver().as_deref().map(shown),
             archives,
             objects,
             files,
@@ -102,8 +106,8 @@ impl Runner<'_> {
         about.add("the path of the compiler", &list.compiler);
         about.add("the options", serde_json::json!(list.options));
         self.add_inputs(&mut about, plan, node, inputs);
-        for path in self.flag_files(&list.link_flags) {
-            about.file(&path, self.files.hash(&path)?);
+        for path in &paths {
+            about.file(path, self.files.hash(path)?);
         }
         let key = Hash::of(&[b"list", path.as_bytes(), &text]);
         // Whoever reads it goes by its time.
@@ -117,6 +121,26 @@ impl Runner<'_> {
         }
         self.journal.is(&id, key);
         Ok(Turn::Done(Made::default()))
+    }
+
+    /// The files that `link_flags` name, without those that only the flags for compiles name.
+    fn files_of_link_flags(&self, plan: &Planned, link_flags: &[String]) -> Result<Vec<String>> {
+        let toolchain = &plan.toolchain;
+        let mut paths = self.named_files(flags::may_read(&toolchain.without_hidden_files(link_flags)));
+        if toolchain.names_hidden_files(link_flags) {
+            // These can still say where the compiler looks.
+            let others = [&toolchain.base_flags[..], &plan.resolved.platform_flags].concat();
+            let others = toolchain.without_hidden_files(&others);
+            let (root, scratch) = (&self.ws.root, self.ws.root.join(&self.scratch));
+            // It reads some that no flag names.
+            let unnamed = toolchain.hidden_files(&others, root, &scratch)?;
+            for path in self.hidden_files(toolchain, &[&others[..], link_flags].concat())? {
+                if !unnamed.contains(&path) && !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        Ok(paths)
     }
 }
 

@@ -1,6 +1,7 @@
 //! Links executables and plugins.
 use super::commands::within;
 use super::*;
+use crate::compiler::{LinkArguments, LinkInput};
 use crate::manifest;
 use crate::resolve::Library;
 
@@ -11,10 +12,56 @@ const TRIES: usize = 5;
 const LINKED: Duration = Duration::from_secs(1_000_000_000);
 
 impl Runner<'_> {
+    /// Asks about each link, and reads the linkers. It is the same for links with the same flags. A link of which that
+    /// cannot be told is broken, if this run goes on without what is wrong.
+    pub(super) fn prepare_links(&self, plan: &mut Planned) -> Result<()> {
+        let mut nodes: BTreeMap<(bool, Vec<String>), Vec<usize>> = BTreeMap::new();
+        for (i, node) in plan.nodes.iter().enumerate().filter(|(_, n)| n.action == Action::Link && !n.broken) {
+            let is_plugin = plan.resolved.library(&node.subject).kind == manifest::Kind::Plugin;
+            nodes.entry((is_plugin, plan.link_flags(&node.subject))).or_default().push(i);
+        }
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        // Side by side, since a compiler may have to run for each.
+        let found: Vec<Mutex<Option<Result<AboutLink>>>> = nodes.iter().map(|_| Mutex::new(None)).collect();
+        let scratch = self.ws.root.join(&self.scratch);
+        let ask = |i: usize| {
+            let (is_plugin, link_flags) = &nodes[i].0;
+            let platform_flags = &plan.resolved.platform_flags;
+            let what = Link { is_plugin: *is_plugin, platform_flags, link_flags, inputs: &[], system_libs: &[] };
+            *found[i].lock().unwrap() = Some(plan.toolchain.about_link(&what, &self.ws.root, &scratch));
+            Ok(Turn::Done(()))
+        };
+        if let Some(e) = schedule(&vec![vec![]; nodes.len()], self.options.jobs, false, ask).into_iter().next() {
+            return Err(e);
+        }
+        for ((_, nodes), about) in nodes.into_iter().zip(found) {
+            let about = about.into_inner().unwrap().expect("it was asked").and_then(|about| {
+                if !plan.linkers.contains_key(&about.linker) {
+                    let linker = plan.toolchain.linker(&about.linker, &self.ws.root, &self.files, self.cache)?;
+                    plan.linkers.insert(about.linker.clone(), linker);
+                }
+                Ok(about)
+            });
+            match about {
+                Ok(about) => {
+                    for i in nodes {
+                        plan.links.insert(plan.nodes[i].subject.clone(), about.clone());
+                    }
+                }
+                Err(e) => {
+                    self.go_on_without(e)?;
+                    nodes.into_iter().for_each(|i| plan.nodes[i].broken = true);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Links `node`'s inputs, in their order, into an executable or a plugin.
     pub(super) fn link(&self, plan: &Planned, node: &Node, inputs: &[Made]) -> Result<Turn<Made>> {
         let name = &node.subject;
-        let (linker, linker_id) = plan.linker.as_ref().expect("found if anything is linked");
+        let about_link = &plan.links[name];
+        let linker = &plan.linkers[&about_link.linker];
         // Named by their contents, so that no other build changes them, and the same in every checkout.
         let program = plan.resolved.library(name);
         let (mut objects, mut listed) = (Vec::new(), Vec::new());
@@ -24,33 +71,31 @@ impl Runner<'_> {
                 (None, object) => (object.expect("a link's inputs are objects and archives"), "o"),
             };
             let path = layout::link_input(blob, ending);
-            match input.archive {
-                Some(_) if is_whole(plan, program, &plan.nodes[*from].library) => listed.extend(whole(&path)),
-                _ => listed.push(path.clone()),
-            }
+            let whole = input.archive.is_some() && is_whole(plan, program, &plan.nodes[*from].library);
+            listed.push(LinkInput { path: path.clone(), whole });
             objects.push((blob, path));
         }
         let parts: Vec<_> = std::iter::once(program).chain(plan.resolved.linked(name)).collect();
 
-        let mut args = plan.toolchain.base_flags.clone();
-        args.extend(plan.resolved.platform_flags.iter().cloned());
-        // Those are for compiling, and a link has no use for many of them.
-        args.extend(["-Wno-unused-command-line-argument".to_string(), format!("--ld-path={linker}")]);
-        if program.kind == manifest::Kind::Plugin {
-            args.push(if cfg!(target_os = "macos") { "-bundle" } else { "-shared" }.into());
-        }
-        args.extend(plan.resolved.link_flags.iter().cloned());
-        args.extend(parts.iter().flat_map(|p| &p.link_flags).cloned());
-        let flags = args.clone();
-        args.extend(listed);
-        args.extend(parts.iter().flat_map(|p| &p.system_libs).map(|l| format!("-l{l}")));
+        let system: Vec<&str> = parts.iter().flat_map(|p| &p.system_libs).map(|l| l.as_str()).collect();
+        let what = Link {
+            is_plugin: program.kind == manifest::Kind::Plugin,
+            platform_flags: &plan.resolved.platform_flags,
+            link_flags: &plan.link_flags(name),
+            inputs: &listed,
+            system_libs: &system,
+        };
+        let LinkArguments { flags, all: args } = plan.toolchain.link_arguments(&what, linker);
+
+        let mut flag_files = self.named_files(flags::may_read(&flags));
+        flag_files.extend(about_link.hidden_files.iter().cloned());
 
         let mut key = Key::new("link 2");
         key.add(plan.toolchain.id);
-        key.add(linker_id);
+        key.add(linker.id);
         key.add(name);
         args.iter().for_each(|a| key.add(a));
-        let key = self.with_flag_files(key.finish(), &flags)?;
+        let key = self.with_files(key.finish(), &flag_files)?;
         let what = format!("link {name}");
         // Apple's debugger finds the debug information in them, whoever linked the program.
         if cfg!(target_os = "macos") {
@@ -68,12 +113,11 @@ impl Runner<'_> {
         let run = || {
             let mut about = why::Parts::new(&flags);
             about.add("the toolchain", plan.toolchain.id);
-            about.add("the linker", linker_id);
-            let system: Vec<&str> = parts.iter().flat_map(|p| &p.system_libs).map(|l| l.as_str()).collect();
+            about.add("the linker", linker.id);
             about.add("the list of system libraries", system.join(" "));
             self.add_inputs(&mut about, plan, node, inputs);
-            for path in self.flag_files(&flags) {
-                about.file(&path, self.files.hash(&path)?);
+            for path in &flag_files {
+                about.file(path, self.files.hash(path)?);
             }
             self.begin(&id, &about);
             self.place_inputs(&objects)?;
@@ -86,7 +130,7 @@ impl Runner<'_> {
                 }
                 std::thread::sleep(Duration::from_millis(30));
             };
-            self.check_unchanged(self.flag_files(&flags).iter())?;
+            self.check_unchanged(flag_files.iter())?;
             self.show(key, &what, &made.said);
             self.record(key, made.clone())?;
             about.found(&made.deps, &made.absent);
@@ -138,29 +182,15 @@ impl Runner<'_> {
     fn run_link(&self, plan: &Planned, name: &str, args: &[String]) -> Result<Option<(Generated, u64)>> {
         let root = &self.ws.root;
         let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
-        let (out, list) = (format!("{aside}.out"), format!("{aside}.d"));
-        let mut args = args.to_vec();
         // One that comes to be there, even during the link, could be found first.
-        let absent = candidates(&args).into_iter().filter(|path| !root.join(path).exists()).collect();
-        if cfg!(target_os = "macos") {
-            // The debug information names the objects, which should not depend on the checkout.
-            args.extend([format!("-Wl,-dependency_info,{list}"), "-Wl,-oso_prefix,.".into()]);
-        } else {
-            args.push(format!("-Wl,--dependency-file={list}"));
-        }
-        args.extend(["-o".to_string(), out.clone()]);
+        let absent = candidates(args).into_iter().filter(|path| !root.join(path).exists()).collect();
+        let linking = plan.toolchain.link(args, &aside, root);
         let start = SystemTime::now();
-        let program = plan.toolchain.clang.clone();
-        let cmd = Cmd { program, args, cwd: root.clone(), env: Default::default(), long: Long::File };
-        let (done, said) = self.run(&cmd, &format!("link {name}"))?;
+        let (done, said) = self.run(&linking.cmd, &format!("link {name}"))?;
 
-        let listed =
-            std::fs::read(root.join(&list)).map_err(|e| Error(format!("the link of {name} listed no files: {e}")))?;
-        let read = if cfg!(target_os = "macos") {
-            parse_dependency_info(&listed)
-        } else {
-            parse_depfile(&String::from_utf8_lossy(&listed))
-        };
+        let listed = std::fs::read(root.join(&linking.list))
+            .map_err(|e| Error(format!("the link of {name} listed no files: {e}")))?;
+        let read = plan.toolchain.read_link_list(&listed);
         let mut deps: Vec<(String, Hash)> = Vec::new();
         for path in read {
             let path = files::normal(&within(root, &path));
@@ -178,8 +208,8 @@ impl Runner<'_> {
         }
         deps.sort();
         deps.dedup();
-        let outputs = vec![(name.to_string(), self.cache.put_file(&root.join(&out))?)];
-        for file in [out, list] {
+        let outputs = vec![(name.to_string(), self.cache.put_file(&root.join(&linking.output))?)];
+        for file in [linking.output, linking.list] {
             let _ = std::fs::remove_file(root.join(file));
         }
         Ok(Some((Generated { deps, absent, outputs, said }, done.peak_bytes)))
@@ -216,14 +246,6 @@ pub(super) fn is_whole(plan: &Planned, program: &Library, library: &str) -> bool
     program.whole.iter().any(|whole| whole == library || Some(whole.as_str()) == original)
 }
 
-/// The arguments that link every object of the archive at `path`.
-fn whole(path: &str) -> Vec<String> {
-    if cfg!(target_os = "macos") {
-        return vec![format!("-Wl,-force_load,{path}")];
-    }
-    vec!["-Wl,--whole-archive".into(), path.into(), "-Wl,--no-whole-archive".into()]
-}
-
 /// The files in the folders of `args`' `-L` that could be a library of its `-l`.
 fn candidates(args: &[String]) -> Vec<String> {
     let parts = flags::parts(args);
@@ -255,22 +277,4 @@ fn candidates(args: &[String]) -> Vec<String> {
         .iter()
         .flat_map(|folder| names.iter().map(move |name| format!("{folder}/{name}")))
         .collect()
-}
-
-/// The files Apple's linker says it read. Each record is a byte that tells its kind, a path and a zero.
-fn parse_dependency_info(bytes: &[u8]) -> Vec<String> {
-    const READ: u8 = 0x10;
-    let records = bytes.split(|b| *b == 0).filter_map(|record| record.split_first());
-    records.filter(|(kind, _)| **kind == READ).map(|(_, path)| String::from_utf8_lossy(path).into_owned()).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_dependency_info() {
-        let text = b"\x00ld-1200\0\x10/usr/lib/a.dylib\0\x11/none/b.dylib\0\x10m.o\0\x40out\0";
-        assert_eq!(parse_dependency_info(text), ["/usr/lib/a.dylib", "m.o"]);
-    }
 }

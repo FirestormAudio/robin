@@ -22,8 +22,8 @@ robin query debug | jq '.targets[].sources[] | select(.reads | index("src/config
 | `targets` | An object with each target by its name |
 | `tests` | An object with each test by its name. With targets on the command line, only the tests that run one of those in the document |
 
-Paths are relative to the workspace, and those outside it are absolute. Paths in flags are as Clang gets them, which
-runs in the workspace's folder.
+Paths are relative to the workspace, and those outside it are absolute. Paths in flags are as the compiler gets them,
+which runs in the workspace's folder.
 
 ### Targets
 

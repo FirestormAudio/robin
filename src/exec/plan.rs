@@ -1,11 +1,15 @@
 //! Gets a build ready to run: runs its commands, scans its sources and orders its actions.
 use super::commands::Commands;
 use super::*;
+use crate::compiler::Compiler;
 
 impl Runner<'_> {
     pub(super) fn plan(&self, request: &Request) -> Result<Planned> {
         let mut resolved = request.resolved.clone();
         let toolchain = toolchain::open(self.ws, &resolved.toolchain, &self.files, self.cache)?;
+        for flags in [&resolved.platform_flags, &resolved.link_flags] {
+            toolchain.refuse_flags(flags).map_err(|e| Error(format!("build `{}`: {e}", resolved.build)))?;
+        }
         let pool: BTreeSet<String> =
             graph::reachable(&resolved, &request.targets).into_iter().map(String::from).collect();
         resolved.libraries.retain(|l| pool.contains(&l.name) || !uses_commands(l));
@@ -30,7 +34,9 @@ impl Runner<'_> {
                     *flag = commands.fill(flag)?;
                     refuse_indirect(flag).map_err(|e| Error(format!("library `{}`: {e}", unit.library)))?;
                 }
-                Ok(())
+                let refused = [&unit.context_flags, &unit.local_flags].map(|flags| toolchain.refuse_flags(flags));
+                let refused = refused.into_iter().collect::<Result<()>>();
+                refused.map_err(|e| Error(format!("library `{}`: {e}", unit.library)))
             };
             if let Err(e) = fill() {
                 self.go_on_without(e)?;
@@ -41,7 +47,7 @@ impl Runner<'_> {
             }
         }
         for library in libraries.iter().filter(|l| pool.contains(&l.name)) {
-            // Clang says nothing of a folder that is not there. One in a command's outputs is that command's affair.
+            // Compilers say nothing of a folder that is not there. One in a command's outputs is that command's affair.
             let missing = |dir: &&String| !dir.contains('{') && !self.ws.root.join(dir).is_dir();
             if let Some(dir) = library.include_dirs.iter().find(missing) {
                 fail!(
@@ -54,14 +60,16 @@ impl Runner<'_> {
         }
         for library in &mut libraries {
             if let Some(size) = library.unity {
-                library.units = self.batch(&library.name, std::mem::take(&mut library.units), size)?;
+                library.units =
+                    self.batch(toolchain.compiler, &library.name, std::mem::take(&mut library.units), size)?;
             }
             let mut fill = || -> Result<()> {
                 for flag in library.link_flags.iter_mut() {
                     *flag = commands.fill(flag)?;
                     refuse_indirect(flag).map_err(|e| Error(format!("{} `{}`: {e}", library.kind, library.name)))?;
                 }
-                Ok(())
+                let refused = toolchain.refuse_flags(&library.link_flags);
+                refused.map_err(|e| Error(format!("{} `{}`: {e}", library.kind, library.name)))
             };
             if let Err(e) = fill() {
                 self.go_on_without(e)?;
@@ -107,10 +115,11 @@ impl Runner<'_> {
             let one = |i: usize| -> Result<Turn<()>> {
                 let Unit { source, language, local_flags, .. } = wanted[i].unit;
                 let flags = wanted[i].context_flags.iter().chain(local_flags);
-                let args = self.arguments(&common, *language, source, flags)?;
-                let key = self.with_flag_files(scanner.key(&args, source)?, &args)?;
+                let args = self.arguments(&toolchain, &common, *language, source, flags)?;
+                let flag_files = self.flag_files(&toolchain, &args)?;
+                let key = self.with_files(scanner.key(&args, source)?, &flag_files)?;
                 let run = || {
-                    let done = scanner.scan(key, &args, source)?;
+                    let done = scanner.scan(key, &args, source, &flag_files)?;
                     self.scans.fetch_add(1, Ordering::Relaxed);
                     Ok(done)
                 };
@@ -135,7 +144,7 @@ impl Runner<'_> {
                     Some(done) => return done,
                     None => {}
                 }
-                let failed = Some(self.is_module_unit(&wanted[i].unit.source).unwrap_or(true));
+                let failed = Some(self.look(&wanted[i].unit.source).map_or(true, |look| look.is_module_unit));
                 *found[i].lock().unwrap() = Some(Scan { failed, ..Scan::default() });
                 Ok(Turn::Done(()))
             };
@@ -149,21 +158,34 @@ impl Runner<'_> {
         let asks = graph::Asks { importer: &importer, problems: self.problems.as_ref() };
         let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all, &asks)?;
         let build = resolved.build.clone();
-        Ok(Planned { build, toolchain, common, nodes, linker: None, resolved, wanted: request.targets.clone() })
+        Ok(Planned {
+            build,
+            toolchain,
+            common,
+            nodes,
+            links: BTreeMap::new(),
+            linkers: BTreeMap::new(),
+            resolved,
+            wanted: request.targets.clone(),
+        })
     }
 
     /// Puts the C++ units of a library in batches of `size`, in their order and after those that have to stay by
     /// themselves. Each batch is a file that includes its sources.
-    fn batch(&self, library: &str, units: Vec<Unit>, size: usize) -> Result<Vec<Unit>> {
+    fn batch(&self, compiler: Compiler, library: &str, units: Vec<Unit>, size: usize) -> Result<Vec<Unit>> {
         let (mut alone, mut together) = (Vec::new(), Vec::new());
         for unit in units {
-            // A module's declaration has to come first in its file.
             let joins = unit.language == Language::Cxx && !unit.special && !unit.broken;
             let joins = joins
-                && match self.is_module_unit(&unit.source) {
+                && match self.look(&unit.source) {
                     // Its scan will say what is wrong with it.
                     Err(_) if self.problems.is_some() => false,
-                    is_module => !is_module?,
+                    // A module's declaration has to come first in its file. The headers of the next source in the
+                    // batch would come after the imports of this one.
+                    look => {
+                        let look = look?;
+                        !look.is_module_unit && (compiler.reads_headers_after_imports() || !look.has_import)
+                    }
                 };
             if joins { together.push(unit) } else { alone.push(unit) }
         }
@@ -186,6 +208,16 @@ impl Runner<'_> {
         Ok(alone)
     }
 
+    /// The sources in the batch that `source` is. None if it is something else.
+    pub(super) fn batched(&self, source: &str) -> Vec<String> {
+        if files::inside(source, layout::GEN).is_none() {
+            return vec![];
+        }
+        // A file that a command made may be there too, but has more in it.
+        let list = std::fs::read_to_string(self.ws.root.join(source)).unwrap_or_default();
+        list.lines().map(|line| included(line).map(String::from)).collect::<Option<_>>().unwrap_or_default()
+    }
+
     /// Which source imports `module`, as messages name it: of a batch, those in it that do.
     fn importer(&self, source: &str, module: &str) -> String {
         if files::inside(source, layout::GEN).is_none() {
@@ -193,7 +225,7 @@ impl Runner<'_> {
         }
         let read = |path: &str| std::fs::read_to_string(self.ws.root.join(path)).unwrap_or_default();
         let list = read(source);
-        let all: Vec<&str> = list.lines().filter_map(|l| l.strip_prefix("#include \"")?.strip_suffix('"')).collect();
+        let all: Vec<&str> = list.lines().filter_map(included).collect();
         let named: Vec<&str> = all.iter().filter(|s| imports(&read(s), module)).copied().collect();
         match (named.as_slice(), all.as_slice()) {
             ([], []) => source.into(),
@@ -202,6 +234,11 @@ impl Runner<'_> {
             (named, _) => named.join(" or "),
         }
     }
+}
+
+/// The file that a line of a batch includes.
+fn included(line: &str) -> Option<&str> {
+    line.strip_prefix("#include \"")?.strip_suffix('"')
 }
 
 fn uses_commands(library: &crate::resolve::Library) -> bool {

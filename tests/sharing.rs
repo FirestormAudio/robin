@@ -232,12 +232,12 @@ fn second_checkout_runs_nothing() {
     second.root = place.join("w");
     common::copy(&first.root, &second.root);
     second.cache = first.cache.clone();
-    let toolchains = [first.dir.path().join("llvm"), place.join("llvm")];
-    toolchains.iter().for_each(|t| common::copy_llvm(t));
+    let toolchains = [first.dir.path().join("tools"), place.join("tools")];
+    toolchains.iter().for_each(|t| common::copy_toolchain(t));
     let build = |s: &Space, toolchain: &Path| {
         let report = s.dir.path().join("report.json");
         let mut command = s.command(&["debug", "release", "--report"]);
-        let out = command.arg(&report).env("ROBIN_TEST_LLVM", toolchain).output().unwrap();
+        let out = command.arg(&report).env(common::root_variable(), toolchain).output().unwrap();
         assert!(out.status.success(), "{}", common::stderr(&out));
         serde_json::from_slice::<Report>(&std::fs::read(report).unwrap()).unwrap()
     };
@@ -255,6 +255,9 @@ fn second_checkout_runs_nothing() {
 #[cfg(unix)]
 #[test]
 fn checkouts_with_toolchains_of_their_own_share() {
+    if common::only_clang("libc++ and where Clang looks for it") {
+        return;
+    }
     let cache = tempfile::tempdir().unwrap();
     let build = |_| {
         let mut s = Space::empty();
@@ -265,7 +268,7 @@ fn checkouts_with_toolchains_of_their_own_share() {
         );
         s.put("a/robin.toml", "[library.a]\nsources = [\"a.cpp\"]\n");
         s.put("a/a.cpp", "#include <vector>\nint a = in_vector();\n");
-        common::copy_llvm(&s.root.join("llvm"));
+        common::copy_toolchain(&s.root.join("llvm"));
         s.put("llvm/include/c++/v1/vector", "#pragma once\ninline int in_vector() { return 1; }\n");
         let report = s.build(&["debug"]);
         // Windows tells a program where it really is, whatever it was started as.
@@ -287,11 +290,17 @@ fn checkouts_with_toolchains_of_their_own_share() {
 /// Windows' object files have room for the time.
 #[test]
 fn objects_for_windows_do_not_say_when_they_were_made() {
+    if common::only_clang("--target chooses the system for Clang alone") {
+        return;
+    }
     let build = || {
         let s = Space::empty();
         s.put(
             "robin.toml",
-            "[toolchain.t]\nroot = [\"$ROBIN_TEST_LLVM\", \"/usr\"]\n\n[platform.windows]\ntoolchain = \"t\"\nflags = [\"--target=thumbv7-pc-windows-msvc\", \"-Werror\"]\n\n[profile.dev]\n\n[build.debug]\nplatform = \"windows\"\nprofile = \"dev\"\n\n[library.a]\nsources = [\"a.cpp\", \"b.c\", \"c.S\", \"d.s\"]\n",
+            &format!(
+                "[toolchain.t]\n{}\n\n[platform.windows]\ntoolchain = \"t\"\nflags = [\"--target=thumbv7-pc-windows-msvc\", \"-Werror\"]\n\n[profile.dev]\n\n[build.debug]\nplatform = \"windows\"\nprofile = \"dev\"\n\n[library.a]\nsources = [\"a.cpp\", \"b.c\", \"c.S\", \"d.s\"]\n",
+                common::toolchain()
+            ),
         );
         s.put("a.cpp", "int a() { return 1; }\n");
         s.put("b.c", "int b(void) { return 1; }\n");
@@ -311,12 +320,15 @@ fn a_toolchain_can_be_found_from_a_folder_that_a_variable_names() {
     let s = Space::empty();
     s.put(
         "robin.toml",
-        "[toolchain.own]\nroot = [\"$OTHER_LLVM\", \"$SHARED/tools/llvm\", \"tools/llvm\"]\nlinks = { more = [\"$SHARED/tools/more\", \"tools/more\"] }\n\n[platform.host]\ntoolchain = \"own\"\nflags = [\"-std=c++23\", \"-isystem\", \"{more}\"]\n\n[profile.dev]\n\n[build.debug]\nplatform = \"host\"\nprofile = \"dev\"\n",
+        &format!(
+            "[toolchain.own]\n{}\nlinks = {{ more = [\"$SHARED/tools/more\", \"tools/more\"] }}\n\n[platform.host]\ntoolchain = \"own\"\nflags = [\"-std=c++23\", \"-isystem\", \"{{more}}\"]\n\n[profile.dev]\n\n[build.debug]\nplatform = \"host\"\nprofile = \"dev\"\n",
+            common::toolchain_at("[\"$OTHER_LLVM\", \"$SHARED/tools/llvm\", \"tools/llvm\"]")
+        ),
     );
     s.put("a/robin.toml", "[library.a]\nsources = [\"a.cpp\"]\n");
     s.put("a/a.cpp", "#include <which.h>\nint a = WHICH;\n");
     let shared = s.dir.path().join("shared");
-    common::copy_llvm(&shared.join("tools/llvm"));
+    common::copy_toolchain(&shared.join("tools/llvm"));
     std::fs::create_dir_all(shared.join("tools/more")).unwrap();
     std::fs::write(shared.join("tools/more/which.h"), "#define WHICH 1\n").unwrap();
     let compiled = ["archive a", "compile a/a.cpp"];
@@ -380,7 +392,11 @@ fn outputs_contain_no_checkout_path() {
 fn checkouts_build_the_same_bytes() {
     let build = || {
         let s = Space::small();
-        s.edit("robin.toml", "speed = [\"-O2\"]", "speed = [\"-O2\"]\nflags = [\"-g\"]\nlto = \"thin\"");
+        s.edit("robin.toml", "speed = [\"-O2\"]", "speed = [\"-O2\"]\nflags = [\"-g\"]");
+        // Robin has it for Clang only.
+        if !common::gcc() {
+            s.edit("robin.toml", "[profile.opt]", "[profile.opt]\nlto = \"thin\"");
+        }
         s.edit("robin.toml", "flags = [\"-std=c++23\",", "cxx_flags = [\"-std=c++23\"]\nflags = [");
         let python = "\n[tool.python]\nfind = [\"python3\", \"python\"]\n\n[command.gen]\nrun = [\"{python}\", \"gen.py\", \"{out}\"]\ninputs = [\"gen.py\"]\noutputs = [\"made.cpp\"]\n";
         s.put("robin.toml", &(s.read("robin.toml") + python));
@@ -412,7 +428,8 @@ fn checkouts_build_the_same_bytes() {
     assert_eq!(Command::new(second.root.join(".robin/out/release/prog")).status().unwrap().code(), Some(1));
 }
 
-/// Flags that Robin lets a BMI and its importer differ in. Clang must agree, and the object must not depend on it.
+/// Flags that Robin lets a BMI and its importer differ in. The compiler must agree, and the object must not depend on
+/// it.
 #[test]
 fn ignorable_flags_are_safe() {
     let dir = tempfile::tempdir().unwrap();
@@ -422,21 +439,33 @@ fn ignorable_flags_are_safe() {
         "export module m;\nexport template <class T> struct S { T v; virtual ~S() {} };\nexport inline int f(int x) { return x + 1; }\n",
     );
     put("u.cpp", "import m;\nint g() { S<int> s{}; return f(s.v); }\n");
-    let clang = |args: &[&str]| {
-        let out = Command::new(common::llvm("clang++")).args(args).current_dir(dir.path()).output().unwrap();
+    // GCC finds the BMI of `m` in a file that a variable names.
+    let compile = |args: &[&str], bmi: &str| {
+        put("modules.map", &format!("m {bmi}\n"));
+        let mut command = Command::new(common::program(&common::compiler()));
+        command.args(args).env("CXX_MODULE_MAPPER", "modules.map").current_dir(dir.path());
+        let out = command.output().unwrap();
         // A module's templates are judged by the warnings its own BMI was built with, so -Weverything may speak up.
         let quiet =
             out.stderr.is_empty() || args.contains(&"-Weverything") || args.contains(&"-fmodule-file=m=with.pcm");
         assert!(out.status.success() && quiet, "{args:?}: {}", common::stderr(&out));
     };
+    let gcc = common::gcc();
     let base = ["-std=c++23", "-g", "-O1", "-Werror"];
     let bmi = |flag: &[&str], out: &str| {
-        clang(&[&base[..], flag, &["--precompile-reduced-bmi", "m.cppm", "-o", out]].concat());
+        let how: &[&str] = if gcc {
+            &["-fmodules", "-fmodule-only", "-x", "c++", "-c", "m.cppm"]
+        } else {
+            &["--precompile-reduced-bmi", "m.cppm", "-o", out]
+        };
+        compile(&[&base[..], flag, how].concat(), out);
     };
-    let object = |flag: &[&str], bmi: &str| {
-        clang(&[&base[..], flag, &[&format!("-fmodule-file=m={bmi}"), "-c", "u.cpp", "-o", "u.o"]].concat());
+    let object_with = |base: &[&str], flag: &[&str], bmi: &str| {
+        let how = if gcc { "-fmodules" } else { &format!("-fmodule-file=m={bmi}") };
+        compile(&[base, flag, &[how, "-c", "u.cpp", "-o", "u.o"]].concat(), bmi);
         std::fs::read(dir.path().join("u.o")).unwrap()
     };
+    let object = |flag: &[&str], bmi: &str| object_with(&base, flag, bmi);
     bmi(&[], "plain.pcm");
     let wanted = object(&[], "plain.pcm");
     for flag in [
@@ -453,16 +482,27 @@ fn ignorable_flags_are_safe() {
         "-fdiagnostics-show-template-tree",
         "-fmessage-length=80",
     ] {
+        // These are Clang's.
+        if gcc && ["-Weverything", "-fcolor-diagnostics", "-fdiagnostics-absolute-paths"].contains(&flag) {
+            continue;
+        }
         assert!(robin::flags::context_flags(&[flag.into()]).is_empty(), "{flag} is not ignorable");
         // -Weverything objects to the test itself.
         let flag: &[&str] = if flag == "-Weverything" { &[flag, "-Wno-error"] } else { &[flag] };
         bmi(flag, "with.pcm");
         assert!(object(&[], "with.pcm") == wanted, "{flag:?} on the BMI");
-        assert!(object(flag, "plain.pcm").len() == wanted.len(), "{flag:?} on the importer");
+        if gcc {
+            // With -g, its objects name the flags they were made with.
+            let base = base.map(|f| if f == "-g" { "-g0" } else { f });
+            let [without, with] = [&[], flag].map(|flag| object_with(&base, flag, "plain.pcm"));
+            assert!(without == with, "{flag:?} on the importer");
+        } else {
+            assert!(object(flag, "plain.pcm").len() == wanted.len(), "{flag:?} on the importer");
+        }
     }
 }
 
-/// How many compilers and scanners work in `roots` at one moment. Only Linux can tell. Asking clang for a path does
+/// How many compilers and scanners work in `roots` at one moment. Only Linux can tell. Asking one for a path does
 /// not count: Robin does that once in a build, outside the budget, and it takes milliseconds.
 ///
 /// Looking at every process takes a while, in which one may end and the next begin. Those seen both times ran at the
@@ -472,7 +512,9 @@ fn compilers(roots: &[&Path]) -> (usize, bool) {
         let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
         let ours = all.filter(|process| {
             let read = |link: &str| std::fs::read_link(process.path().join(link)).unwrap_or_default();
-            read("exe").file_name().is_some_and(|n| n.to_string_lossy().contains("clang"))
+            // GCC's driver starts the others, and waits for them.
+            let wanted = if common::gcc() { "g++" } else { "clang" };
+            read("exe").file_name().is_some_and(|n| n.to_string_lossy().contains(wanted))
                 && roots.contains(&read("cwd").as_path())
                 && !std::fs::read_to_string(process.path().join("cmdline"))
                     .is_ok_and(|line| line.contains("-print-") || line.contains("-fsyntax-only"))

@@ -1,8 +1,9 @@
 //! Turns the manifests and a build name into compile units with their flags.
+use crate::compiler::Compiler;
 use crate::flags::{TAKES_VALUE, includes_file};
 use crate::manifest::{
-    BUILT_IN, Command, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, Value, When, Workspace, glob,
-    lists,
+    BUILT_IN, Command, CompilerName, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, Value, When,
+    Workspace, glob, lists,
 };
 use crate::{Error, Result, fail, files, layout};
 use globset::GlobMatcher;
@@ -93,12 +94,14 @@ pub struct Cargo {
     pub target: Option<String>,
 }
 
-/// `{name}` for a command, a tool or `{clang}` is still in the strings here: its value is known only once it has run.
+/// `{name}` for a command, a tool or `{cxx}` is still in the strings here: its value is known only once it has run.
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub build: String,
     pub profile: String,
     pub toolchain: String,
+    /// The toolchain's.
+    pub compiler: CompilerName,
     /// Every option's value.
     pub options: BTreeMap<String, Value>,
     /// Dependencies come before the libraries that use them.
@@ -120,6 +123,17 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// Fails if this build cannot run the command `name`. `{clang}` is asked of those that run, as a workspace with
+    /// toolchains of both kinds can have commands that only its Clang builds use.
+    pub fn check_command(&self, name: &str) -> Result<()> {
+        let gcc = matches!(self.compiler, CompilerName::Gcc { .. });
+        if gcc && self.commands[name].run.iter().any(|arg| arg.contains("{clang}")) {
+            let toolchain = &self.toolchain;
+            fail!("`{{clang}}` is Clang, and toolchain `{toolchain}` is GCC; `{{cxx}}` is the compiler of either");
+        }
+        Ok(())
+    }
+
     pub fn library(&self, name: &str) -> &Library {
         self.libraries.iter().find(|l| l.name == name).expect("dependencies are checked on loading")
     }
@@ -194,6 +208,9 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
     }
     let platform = &ws.platforms[&chosen.platform];
     let profile = &ws.profiles[&chosen.profile];
+    let toolchain = &platform.toolchain;
+    let checked = Compiler::of(&ws.toolchains[toolchain].compiler).check_can_build(profile);
+    checked.map_err(|e| in_file("robin.toml", &format!("build `{build}`: toolchain `{toolchain}`"), e))?;
     let active = Active {
         ws,
         build,
@@ -297,6 +314,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         build: build.into(),
         profile: chosen.profile.clone(),
         toolchain: platform.toolchain.clone(),
+        compiler: ws.toolchains[&platform.toolchain].compiler.clone(),
         options: active.options.clone(),
         libraries,
         elsewhere: ws
@@ -952,6 +970,24 @@ flags = ["-second"]
             "-file",
         ];
         assert_eq!(unit(&r.unwrap(), "a.cpp").context_flags, expected);
+    }
+
+    // Elsewhere it is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_of_a_gcc_build_cannot_ask_for_clang() {
+        let text = "[toolchain.g]\nroot = \"/usr\"\ncompiler = \"g++\"\n[platform.gcc]\ntoolchain = \"g\"\n\
+            [build.gnu]\nplatform = \"gcc\"\nprofile = \"debug\"\n\
+            [command.old]\nrun = [\"{clang}\", \"-E\"]\noutputs = [\"o\"]\n\
+            [command.new]\nrun = [\"{cxx}\", \"-E\"]\noutputs = [\"o\"]\n";
+        // Only a command that runs matters, as other builds may need the rest.
+        let gnu = build(text, "gnu").unwrap();
+        gnu.check_command("new").unwrap();
+        let said = gnu.check_command("old").unwrap_err().to_string();
+        assert!(said.contains("`{clang}`") && said.contains("`{cxx}`") && said.contains("toolchain `g`"), "{said}");
+        let clang = build(text, "dev").unwrap();
+        clang.check_command("old").unwrap();
+        clang.check_command("new").unwrap();
     }
 
     #[test]

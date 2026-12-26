@@ -29,8 +29,70 @@ impl Report {
     }
 }
 
+/// Whether ROBIN_TEST_COMPILER asks for GCC in place of Clang.
+pub fn gcc() -> bool {
+    match std::env::var("ROBIN_TEST_COMPILER").as_deref() {
+        Err(_) | Ok("" | "clang") => false,
+        Ok("gcc") => true,
+        Ok(other) => panic!("ROBIN_TEST_COMPILER is clang or gcc, not `{other}`"),
+    }
+}
+
+/// True if the tests run with GCC, for a test that is only about Clang, for the reason that `why` gives.
+pub fn only_clang(why: &str) -> bool {
+    if gcc() {
+        println!("skipped with GCC: {why}");
+    }
+    gcc()
+}
+
+/// The variable that says where the toolchain is, if not in `/usr`.
+pub fn root_variable() -> &'static str {
+    if gcc() { "ROBIN_TEST_GCC_ROOT" } else { "ROBIN_TEST_LLVM" }
+}
+
+/// What a `[toolchain.<name>]` of the tests starts with.
+pub fn toolchain() -> String {
+    toolchain_at(&format!("[\"${}\", \"/usr\"]", root_variable()))
+}
+
+/// The same for one whose `root` is another, as it is written in robin.toml.
+pub fn toolchain_at(root: &str) -> String {
+    // Clang's is the default.
+    let compiler = if gcc() { format!("\ncompiler = \"{}\"", compiler()) } else { String::new() };
+    format!("root = {root}{compiler}")
+}
+
+/// The compiler's name in the toolchain's `bin`.
+pub fn compiler() -> String {
+    if gcc() { std::env::var("ROBIN_TEST_GCC").unwrap_or("g++".into()) } else { "clang++".into() }
+}
+
+/// What stands for the compiler in the arguments of a command.
+pub fn compiler_in_braces() -> &'static str {
+    if gcc() { "{cxx}" } else { "{clang}" }
+}
+
 /// The compiler as a printed command shows it, after its folder.
-pub const CLANG: &str = if cfg!(windows) { "clang++.exe " } else { "clang++ " };
+pub fn shown_compiler() -> String {
+    format!("{}{} ", compiler(), std::env::consts::EXE_SUFFIX)
+}
+
+/// The archiver's name in the toolchain's `bin`.
+pub fn archiver() -> String {
+    if !gcc() {
+        return "llvm-ar".into();
+    }
+    let compiler = compiler();
+    let (before, after) = compiler.rsplit_once("g++").expect("ROBIN_TEST_GCC has g++ in its name");
+    format!("{before}gcc-ar{after}")
+}
+
+/// The names of all that Robin needs in the toolchain's `bin`.
+pub fn programs() -> Vec<String> {
+    let more: &[&str] = if gcc() { &["as", "ar", "ld"] } else { &["clang-scan-deps"] };
+    [compiler(), archiver()].into_iter().chain(more.iter().map(|name| name.to_string())).collect()
+}
 
 pub struct Space {
     pub dir: tempfile::TempDir,
@@ -46,6 +108,7 @@ impl Space {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         copy(&fixtures.join("small"), &root);
         let space = Space { dir, root, cache };
+        space.edit("robin.toml", "root = [\"$ROBIN_TEST_LLVM\", \"/usr\"]", &toolchain());
         // Robin only cross-compiles on Windows, so there the fixture gets a small library of its own.
         if cfg!(windows) || std::env::var_os("ROBIN_TEST_SMALL_STD").is_some() {
             copy(&fixtures.join("small-std"), &space.root.join("std"));
@@ -193,19 +256,28 @@ pub fn copy(from: &Path, to: &Path) {
     }
 }
 
-pub fn llvm(tool: &str) -> PathBuf {
-    Path::new(&std::env::var("ROBIN_TEST_LLVM").unwrap_or("/usr".into())).join("bin").join(tool)
+fn root() -> PathBuf {
+    std::env::var(root_variable()).unwrap_or("/usr".into()).into()
+}
+
+/// Where a program of the toolchain is.
+pub fn program(name: &str) -> PathBuf {
+    root().join("bin").join(name)
 }
 
 /// A copy of the toolchain, somewhere else.
-pub fn copy_llvm(to: &Path) {
-    let root = PathBuf::from(std::env::var("ROBIN_TEST_LLVM").unwrap_or("/usr".into()));
+pub fn copy_toolchain(to: &Path) {
+    #[cfg(unix)]
+    if gcc() {
+        return copy_gcc(to);
+    }
+    let root = root();
     fs::create_dir_all(to.join("bin")).unwrap();
-    for tool in ["clang++", "clang-scan-deps", "llvm-ar"] {
+    for tool in programs() {
         let tool = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
         fs::copy(root.join("bin").join(&tool), to.join("bin").join(&tool)).unwrap();
     }
-    let out = Command::new(llvm("clang++")).args(["--no-default-config", "-print-resource-dir"]).output().unwrap();
+    let out = Command::new(program("clang++")).args(["--no-default-config", "-print-resource-dir"]).output().unwrap();
     let resources = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
     copy(&resources.join("include"), &to.join("lib/clang").join(resources.file_name().unwrap()).join("include"));
     // Homebrew's has a C++ library of its own.
@@ -222,6 +294,31 @@ pub fn copy_llvm(to: &Path) {
                 fs::copy(entry.path(), to.join("lib").join(name)).unwrap();
             }
         }
+    }
+}
+
+/// Copies a program that is about to be run. Another process does it: if this one had the copy open to write, whatever
+/// another test starts at that moment would have it open too, and nobody can run a file that is being written.
+#[cfg(unix)]
+pub fn copy_program(from: &Path, to: &Path) {
+    assert!(Command::new("cp").arg(from).arg(to).status().unwrap().success());
+}
+
+/// The driver looks for its other parts from the folder it is in itself, where links to them are enough.
+#[cfg(unix)]
+fn copy_gcc(to: &Path) {
+    use std::os::unix::fs::symlink;
+    fs::create_dir_all(to.join("bin")).unwrap();
+    for name in programs() {
+        let place = to.join("bin").join(&name);
+        if [compiler(), archiver()].contains(&name) {
+            copy_program(&program(&name), &place);
+        } else {
+            symlink(program(&name), place).unwrap();
+        }
+    }
+    for entry in fs::read_dir(root()).unwrap().flatten().filter(|entry| entry.file_name() != "bin") {
+        symlink(entry.path(), to.join(entry.file_name())).unwrap();
     }
 }
 

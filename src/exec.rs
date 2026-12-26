@@ -1,13 +1,14 @@
 //! Runs a build: commands, scans, compiles and archives, each only if the cache has no answer.
 use crate::budget::{Budget, Claims, Limits};
 use crate::cache::{Cache, Kind};
+use crate::compiler::{AboutLink, Link, Linker};
 use crate::files::{self, Files, Hash};
 use crate::flags::refuse_indirect;
 use crate::graph::{self, Action, Node, Wanted};
 use crate::manifest::Workspace;
 use crate::process::{Cmd, Done, Long, find_program, run};
 use crate::resolve::{Language, Resolved, Unit, expand};
-use crate::scan::{Scan, Scanner, imports, is_module_unit, parse_depfile};
+use crate::scan::{Scan, Scanner, has_import, imports, is_module_unit, parse_depfile};
 use crate::schedule::{AGAIN, LARGE, SMALL, Turn, schedule};
 use crate::toolchain::{self, Toolchain};
 use crate::{Error, Result, fail, flags, layout, progress, std_provider, tidy, trim, why};
@@ -138,11 +139,13 @@ fn session<T>(
         scans: AtomicUsize::new(0),
         ran: Mutex::default(),
         problems: lenient.then(Mutex::default),
-        module_units: Mutex::default(),
+        looks: Mutex::default(),
         distrusted: Mutex::default(),
         failed_commands: Mutex::default(),
         shown: Mutex::default(),
         flag_files: Mutex::default(),
+        hidden_files: Mutex::default(),
+        checked_compiles: Mutex::default(),
         search_folders: Mutex::default(),
         programs: Mutex::default(),
         placed: Mutex::default(),
@@ -186,7 +189,7 @@ struct Runner<'a> {
     ran: Mutex<Vec<Ran>>,
     /// If the work goes on without what is wrong, what that was.
     problems: Option<Mutex<Vec<String>>>,
-    module_units: Mutex<HashMap<String, bool>>,
+    looks: Mutex<HashMap<String, Look>>,
     /// Sources whose stored scans missed a file that the compiler read.
     distrusted: Mutex<HashSet<String>>,
     /// The commands that failed in this attempt. Several builds may use one.
@@ -195,7 +198,11 @@ struct Runner<'a> {
     shown: Mutex<HashSet<Hash>>,
     /// The file that each flag names, if it names one.
     flag_files: Mutex<HashMap<String, Option<String>>>,
-    /// The folders clang searches, by its path and flags.
+    /// The files that only a compiler can find, by the toolchain and all arguments.
+    hidden_files: Mutex<HashMap<Vec<String>, Vec<String>>>,
+    /// The arguments with which `Toolchain::check_compile` has passed, after the toolchain.
+    checked_compiles: Mutex<HashSet<Vec<String>>>,
+    /// The folders a compiler searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
     placed: Mutex<AllPlaced>,
@@ -210,11 +217,21 @@ struct Planned {
     toolchain: Toolchain,
     common: Common,
     nodes: Vec<Node>,
-    /// Where the linker is and what stands for its contents, if anything is linked.
-    linker: Option<(String, Hash)>,
+    /// By target, what the compiler says of its link.
+    links: BTreeMap<String, AboutLink>,
+    /// By name, those that the links need.
+    linkers: BTreeMap<String, Linker>,
     resolved: Resolved,
     /// The targets asked for.
     wanted: Vec<String>,
+}
+
+impl Planned {
+    /// The flags for linking `target`: the build's, its own and those of what it is linked with.
+    fn link_flags(&self, target: &str) -> Vec<String> {
+        let parts = std::iter::once(self.resolved.library(target)).chain(self.resolved.linked(target));
+        self.resolved.link_flags.iter().chain(parts.flat_map(|p| &p.link_flags)).cloned().collect()
+    }
 }
 
 /// The flags that a build gives every compile.
@@ -225,6 +242,13 @@ struct Common {
     /// What makes `import std` work, for C++ only.
     cxx: Vec<String>,
     module_unit: Vec<String>,
+}
+
+/// What the text of a source shows without a scan.
+#[derive(Clone, Copy)]
+struct Look {
+    is_module_unit: bool,
+    has_import: bool,
 }
 
 /// What an action leaves for those that depend on it.
@@ -261,10 +285,7 @@ impl Runner<'_> {
         for request in requests {
             let ready = || -> Result<Planned> {
                 let mut plan = self.plan(request)?;
-                if plan.nodes.iter().any(|n| n.action == Action::Link) {
-                    let (toolchain, root) = (&plan.resolved.toolchain, &self.ws.root);
-                    plan.linker = Some(toolchain::linker(toolchain, root, &self.files, self.cache)?);
-                }
+                self.prepare_links(&mut plan)?;
                 Ok(plan)
             };
             match ready() {
@@ -370,6 +391,7 @@ impl Runner<'_> {
     /// All that a compile or scan of `source` is given but the source itself, the BMIs and the outputs.
     fn arguments<'f>(
         &self,
+        toolchain: &Toolchain,
         common: &Common,
         language: Language,
         source: &str,
@@ -380,17 +402,23 @@ impl Runner<'_> {
             args.extend(common.cxx.iter().cloned());
         }
         args.extend(flags.cloned());
-        if language == Language::Cxx && self.is_module_unit(source)? {
+        if language == Language::Cxx && self.look(source)?.is_module_unit {
             args.extend(common.module_unit.iter().cloned());
         }
-        // `clang++` would take C for C++. The assembler has no use for many flags, and that is no reason to warn.
-        let kind: &[&str] = match language {
-            Language::Cxx => &[],
-            Language::C => &["-x", "c"],
-            Language::Asm => &["-Wno-unused-command-line-argument", "-x", "assembler"],
-            Language::PreprocessedAsm => &["-Wno-unused-command-line-argument", "-x", "assembler-with-cpp"],
-        };
-        args.extend(kind.iter().map(|k| k.to_string()));
+        let args = toolchain.arguments(language, args);
+        if toolchain.is_compile_in_doubt(language, &args) {
+            let key: Vec<String> = std::iter::once(&toolchain.name).chain(&args).cloned().collect();
+            let mut checked = self.checked_compiles.lock().unwrap();
+            if !checked.contains(&key) {
+                // The check goes by the text of these, which is not to change after it.
+                for path in self.flag_files(toolchain, &args)? {
+                    self.files.hash(&path)?;
+                }
+                let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
+                toolchain.check_compile(language, &args, source, &aside, &self.ws.root)?;
+                checked.insert(key);
+            }
+        }
         Ok(args)
     }
 
@@ -409,32 +437,51 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn is_module_unit(&self, source: &str) -> Result<bool> {
-        if let Some(known) = self.module_units.lock().unwrap().get(source) {
+    fn look(&self, source: &str) -> Result<Look> {
+        if let Some(known) = self.looks.lock().unwrap().get(source) {
             return Ok(*known);
         }
         let bytes =
             std::fs::read(self.ws.root.join(source)).map_err(|e| Error(format!("cannot read {source}: {e}")))?;
-        let answer = is_module_unit(&String::from_utf8_lossy(&bytes));
-        self.module_units.lock().unwrap().insert(source.into(), answer);
-        Ok(answer)
+        let text = String::from_utf8_lossy(&bytes);
+        let look = Look { is_module_unit: is_module_unit(&text), has_import: has_import(&text) };
+        self.looks.lock().unwrap().insert(source.into(), look);
+        Ok(look)
     }
 
-    /// What `toolchain::search_folders` says, asked once in a run. Builds often share their platform.
+    /// What `Toolchain::search_folders` says, asked once in a run. Builds often share their platform.
     fn search_folders(&self, toolchain: &Toolchain, flags: Vec<String>) -> Result<Vec<String>> {
-        let key: Vec<String> = std::iter::once(toolchain.clang.display().to_string()).chain(flags).collect();
+        let key: Vec<String> = std::iter::once(toolchain.cxx.display().to_string()).chain(flags).collect();
         let mut known = self.search_folders.lock().unwrap();
         if let Some(folders) = known.get(&key) {
             return Ok(folders.clone());
         }
-        let folders = toolchain::search_folders(toolchain, &key[1..], &self.ws.root)?;
+        let folders = toolchain.search_folders(&key[1..], &self.ws.root)?;
         known.insert(key, folders.clone());
         Ok(folders)
     }
 
     /// The files that `args`, which are for a compiler or a linker, have it read.
-    fn flag_files(&self, args: &[String]) -> Vec<String> {
-        self.named_files(flags::may_read(args))
+    fn flag_files(&self, toolchain: &Toolchain, args: &[String]) -> Result<Vec<String>> {
+        let mut found = self.named_files(flags::may_read(args));
+        found.extend(self.hidden_files(toolchain, args)?);
+        Ok(found)
+    }
+
+    /// Those files that only the compiler can find. Any of `args` can say where it looks, so they have to be all that
+    /// it gets, but without what is another for each source: it is asked once for the same ones.
+    fn hidden_files(&self, toolchain: &Toolchain, args: &[String]) -> Result<Vec<String>> {
+        if !toolchain.names_hidden_files(args) {
+            return Ok(vec![]);
+        }
+        let key: Vec<String> = std::iter::once(&toolchain.name).chain(args).cloned().collect();
+        let mut known = self.hidden_files.lock().unwrap();
+        if let Some(files) = known.get(&key) {
+            return Ok(files.clone());
+        }
+        let files = toolchain.hidden_files(&key[1..], &self.ws.root, &self.ws.root.join(&self.scratch))?;
+        known.insert(key, files.clone());
+        Ok(files)
     }
 
     /// The files that `parts` name.
@@ -459,8 +506,8 @@ impl Runner<'_> {
     }
 
     /// `key`, with the contents of the files that `args` name.
-    fn with_flag_files(&self, key: Hash, args: &[String]) -> Result<Hash> {
-        self.with_files(key, &self.flag_files(args))
+    fn with_flag_files(&self, toolchain: &Toolchain, key: Hash, args: &[String]) -> Result<Hash> {
+        self.with_files(key, &self.flag_files(toolchain, args)?)
     }
 
     /// `key`, with the contents of `files`.

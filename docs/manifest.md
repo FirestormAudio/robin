@@ -43,10 +43,11 @@ sysroot = "xcrun"
 
 | Field | Meaning |
 |---|---|
-| `root` | The [folder](#where-a-toolchain-is) that holds `bin/clang++` |
+| `root` | The [folder](#where-a-toolchain-is) whose `bin` has the compiler |
+| `compiler` | The name of the compiler in `bin`. `clang++`, the default, is Clang. Any other name with `clang` in it is an error, as `root` says which Clang to take. Any other name with `g++` in it, such as `g++-16` or `arm-none-eabi-g++`, is [GCC](#gcc). All others are errors |
 | `links` | More [folders](#where-a-toolchain-is), by names that then stand for them in braces: `links = { runtimes = "lib/runtimes" }` |
 | `sysroot` | The folder with the system's headers and libraries, or `"xcrun"` for the one that Xcode's tools name, which does nothing on other systems |
-| `flags` | Flags for every compile and link, before all others |
+| `flags` | Flags for every compile and link, before all others. With GCC, `-B` can only be here |
 | `std` | Where `import std` comes from |
 
 ### Where a toolchain is
@@ -62,13 +63,54 @@ fails: Robin does not go on to the next, which may be another compiler. Relative
 
 Two checkouts share their results if they have the same compiler, wherever each of them has it.
 
+### GCC
+
+```toml
+[toolchain.gcc]
+root = "/usr"
+compiler = "g++"
+
+[toolchain.gcc.std]
+manifest = "auto"
+```
+
+What to know about it:
+
+- Include the standard library's headers, and headers that include them, before the first `import`. Many of them fail to
+  compile after an import of `std`, or of another module that has much of the standard library in it.
+- GCC does not have `module :private`. Its error is `module already declared`.
+- Profile-guided optimization does not work, since GCC names a profile after the object, whose name is another each
+  time. So `-fprofile-use` finds none. With `-fprofile-generate`, objects are different each time they are compiled, and
+  programs write their profiles into `.robin/tmp`.
+- When run by hand, GCC puts modules in a folder `gcm.cache`. If there is one in the root of the workspace, with a
+  module made of a header that a source includes, the build fails and asks you to remove the folder.
+- Precompiled headers (`x.h.gch`) are not used, since GCC does not check whether the header has changed since. For
+  C and assembly, a specs file that mentions `-imacros` or takes it away, or that replaces GCC's rules for the
+  preprocessor, is refused, and so is one that takes flags from an `@file`. Put such flags in `flags` in `robin.toml` instead. For C++, a specs
+  file must not take `-fmodules` away: GCC would then use precompiled headers, and Robin does not notice.
+- A link with `-wrapper` is refused, since Robin could not tell which linker that starts.
+
+A change to GCC, to the programs that it starts, or to a specs file that it reads builds again what depends on it. That
+includes the linker that `-fuse-ld=` names. Robin does not notice a change to these:
+
+- The shared libraries that the compiler itself loads, such as GMP. Those of `as`, `ar` and the linker count only if
+  they are in `lib` or `lib64` beside the `bin` of the program, where Debian does not have its `libbfd`.
+- A plugin that `-fplugin=` names without a path.
+- The profile `fbdata.afdo` that `-fauto-profile` reads if it names no other. Write `-fauto-profile=fbdata.afdo`.
+- In a [command](#commands), the linker, the programs in a folder that `-B` names, and what GCC's options name inside a
+  string for a shell, such as `-specs=`. List those files in the command's `inputs`.
+
+A script that a command gives `{cxx}` to starts GCC with your own `PATH` and `PWD`. So GCC may take another assembler
+from that `PATH`, and with `-g` it writes the path of the workspace into what it makes. Neither happens if `{cxx}` is
+the program that the command runs.
+
 ## The standard library
 
 `[toolchain.<name>.std]` says where the modules `std` and `std.compat` come from. It has either `manifest` or `command`.
 
 | Field | Meaning |
 |---|---|
-| `manifest` | The library's `*.modules.json`, or `"auto"` to ask Clang where it is |
+| `manifest` | The library's `*.modules.json`, or `"auto"` to ask the compiler where it is |
 | `command` | A [command](#commands) that writes `std.cppm` and `std.compat.cppm` |
 | `include_first` | A header that every C++ source includes before anything else |
 | `module_unit_defines` | Defines that only module units get |
@@ -106,9 +148,9 @@ How to compile:
 | `speed` | Flags for code that is to be fast, which is all that does not say otherwise with `optimize` |
 | `size` | Flags for targets and sources with `optimize = "size"` |
 | `debug` | Flags for those with `optimize = "debug"` |
-| `lto` | `"thin"` or `"full"`, to optimize when linking |
-| `sanitize` | Clang's names of the sanitizers to build with |
-| `sanitize_ignore` | A file that says what they leave out, in Clang's format |
+| `lto` | `"thin"` or `"full"`, to optimize when linking. Only with Clang |
+| `sanitize` | The compiler's names of the sanitizers to build with |
+| `sanitize_ignore` | A file that says what they leave out, in Clang's format. Only with Clang |
 | `sanitize_all` | `true` if they are also to check fetched code and the standard library |
 
 A profile with none of `speed`, `size` and `debug` does not optimize. One that has any of them needs each that its
@@ -116,12 +158,12 @@ targets ask for, and `speed` for those that ask for none. It can be empty: `spee
 
 ## Sanitizers
 
-A profile can build with Clang's sanitizers:
+A profile can build with the compiler's sanitizers:
 
 ```toml
 [profile.checked]
 sanitize = ["address", "undefined"]
-sanitize_ignore = "sanitize.txt"              # optional: what they leave out, in Clang's format
+sanitize_ignore = "sanitize.txt"              # optional, and only with Clang: what they leave out
 flags = ["-g", "-fno-sanitize-recover=all"]   # stop at the first fault, so that its test fails
 ```
 
@@ -275,6 +317,9 @@ include_dirs = ["{tables}"]
 command runs again when an input, a file that `run` names, a tool or its arguments change. What it says is shown, and it
 fails if it does not exit with 0. `robin build --check-inputs` finds inputs that are missing here.
 
+If a command links with `{cxx}`, neither the linker nor the libraries that it finds count by themselves. List them in
+`inputs` or the `depfile`.
+
 ## Targets
 
 | Table | What it makes in `.robin/out/<build>` |
@@ -329,7 +374,7 @@ import the modules of its own target, of the libraries that the target lists, an
 ## Unity batches
 
 `unity = 8` in a library or preset compiles its C++ sources eight at a time, in their listed order. Module units and
-sources with settings of their own under `files` are still compiled one by one.
+sources with settings of their own under `files` are still compiled one by one. With GCC, so are sources that import.
 
 ## Variants
 
@@ -499,11 +544,12 @@ args = ["scripts/check_size.py", "{hello}"]
 | `{tool}` | The path of the tool | Commands and tests |
 | `{program}` | The path of an executable or plugin | Tests |
 | `{out}` | The folder that a command writes to | Commands |
-| `{clang}` | The build's `clang++` | Commands |
+| `{cxx}` | The build's compiler | Commands |
+| `{clang}` | The same, if it is Clang. With GCC it is an error | Commands |
 | `{flags}` | The flags that every C++ compile starts with, each as an argument of its own | Commands |
 
-`out`, `root`, `clang` and `flags` cannot be names of anything else that can be in braces, and no two of those can have
-one name.
+`out`, `root`, `cxx`, `clang` and `flags` cannot be names of anything else that can be in braces, and no two of those can
+have one name.
 
 ## The order of flags
 
@@ -515,4 +561,4 @@ one name.
 6. The source's own
 7. Defines and folders of the target and of the libraries it uses
 
-Where flags contradict each other, Clang mostly goes by the last one.
+Where flags contradict each other, the compiler mostly goes by the last one.

@@ -66,6 +66,11 @@ fn says_how_it_was_built() {
     assert_eq!(first["options"], serde_json::json!({ "bench": "off", "greeting": "hello" }));
     let compiler = first["compiler"].as_str().unwrap();
     assert!(s.root.join(compiler).is_file(), "{compiler}");
+    // Clang's lists have never named it, and stay as they are.
+    let archiver = first.get("archiver").map(|path| path.as_str().unwrap());
+    let expected = compiler.replace(&common::compiler(), &common::archiver());
+    assert_eq!(archiver, common::gcc().then_some(expected.as_str()));
+    assert!(archiver.is_none_or(|path| s.root.join(path).is_file()), "{archiver:?}");
     // Whoever links it goes by the file, so it changes though no archive does.
     s.build(&["release:bundle", "--option", "bench=on"]);
     let second = list(&s, "release");

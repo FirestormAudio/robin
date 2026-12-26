@@ -1,26 +1,32 @@
 //! Finds a toolchain and gives it a path that is the same in every checkout.
 use crate::cache::{Cache, Kind};
+use crate::compiler::{Compiler, Opening};
 use crate::files::{Files, Hash};
 use crate::manifest::{Folder, Workspace};
 use crate::process::{Cmd, Long, run};
 use crate::resolve::{expand, link};
 use crate::{Error, Result, fail};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Toolchain {
+    pub name: String,
+    pub compiler: Compiler,
     /// What the compiler is, wherever it is installed.
     pub id: Hash,
-    /// By way of the workspace's own link if possible.
-    pub clang: PathBuf,
-    pub scan_deps: PathBuf,
+    /// The compiler, by way of the workspace's own link if possible.
+    pub cxx: PathBuf,
+    /// The program that scans, which can be the compiler itself.
+    pub scanner: PathBuf,
     pub ar: PathBuf,
     /// Given to every compile.
     pub base_flags: Vec<String>,
+    /// Whether the compiler reads files, other than headers and libraries, that no flag names.
+    pub reads_unnamed_files: bool,
+    /// What its programs get in their environment.
+    pub env: BTreeMap<String, String>,
 }
-
-/// The oldest clang Robin supports.
-const OLDEST: (u32, u32) = (23, 1);
 
 pub fn open(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Result<Toolchain> {
     let in_toolchain = |e: Error| Error(format!("toolchain `{name}`: {e}"));
@@ -36,155 +42,27 @@ fn open_named(ws: &Workspace, name: &str, files: &Files, cache: &Cache) -> Resul
         make_link(&ws.root.join(link(name, other)), &find(folder)?)?;
     }
 
-    let program = |tool: &str| root.join("bin").join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
-    let (clang, scan_deps, ar) = (program("clang++"), program("clang-scan-deps"), program("llvm-ar"));
-    for tool in [&clang, &scan_deps, &ar] {
-        if !tool.is_file() {
-            fail!("there is no {}", tool.display());
-        }
-    }
+    Compiler::of(&spec.compiler).open(&Opening { ws, name, root: &root, files, cache })
+}
 
-    let mut parts = vec![clang.clone(), scan_deps.clone(), ar.clone()];
-    parts.extend(libraries(&[root.join("lib"), root.join("lib64")], &parts));
-    let mut id = Vec::new();
-    for part in &parts {
-        id.push(files.hash(text(part)?)?.to_string());
-    }
-    let id = Hash::of(&id.iter().map(|h| h.as_bytes()).collect::<Vec<_>>());
-
-    // The two questions cost a process each, and the answers only change with the compiler.
-    let key = Hash::of(&[b"toolchain", id.to_string().as_bytes(), text(&root)?.as_bytes()]);
-    let (version, resources) = match cache.get::<(String, String)>(Kind::Actions, key) {
-        Some(known) => known,
-        None => {
-            let ask = |question: &str| -> Result<String> {
-                let args = vec!["--no-default-config".into(), question.into()];
-                let cmd = Cmd {
-                    program: clang.clone(),
-                    args,
-                    cwd: ws.root.clone(),
-                    env: Default::default(),
-                    long: Long::Direct,
-                };
-                let done = run(&cmd, &ws.root)?;
-                if !done.ok {
-                    fail!("{} {question} failed: {}", clang.display(), String::from_utf8_lossy(&done.stderr));
-                }
-                Ok(String::from_utf8_lossy(&done.stdout).trim().to_string())
-            };
-            let known = (ask("--version")?, ask("-print-resource-dir")?);
-            check_version(&known.0).map_err(|e| Error(format!("{} is {e}", clang.display())))?;
-            cache.put(Kind::Actions, key, &known)?;
-            known
-        }
-    };
-    check_version(&version).map_err(|e| Error(format!("{} is {e}", clang.display())))?;
-
-    let resources = std::fs::canonicalize(&resources).map(crate::files::plain).unwrap_or(resources.into());
-    let resources = match resources.strip_prefix(&root) {
-        Ok(inside) => format!("{}/{}", link(name, "root"), text(inside)?.replace('\\', "/")),
-        Err(_) => text(&resources)?.to_string(),
-    };
-    let mut base_flags: Vec<String> =
-        ["--no-default-config", "-resource-dir", &resources, "-Xclang", "-fmodule-file-home-is-cwd"]
-            .map(String::from)
-            .into();
-    base_flags.push("-fdebug-compilation-dir=.".into());
-    // Objects for Windows hold the time otherwise. It means nothing for others.
-    base_flags.push("-mno-incremental-linker-compatible".into());
+/// The flags that a toolchain's part of the manifest gives every compile.
+pub(crate) fn chosen_flags(ws: &Workspace, name: &str, cache: &Cache) -> Result<Vec<String>> {
+    let spec = &ws.toolchains[name];
+    let mut flags = Vec::new();
     let folder = |text: &str| expand(text, |n| (n == "root" || spec.links.contains_key(n)).then(|| link(name, n)));
     match spec.sysroot.as_deref() {
         None => {}
         // Only a Mac has one, so a manifest can ask for it whatever the system.
         Some("xcrun") if !cfg!(target_os = "macos") => {}
-        Some("xcrun") => base_flags
-            .extend(["-isysroot".to_string(), xcrun(&["--sdk", "macosx", "--show-sdk-path"], &ws.root, cache)?]),
-        Some(path) => base_flags.push(format!("--sysroot={}", folder(path)?)),
+        Some("xcrun") => {
+            flags.extend(["-isysroot".to_string(), xcrun(&["--sdk", "macosx", "--show-sdk-path"], &ws.root, cache)?])
+        }
+        Some(path) => flags.push(format!("--sysroot={}", folder(path)?)),
     }
     for flag in &spec.flags {
-        base_flags.push(folder(flag)?);
+        flags.push(folder(flag)?);
     }
-    // Clang looks for some libraries beside itself. Started by way of the link, and told not to resolve it, it names
-    // them by that too, which is the same in every checkout. Where bin/clang++ is a link to some other folder, clang
-    // has to resolve it to find anything. Windows cannot tell a program another path than its own.
-    let clang = if cfg!(unix) && real(&clang)?.parent() == Some(real(&root.join("bin"))?.as_path()) {
-        base_flags.push("-no-canonical-prefixes".into());
-        PathBuf::from(format!("{}/bin/clang++", link(name, "root")))
-    } else {
-        clang
-    };
-    Ok(Toolchain { id, clang, scan_deps, ar, base_flags })
-}
-
-/// The folders clang searches for headers when compiling with `flags`, those that do not exist included.
-pub fn search_folders(toolchain: &Toolchain, flags: &[String], root: &Path) -> Result<Vec<String>> {
-    let mut args = flags.to_vec();
-    let nothing = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    args.extend(["-v", "-fsyntax-only", "-x", "c++", nothing].map(String::from));
-    let program = toolchain.clang.clone();
-    let cmd = Cmd { program, args, cwd: root.into(), env: Default::default(), long: Long::File };
-    let done = run(&cmd, root)?;
-    let said = String::from_utf8_lossy(&done.stderr);
-    if !done.ok {
-        fail!("{} -v failed: {said}", toolchain.clang.display());
-    }
-    let missing = said.lines().filter_map(|l| l.strip_prefix("ignoring nonexistent directory \"")?.strip_suffix('"'));
-    let listed =
-        said.lines().skip_while(|l| !l.starts_with("#include \"...\"")).take_while(|l| *l != "End of search list.");
-    let found = missing.chain(listed.filter_map(|l| l.strip_prefix(' ')));
-    Ok(found.map(|f| crate::files::normal(&f.replace('\\', "/"))).collect())
-}
-
-/// The LLVM libraries in `folders` that `programs` load. A distribution's clang is a small program around shared
-/// libraries, so those are part of what it is; but it can have several versions installed side by side.
-fn libraries(folders: &[PathBuf], programs: &[PathBuf]) -> Vec<PathBuf> {
-    let is_library = |n: &str| {
-        ["libLLVM", "libclang-cpp", "liblld"].iter().any(|l| n.starts_with(l))
-            && (n.contains(".so") || n.ends_with(".dylib"))
-    };
-    let mut all: Vec<(String, PathBuf)> = Vec::new();
-    for entry in folders.iter().flat_map(std::fs::read_dir).flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_library(&name) && entry.path().is_file() {
-            all.push((name, entry.path()));
-        }
-    }
-    // A program names each library it loads. A large one has most of LLVM inside, and is not worth searching.
-    let small = |p: &&PathBuf| std::fs::metadata(p).is_ok_and(|m| m.len() < 10 << 20);
-    let texts: Vec<Vec<u8>> = programs.iter().filter(small).filter_map(|p| std::fs::read(p).ok()).collect();
-    let named = |name: &str| {
-        let wanted = format!("{name}\0").into_bytes();
-        texts.iter().any(|t| t.windows(wanted.len()).any(|w| w == wanted))
-    };
-    let loaded: Vec<_> = all.iter().filter(|(name, _)| named(name)).cloned().collect();
-    // If none is named, it is unclear which matter, so all do.
-    let used = if loaded.is_empty() { all } else { loaded };
-    let mut found: Vec<PathBuf> = used.into_iter().filter_map(|(_, path)| real(&path).ok()).collect();
-    found.sort();
-    found.dedup();
-    found
-}
-
-/// The linker for a toolchain's programs, and what stands for its contents. A Mac's own is the one that knows its
-/// systems best.
-pub fn linker(name: &str, root: &Path, files: &Files, cache: &Cache) -> Result<(String, Hash)> {
-    let path = if cfg!(target_os = "macos") {
-        xcrun(&["--find", "ld"], root, cache)?
-    } else {
-        format!("{}/bin/ld.lld{}", link(name, "root"), std::env::consts::EXE_SUFFIX)
-    };
-    let program = root.join(&path);
-    if !program.is_file() {
-        fail!("toolchain `{name}`: there is no {path} to link with");
-    }
-    let mut parts = vec![program];
-    let home = root.join(link(name, "root"));
-    parts.extend(libraries(&[home.join("lib"), home.join("lib64")], &parts));
-    let mut id = Vec::new();
-    for part in &parts {
-        id.push(files.hash(text(part)?)?.to_string());
-    }
-    Ok((path, Hash::of(&id.iter().map(|h| h.as_bytes()).collect::<Vec<_>>())))
+    Ok(flags)
 }
 
 /// What stands for the Xcode in use and its version, if that can be told without asking it.
@@ -201,7 +79,7 @@ fn xcode(chosen: Option<&Path>) -> Option<Hash> {
 }
 
 /// Asks where something of Xcode's is. Starting `xcrun` takes long, so the answer is kept for the next build.
-fn xcrun(question: &[&str], cwd: &Path, cache: &Cache) -> Result<String> {
+pub(crate) fn xcrun(question: &[&str], cwd: &Path, cache: &Cache) -> Result<String> {
     let chosen = std::env::var_os("DEVELOPER_DIR").map(PathBuf::from);
     let Some(id) = xcode(chosen.as_deref()) else { return ask_xcrun(question, cwd) };
     let key = Hash::of(&[b"xcrun 1", id.to_string().as_bytes(), question.join(" ").as_bytes()]);
@@ -226,28 +104,74 @@ fn ask_xcrun(question: &[&str], cwd: &Path) -> Result<String> {
     Ok(path)
 }
 
-fn check_version(text: &str) -> Result<()> {
-    let line = text.lines().next().unwrap_or("");
-    let wanted = format!("Robin needs clang {}.{} or newer", OLDEST.0, OLDEST.1);
-    let numbers = line.split("clang version ").nth(1).map(|rest| {
-        let mut parts = rest.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
-        (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
-    });
-    match numbers {
-        Some(version) if version >= OLDEST && !line.starts_with("Apple") => Ok(()),
-        _ => fail!("`{line}`; {wanted}"),
-    }
-}
-
-fn text(path: &Path) -> Result<&str> {
+pub(crate) fn text(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| Error(format!("{} is not valid Unicode", path.display())))
 }
 
-fn real(path: &Path) -> Result<PathBuf> {
+pub(crate) fn real(path: &Path) -> Result<PathBuf> {
     match std::fs::canonicalize(path) {
         Ok(path) => Ok(crate::files::plain(path)),
         Err(e) => fail!("cannot open {}: {e}", path.display()),
     }
+}
+
+/// The path of `file` by way of the workspace's own link to toolchain `name`, so that every checkout sees the same one.
+/// The real path, if it is not in there.
+pub(crate) fn by_link(name: &str, file: &Path, root: &Path) -> Result<String> {
+    let (home, file) = (link(name, "root"), real(file)?);
+    let path = match file.strip_prefix(real(&root.join(&home))?) {
+        Ok(inside) => format!("{home}/{}", text(inside)?),
+        Err(_) => text(&file)?.to_string(),
+    };
+    Ok(path.replace('\\', "/"))
+}
+
+/// The path of `program` in the toolchain's `bin` by way of the workspace's link. A compiler looks for its other parts
+/// beside itself. Started by that path, and told not to resolve it, it names them by the link too, which is the same in
+/// every checkout. None if `bin` only has a link to some other folder: then a compiler has to resolve it to find
+/// anything. Windows cannot tell a program another path than its own.
+pub(crate) fn linked_program(name: &str, root: &Path, program: &str) -> Result<Option<PathBuf>> {
+    let bin = root.join("bin");
+    let is_there = cfg!(unix) && real(&bin.join(program))?.parent() == Some(real(&bin)?.as_path());
+    Ok(is_there.then(|| format!("{}/bin/{program}", link(name, "root")).into()))
+}
+
+/// The libraries in `folders` that `programs` load and whose names start with one of `names`. A distribution's compilers
+/// and linkers are small programs around shared libraries, so those are part of what they are; but it can have several
+/// versions installed side by side.
+pub(crate) fn libraries(names: &[&str], folders: &[PathBuf], programs: &[PathBuf]) -> Vec<PathBuf> {
+    let is_library = |n: &str| names.iter().any(|l| n.starts_with(l)) && (n.contains(".so") || n.ends_with(".dylib"));
+    // One of them is often a link to the other.
+    let mut folders: Vec<PathBuf> = folders.iter().filter_map(|folder| real(folder).ok()).collect();
+    folders.dedup();
+    let mut all: Vec<(String, PathBuf)> = Vec::new();
+    for entry in folders.iter().flat_map(std::fs::read_dir).flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_library(&name) && entry.path().is_file() {
+            all.push((name, entry.path()));
+        }
+    }
+    // A program names each library it loads. A large one has most of them inside, and is not worth searching.
+    let small = |p: &&PathBuf| std::fs::metadata(p).is_ok_and(|m| m.len() < 10 << 20);
+    let texts: Vec<Vec<u8>> = programs.iter().filter(small).filter_map(|p| std::fs::read(p).ok()).collect();
+    // Once through each text for all names, as this is done in every build.
+    let wanted: Vec<Vec<u8>> = all.iter().map(|(name, _)| format!("{name}\0").into_bytes()).collect();
+    let mut is_named = vec![false; all.len()];
+    // Most parts of a program are too short for any.
+    let shortest = wanted.iter().map(Vec::len).min().unwrap_or(0);
+    let parts = texts.iter().flat_map(|text| text.split_inclusive(|byte| *byte == 0));
+    for part in parts.filter(|part| part.len() >= shortest) {
+        for (wanted, is_named) in wanted.iter().zip(&mut is_named) {
+            *is_named |= part.ends_with(wanted);
+        }
+    }
+    let loaded: Vec<_> = all.iter().zip(is_named).filter(|(_, named)| *named).map(|(one, _)| one.clone()).collect();
+    // If none is named, it is unclear which matter, so all do.
+    let used = if loaded.is_empty() { all } else { loaded };
+    let mut found: Vec<PathBuf> = used.into_iter().filter_map(|(_, path)| real(&path).ok()).collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// Points `at` to the folder `target`, unless it does already.
@@ -336,28 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_libraries_a_program_loads_count() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        for name in ["libLLVM.so.22.1", "libLLVM.so.23.1", "libLLVM.so.23.10", "libclang-cpp.so.23.1", "libz.so"] {
-            std::fs::write(at(name), name).unwrap();
-        }
-        std::fs::write(at("clang"), "\x7fELF\0libclang-cpp.so.23.1\0libLLVM.so.23.1\0libz.so\0").unwrap();
-        std::fs::write(at("static"), "\x7fELF\0").unwrap();
-        let names = |program: &str| -> Vec<String> {
-            let found = libraries(&[dir.path().join("lib"), dir.path().into()], &[at(program)]);
-            found.iter().map(|p| p.file_name().unwrap().to_str().unwrap().into()).collect()
-        };
-        assert_eq!(names("clang"), ["libLLVM.so.23.1", "libclang-cpp.so.23.1"]);
-        assert_eq!(names("static").len(), 4, "in doubt, all count");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("libLLVM.so.22.1", at("libLLVM-22.so")).unwrap();
-            assert_eq!(names("static").len(), 4, "a link is not another library");
-        }
-    }
-
-    #[test]
     fn an_updated_xcode_is_another() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(xcode(Some(dir.path())), None);
@@ -367,5 +269,28 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::create_dir(dir.path().join("SDKs/MacOSX99.sdk")).unwrap();
         assert_ne!(first, xcode(Some(dir.path())));
+    }
+
+    #[test]
+    fn only_the_libraries_a_program_loads_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["libLLVM.so.22.1", "libLLVM.so.23.1", "libLLVM.so.23.10", "libclang-cpp.so.23.1", "libz.so"] {
+            std::fs::write(at(name), name).unwrap();
+        }
+        std::fs::write(at("clang"), "\x7fELF\0libclang-cpp.so.23.1\0libLLVM.so.23.1\0libz.so\0").unwrap();
+        std::fs::write(at("static"), "\x7fELF\0").unwrap();
+        let names = |program: &str| -> Vec<String> {
+            let found =
+                libraries(&["libLLVM", "libclang-cpp"], &[dir.path().join("lib"), dir.path().into()], &[at(program)]);
+            found.iter().map(|p| p.file_name().unwrap().to_str().unwrap().into()).collect()
+        };
+        assert_eq!(names("clang"), ["libLLVM.so.23.1", "libclang-cpp.so.23.1"]);
+        assert_eq!(names("static").len(), 4, "in doubt, all count");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("libLLVM.so.22.1", at("libLLVM-22.so")).unwrap();
+            assert_eq!(names("static").len(), 4, "a link is not another library");
+        }
     }
 }

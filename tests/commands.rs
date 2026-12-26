@@ -70,9 +70,29 @@ fn check_inputs_finds_what_a_command_silently_does_without() {
 fn check_inputs_leaves_what_robin_provides() {
     let s = space("inputs = [\"extra.txt\"]\n");
     let second = "\n[command.second]\nrun = [\"{clang}\", \"-E\", \"-P\", \"{gen}/gen.h\", \"-o\", \"{out}/second.h\"]\noutputs = [\"second.h\"]\n";
-    s.put("robin.toml", &(s.read("robin.toml") + second));
+    s.put("robin.toml", &(s.read("robin.toml") + &second.replace("{clang}", common::compiler_in_braces())));
     s.edit("app/robin.toml", "\"{gen}\"", "\"{gen}\", \"{second}\"");
     s.build(&["debug", "--check-inputs"]);
+}
+
+/// The toolchain's flags are given to the compiler's commands, so they count, by either of its names.
+#[test]
+fn a_command_that_runs_the_compiler_counts_the_toolchain() {
+    // With GCC, the second is an error.
+    let names: &[&str] = if common::gcc() { &["{cxx}"] } else { &["{cxx}", "{clang}"] };
+    for name in names {
+        let s = space("");
+        let second = format!(
+            "\n[command.second]\nrun = [\"{name}\", \"-E\", \"-P\", \"{{gen}}/gen.h\", \"-o\", \"{{out}}/second.h\"]\n\
+             outputs = [\"second.h\"]\n"
+        );
+        s.put("robin.toml", &(s.read("robin.toml") + &second));
+        s.edit("app/robin.toml", "\"{gen}\"", "\"{gen}\", \"{second}\"");
+        let ran = || s.build(&["debug"]).list().contains(&"command second".into());
+        assert!(ran() && !ran(), "{name}");
+        s.edit("robin.toml", "[toolchain.host]\n", "[toolchain.host]\nflags = [\"-DMORE\"]\n");
+        assert!(ran(), "{name}");
+    }
 }
 
 #[test]

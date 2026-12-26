@@ -1,6 +1,6 @@
 //! Sources compiled together, in batches.
 mod common;
-use common::{Space, llvm, stderr};
+use common::{Space, program, stderr};
 
 const COUNT: usize = 5;
 
@@ -33,7 +33,7 @@ fn batches(s: &Space) -> Vec<Vec<String>> {
 
 fn members(s: &Space) -> Vec<String> {
     let archive = s.root.join(".robin/out/debug/libmany.a");
-    let out = std::process::Command::new(llvm("llvm-ar")).arg("t").arg(archive).output().unwrap();
+    let out = std::process::Command::new(program(&common::archiver())).arg("t").arg(archive).output().unwrap();
     String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect()
 }
 
@@ -74,6 +74,73 @@ fn batch_that_imports_is_scanned() {
     s.edit("text/src/text.cppm", "export int length", "export int width();\nexport int length");
     let list = s.build(&["debug:many"]).list();
     assert_eq!(list.iter().filter(|r| r.starts_with("compile ") && r.contains("many")).count(), 1, "{list:?}");
+}
+
+/// GCC cannot read a standard header after an import, which the next source in a batch would have it do.
+#[test]
+fn with_gcc_sources_that_import_stay_out() {
+    let s = many_with_a_module();
+    s.put("many/e.cpp", "#include \"many.h\"\n  import held;\nint e() { return held().front(); }\n");
+    // This one only looks like it.
+    s.put("many/c.cpp", "int imported;\nint c() {\n\timported = 1;\n\treturn imported; // import held;\n}\n");
+    s.build(&["debug:many"]);
+    let (batched, first) = if common::gcc() {
+        (vec![vec!["many/d.cpp", "many/c.cpp"], vec!["many/b.cpp", "many/a.cpp"]], "many__e.cpp.o")
+    } else {
+        let all = vec![vec!["many/e.cpp", "many/d.cpp"], vec!["many/c.cpp", "many/b.cpp"], vec!["many/a.cpp"]];
+        (all, "many_unity_0.cpp.o")
+    };
+    assert_eq!(batches(&s), batched);
+    assert_eq!(members(&s)[..2], ["many__held.cppm.o", first]);
+}
+
+/// `many`, with a module whose headers cannot be read again after its import.
+fn many_with_a_module() -> Space {
+    let s = many();
+    s.edit("many/robin.toml", "sources = [", "sources = [\"held.cppm\", ");
+    // Only GCC needs a standard header here, and Windows has none for the tests.
+    let numbers = match common::gcc() {
+        true => "#include <vector>\nusing Numbers = std::vector<int>;\n",
+        false => "struct Numbers {\n\tint one;\n\tint front() const { return one; }\n};\n",
+    };
+    s.put("many/numbers.h", &format!("#pragma once\n{numbers}"));
+    s.put(
+        "many/held.cppm",
+        "module;\n#include \"numbers.h\"\nexport module held;\nexport extern \"C++\" struct Held { int one; };\n\
+         export inline Numbers held() { return {1}; }\n",
+    );
+    s.put("many/d.cpp", "#include \"numbers.h\"\nint d() { return Numbers{1}.front(); }\n");
+    s
+}
+
+#[test]
+fn with_gcc_an_import_is_seen_after_a_mark_or_a_comment() {
+    if !common::gcc() {
+        return;
+    }
+    for import in ["\u{feff}import held;", "/* c */ import held;", "/* c\n */ import held;"] {
+        let s = many_with_a_module();
+        s.put("many/e.cpp", &format!("{import}\nint e() {{ return held().front(); }}\n"));
+        s.build(&["debug:many"]);
+        assert_eq!(batches(&s), [vec!["many/d.cpp", "many/c.cpp"], vec!["many/b.cpp", "many/a.cpp"]], "{import}");
+    }
+}
+
+#[test]
+fn with_gcc_a_batch_that_imports_by_a_header_gets_a_hint() {
+    if !common::gcc() {
+        return;
+    }
+    let s = many_with_a_module();
+    s.put("many/held.h", "import held;\n");
+    s.put("many/e.cpp", "#include \"held.h\"\nint e() { return held().front(); }\n");
+    let said = stderr(&s.try_build(&["debug:many"]));
+    assert!(said.contains("include standard headers before") && said.contains("`unity = 0`"), "{said}");
+    // What the sources of a batch define themselves is no header's.
+    s.put("many/d.cpp", "struct Held { long two; };\n");
+    let said = stderr(&s.try_build(&["debug:many"]));
+    assert!(said.contains("many/d.cpp:1:8: error: redefinition of"), "{said}");
+    assert!(!said.contains("include standard headers"), "{said}");
 }
 
 #[test]

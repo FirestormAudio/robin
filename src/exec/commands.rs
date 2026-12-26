@@ -44,6 +44,7 @@ impl Commands<'_> {
     }
 
     fn run(&mut self, name: &str) -> Result<String> {
+        self.resolved.check_command(name)?;
         let command = &self.resolved.commands[name];
         let runner = self.runner;
         let mut args = Vec::new();
@@ -76,7 +77,7 @@ impl Commands<'_> {
         for path in tools.values() {
             key.add(runner.files.hash(&path.display().to_string())?);
         }
-        if args.iter().any(|a| a.contains("{clang}") || a.contains(layout::TOOLCHAINS)) {
+        if args.iter().any(|a| ["{cxx}", "{clang}", layout::TOOLCHAINS].iter().any(|n| a.contains(n))) {
             key.add(self.toolchain.id);
             self.toolchain.base_flags.iter().for_each(|f| key.add(f));
         }
@@ -95,6 +96,9 @@ impl Commands<'_> {
         }
         let base = key.finish();
         let mut named = runner.named_files(args.iter().map(|arg| arg.as_str()));
+        if let Some(at) = args.iter().position(|arg| arg.contains("{cxx}")) {
+            named.extend(runner.hidden_files(self.toolchain, &args[at + 1..])?);
+        }
         named.retain(|file| !inputs.iter().any(|(path, _)| path == file));
         let key = runner.with_files(base, &named)?;
 
@@ -248,7 +252,7 @@ impl Commands<'_> {
         for arg in args {
             full.push(expand(arg, |n| match n {
                 "out" => Some(out.into()),
-                "clang" => Some(self.toolchain.clang.display().to_string()),
+                "cxx" | "clang" => Some(self.toolchain.cxx.display().to_string()),
                 n => tools.get(n).map(|path| path.display().to_string()),
             })?);
         }
@@ -256,8 +260,11 @@ impl Commands<'_> {
             fail!("`run` is empty");
         }
         let program = PathBuf::from(full.remove(0));
-        let long = if program == self.toolchain.clang { Long::File } else { Long::Direct };
-        let cmd = Cmd { program, args: full, cwd: root.into(), env: Default::default(), long };
+        let (env, long) = match program == self.toolchain.cxx {
+            true => (self.toolchain.env.clone(), Long::File),
+            false => (Default::default(), Long::Direct),
+        };
+        let cmd = Cmd { program, args: full, cwd: root.into(), env, long };
         self.runner.run(&cmd, &format!("command {name}"))
     }
 

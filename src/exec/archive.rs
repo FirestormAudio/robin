@@ -33,13 +33,8 @@ impl Runner<'_> {
             for (name, object) in &members {
                 self.copy_out(*object, &self.ws.root.join(&folder).join(name))?;
             }
-            // `q` adds without looking for members to replace, and `D` leaves out times and owners.
-            let mut args = vec!["qcsD".to_string(), "out.a".into()];
-            args.extend(members.iter().map(|(name, _)| name.clone()));
-            let program = plan.toolchain.ar.clone();
-            // On Windows, it would otherwise read the file by the rules there.
-            let long = Long::FileAfter("--rsp-quoting=posix");
-            let cmd = Cmd { program, args, cwd: self.ws.root.join(&folder), env: Default::default(), long };
+            let names: Vec<&str> = members.iter().map(|(name, _)| name.as_str()).collect();
+            let cmd = plan.toolchain.archive(&names, "out.a", &self.ws.root.join(&folder));
             let what = format!("archive {}", node.subject);
             let (done, said) = self.run(&cmd, &what)?;
             self.show(key, &what, &said);
