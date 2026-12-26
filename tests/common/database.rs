@@ -70,6 +70,7 @@ impl Database {
             let families: Vec<&str> =
                 texts(&set["visible-sets"]).iter().map(|n| self.set(n)["family-name"].as_str().unwrap()).collect();
             assert_eq!(families.iter().collect::<BTreeSet<_>>().len(), families.len(), "{name} sees {families:?}");
+            assert!(!texts(&set["visible-sets"]).contains(&name.as_str().unwrap()), "{name} lists itself");
             let seen = self.seen(set);
             for unit in set["translation-units"].as_array().unwrap() {
                 let keys =
@@ -79,13 +80,18 @@ impl Database {
                     let count = seen.iter().filter(|(provided, _)| *provided == module).count();
                     assert_eq!(count, 1, "providers of {module} for {} in {name}", unit["source"]);
                 }
-                let arguments = texts(&unit["arguments"]);
                 // A C source has no use for what is only for C++.
-                let baseline = texts(&set["baseline-arguments"]);
-                let baseline = baseline.iter().filter(|_| unit["language"] == "c++");
-                for argument in baseline.chain(&texts(&unit["local-arguments"])) {
-                    assert!(arguments.contains(argument), "{argument} is not in {arguments:?}");
+                if unit["language"] != "c++" {
+                    continue;
                 }
+                let arguments = texts(&unit["arguments"]);
+                let mut listed = [texts(&set["baseline-arguments"]), texts(&unit["local-arguments"])].concat();
+                assert!(listed.iter().all(|argument| arguments.contains(argument)), "{listed:?} {arguments:?}");
+                // The rest is about this one source: what it is, where it goes and where its imports are.
+                listed.extend(["-x", "c++-module"]);
+                let rest = arguments[1..arguments.len() - 4].iter().filter(|a| !listed.contains(a));
+                let rest: Vec<_> = rest.filter(|a| !a.starts_with("-fmodule-file=")).collect();
+                assert!(rest.is_empty(), "{rest:?} of {} is in no list", unit["source"]);
             }
         }
     }

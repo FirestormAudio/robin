@@ -49,6 +49,8 @@ pub fn write(
 
     let mut request = Request { resolved: request.resolved.clone(), targets: request.targets.clone() };
     query::singly(&mut request.resolved);
+    // Its BMI is then the same whichever sources are named.
+    request.resolved.std_is_linked = request.resolved.libraries.iter().any(|l| l.kind.is_linked());
     let cache = Cache::open(&options.cache)?;
     let commands = |runner: &Runner| runner.commands(&request, files, &root, database.is_some());
     let ((entries, sets, failures), mut report, _) = session(ws, options, &cache, true, commands)?;
@@ -83,7 +85,8 @@ pub fn write(
     let is_named = |source: &str| named.contains(&real(Path::new(source)));
     // Both at once, since each takes a while for a large workspace.
     let written = std::thread::scope(|scope| {
-        let sets = database.map(|path| scope.spawn(|| write(path, &sets.merged(old_sets()?, is_named)?)));
+        let sets =
+            database.zip(sets).map(|(path, sets)| scope.spawn(|| write(path, &sets.merged(old_sets()?, is_named)?)));
         commands().and(sets.map_or(Ok(()), |done| done.join().expect("it does not panic")))
     });
     // By hand, since a process forked at this moment would hold a copy of the lock a little longer.
@@ -108,7 +111,7 @@ fn others(path: &Path, named: &[PathBuf]) -> Result<Vec<Value>> {
     Ok(entries)
 }
 
-fn real(path: &Path) -> PathBuf {
+pub(super) fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or(path.into())
 }
 
@@ -131,7 +134,7 @@ impl Runner<'_> {
         files: &[String],
         root: &Path,
         with_sets: bool,
-    ) -> Result<(Vec<Listed>, Sets, Vec<String>)> {
+    ) -> Result<(Vec<Listed>, Option<Sets>, Vec<String>)> {
         self.forget_problems();
         let plan = self.plan(request)?;
         let nodes = &plan.nodes;
@@ -171,7 +174,7 @@ impl Runner<'_> {
             let is_listed: HashSet<usize> = listed.iter().copied().collect();
             listed.extend((0..nodes.len()).filter(|i| needed[*i] && !is_listed.contains(i)).filter(known));
             for i in &listed {
-                needed[*i] |= provides(&plan.resolved, &nodes[*i]).is_some();
+                needed[*i] |= provides(&request.resolved, &nodes[*i]).is_some();
             }
         }
         for i in 0..nodes.len() {
@@ -204,7 +207,7 @@ impl Runner<'_> {
         let mut placed: HashSet<Hash> = HashSet::new();
         let mut folders: HashSet<String> = HashSet::new();
         let mut entries = Vec::new();
-        let mut sets = if with_sets { Sets::new(&plan) } else { Sets::default() };
+        let mut sets = with_sets.then(|| Sets::new(&plan, &request.resolved, root));
         for (at, i) in listed.into_iter().enumerate() {
             let node = &nodes[i];
             let is_std = is_std(node);
@@ -243,7 +246,7 @@ impl Runner<'_> {
             let arguments = plan.toolchain.database_entry(&what, &output);
             let directory = root.display().to_string();
             let file = root.join(&node.subject).display().to_string();
-            if with_sets {
+            if let Some(sets) = &mut sets {
                 let compiler = plan.toolchain.compiler;
                 let bmi =
                     |module: &str| match made[i].lock().unwrap().as_ref().and_then(|made| made.modules.get(module)) {
@@ -251,18 +254,23 @@ impl Runner<'_> {
                         // There is none. This is where one could be.
                         None => Ok(format!("{}{}", output.strip_suffix('o').unwrap_or(&output), compiler.bmi_ending())),
                     };
-                let provides = provides(&plan.resolved, node).map(|module| Ok((module.to_string(), bmi(module)?)));
+                // All that is neither the set's nor about the source's own place.
+                let mut local_arguments = [&flags::split(context).1, local].concat();
+                if node.language == Language::Cxx && self.look(&node.subject)?.is_module_unit {
+                    local_arguments.extend(plan.common.module_unit.iter().cloned());
+                }
+                local_arguments.extend(plan.toolchain.database_flags(what.provides));
+                let provides = provides(&request.resolved, node).map(|module| Ok((module.to_string(), bmi(module)?)));
                 sets.add(
-                    &plan,
                     node,
                     TranslationUnit {
                         source: file.clone(),
                         language: build_database::language(node.language).into(),
                         arguments: arguments.clone(),
-                        local_arguments: [&flags::split(context).1, local].concat(),
+                        local_arguments,
                         work_directory: directory.clone(),
                         object: output.clone(),
-                        private: build_database::is_private(&plan.resolved, node),
+                        private: build_database::is_private(&request.resolved, node),
                         provides: provides.into_iter().collect::<Result<_>>()?,
                         requires: node.scan.as_ref().map(|scan| scan.requires.clone()).unwrap_or_default(),
                     },

@@ -132,6 +132,9 @@ fn naming_a_file_drops_what_no_longer_is() {
     let all = Database::of(&s, &["release", "app/app.cpp"]);
     assert_eq!(sources(all.set("app")), ["app/app.cpp"]);
     assert!(has(&all.set("app")["baseline-arguments"], "-O2"));
+    let rest: Vec<&str> =
+        all.names().into_iter().filter(|name| !has(&all.set(name)["baseline-arguments"], "-O2")).collect();
+    assert!(rest.is_empty(), "{rest:?}");
 }
 
 #[test]
@@ -202,4 +205,106 @@ fn runs_at_once_keep_each_others_units() {
         }
     });
     assert_eq!(Database::read(&s).0, whole);
+}
+
+#[test]
+fn a_set_goes_with_the_last_library_that_wants_it() {
+    let s = Space::small();
+    let before = Database::of(&s, &["debug"]);
+    let (text, std) = (other(&before, "text"), other(&before, "std"));
+    // Only `app` had these flags, and only its sources are named.
+    s.edit("app/robin.toml", "-fno-rtti", "-fno-exceptions");
+    let after = Database::of(&s, &["debug", "app/app.cpp", "app/other.cpp"]);
+    assert!(!after.names().contains(&text) && !after.names().contains(&std), "{:?}", after.names());
+    assert_eq!(after.0, Database::of(&s, &["debug"]).0);
+}
+
+#[test]
+fn a_module_that_moved_has_one_provider() {
+    let s = Space::small();
+    Database::of(&s, &["debug"]);
+    // To a file with another name, whose importers are not named.
+    std::fs::rename(s.root.join("text/src/text.cppm"), s.root.join("text/src/moved.cppm")).unwrap();
+    let named = Database::of(&s, &["debug", "text/src/moved.cppm"]).0;
+    assert_eq!(named["sets"].as_array().unwrap().len(), 4);
+    Database::of(&s, &["debug", "text/src/moved.cppm", "text/src/length.cpp", "app/app.cpp"]);
+    // To another file, while the old one is still a source.
+    let text = s.read("text/src/moved.cppm");
+    s.put("text/src/again.cppm", &text);
+    s.put("text/src/moved.cppm", "module text;\n");
+    Database::of(&s, &["debug", "text/src/again.cppm"]);
+    // The others name the old BMI until they are named themselves.
+    let importers = ["text/src/moved.cppm", "text/src/length.cpp", "app/app.cpp"];
+    let named = Database::of(&s, &[&["debug"][..], &importers].concat()).0;
+    assert_eq!(named, Database::of(&s, &["debug"]).0);
+    // A source that is none any more.
+    s.edit("app/robin.toml", "\"app.cpp\", \"other.cpp\"", "\"app.cpp\"");
+    assert_eq!(sources(Database::of(&s, &["debug", "app/app.cpp"]).set("app")), ["app/app.cpp"]);
+}
+
+/// A run for one source does not even run the commands of other libraries, so it does not know all their flags.
+#[test]
+#[cfg(unix)]
+fn naming_a_file_keeps_libraries_that_use_commands() {
+    let s = Space::small();
+    s.put("gen/gen.cpp", "#include \"g.h\"\nint gen() { return G; }\n");
+    s.put("gen/made.cppm", "export module made;\n");
+    s.put(
+        "gen/robin.toml",
+        "[command.mk]\nrun = [\"/bin/sh\", \"-c\", \"echo '#define G 1' > $0\", \"{out}/g.h\"]\noutputs = [\"g.h\"]\n\n\
+         [library.gen]\nsources = [\"gen.cpp\", \"made.cppm\"]\ninclude_dirs = [\"{mk}\"]\n\n\
+         [library.odd]\nsources = [\"gen.cpp\"]\nflags = [\"-include\", \"{mk}/g.h\"]\ninclude_dirs = [\"{mk}\"]\n\n\
+         [library.text_too]\nvariant_of = \"text\"\nflags = [\"-include\", \"{mk}/g.h\"]\n",
+    );
+    let whole = Database::of(&s, &["debug"]).0;
+    for file in ["app/other.cpp", "app/app.cpp", "gen/made.cppm"] {
+        assert_eq!(Database::of(&s, &["debug", file]).0, whole, "{file}");
+    }
+}
+
+#[test]
+fn a_library_may_have_the_name_of_the_standard_one() {
+    let s = Space::small();
+    s.put("own/mine.cppm", "export module mine;\n");
+    s.put("own/both.cpp", "import mine;\nimport std;\n");
+    s.put("own/robin.toml", "[library.std]\nsources = [\"*.cppm\", \"*.cpp\"]\nflags = [\"-fno-rtti\"]\n");
+    s.put("us/us.cpp", "import mine;\nimport std;\n");
+    s.put("us/robin.toml", "[library.us]\nsources = [\"us.cpp\"]\ndeps = [\"std\"]\nflags = [\"-fno-rtti\"]\n");
+    let whole = Database::of(&s, &["debug"]);
+    assert_eq!(sources(whole.set("std")), ["own/both.cpp", "own/mine.cppm"]);
+    for file in ["us/us.cpp", "own/both.cpp"] {
+        assert_eq!(Database::of(&s, &["debug", file]).0, whole.0, "{file}");
+    }
+}
+
+#[test]
+fn defines_for_module_units_are_their_own_arguments() {
+    let s = Space::small();
+    s.edit("robin.toml", "[toolchain.host.std]\n", "[toolchain.host.std]\nmodule_unit_defines = [\"MU=1\"]\n");
+    let all = Database::of(&s, &["debug"]);
+    assert!(has(&unit(all.set("text"), "text/src/words.cppm")["local-arguments"], "-DMU=1"));
+    assert!(!has(&unit(all.set("app"), "app/app.cpp")["local-arguments"], "-DMU=1"));
+}
+
+/// Only a program needs its object, and its BMI is not to depend on whether one is named.
+#[test]
+fn the_standard_module_is_the_same_whichever_file_is_named() {
+    let s = Space::small();
+    s.put("prog/main.cpp", "import std;\nint main() {}\n");
+    s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\n");
+    s.put("text/src/length.cpp", "module text;\nimport std;\nint length(const char* text) { return *text; }\n");
+    let whole = Database::of(&s, &["debug"]).0;
+    for file in ["text/src/length.cpp", "prog/main.cpp", "app/app.cpp"] {
+        assert_eq!(Database::of(&s, &["debug", file]).0, whole, "{file}");
+    }
+}
+
+#[test]
+fn another_toolchain_starts_anew() {
+    let s = Space::small();
+    Database::of(&s, &["debug"]);
+    // To Robin, a toolchain with other flags for `std` is another one.
+    s.edit("robin.toml", "[toolchain.host.std]\n", "[toolchain.host.std]\ninclude_dirs = [\"text/include\"]\n");
+    let all = Database::of(&s, &["debug", "app/other.cpp"]);
+    assert_eq!((all.names(), sources(all.set("app"))), (vec!["app"], vec!["app/other.cpp"]));
 }

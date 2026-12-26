@@ -100,7 +100,8 @@ pub fn plan(
         Planner { toolchain, resolved, importer, providers: HashMap::new(), jobs: Vec::new(), index: HashMap::new() };
     for (name, unit) in &std.modules {
         // Programs link its objects, whose BMIs then serve importers with the same flags.
-        let own = (!programs.is_empty()).then(|| context(toolchain, &context_flags(&unit.context_flags)));
+        let own = (resolved.std_is_linked || !programs.is_empty())
+            .then(|| context(toolchain, &context_flags(&unit.context_flags)));
         planner.providers.insert(name.clone(), Provider { unit, own });
     }
     // Whoever imports the module of a variant gets the original's interface, built with their own flags.
@@ -485,6 +486,7 @@ mod tests {
             std: None,
             platform_flags: vec![],
             std_flags: vec![],
+            std_is_linked: false,
             link_flags: vec![],
             tests: BTreeMap::new(),
         };

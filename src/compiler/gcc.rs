@@ -730,13 +730,19 @@ pub fn database_arguments(args: &[String]) -> Vec<String> {
     given.iter().filter(|arg| !left_out.contains(&arg.as_str())).cloned().collect()
 }
 
+/// What editors need besides, for a source that `provides` a module.
+pub fn database_flags(provides: Option<&str>) -> Vec<String> {
+    if !provides.is_some_and(|module| module == "std" || module.starts_with("std.")) {
+        return vec![];
+    }
+    // With `-Werror`, clangd would give up on the module. GCC does not mind a `-Wno-` that it does not know.
+    Compiler::Clang.std_flags().iter().map(|flag| flag.to_string()).collect()
+}
+
 pub fn database_entry(toolchain: &Toolchain, what: &Compile, output: &str) -> Vec<String> {
     let mut args = vec![toolchain.cxx.display().to_string()];
     args.extend(database_arguments(what.args));
-    if what.provides.is_some_and(|module| module == "std" || module.starts_with("std.")) {
-        // With `-Werror`, clangd would give up on the module. GCC does not mind a `-Wno-` that it does not know.
-        args.extend(Compiler::Clang.std_flags().iter().map(|flag| flag.to_string()));
-    }
+    args.extend(database_flags(what.provides));
     args.extend(["-c", what.source, "-o", output].map(String::from));
     args
 }

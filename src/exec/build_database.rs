@@ -8,8 +8,6 @@ use crate::resolve::Library;
 use serde_json::Value;
 
 const VERSION: u32 = 1;
-/// The library of the standard library's modules.
-const STD: &str = "std";
 
 #[derive(Serialize)]
 struct File {
@@ -58,23 +56,32 @@ type Key = (String, String);
 #[derive(Default)]
 struct Content {
     baseline: Vec<String>,
-    /// By their source.
+    /// By their source's path from the workspace.
     units: BTreeMap<String, TranslationUnit>,
+    /// Whether this run found any of them.
+    is_new: bool,
 }
 
 /// What the names of sets, and which of them see each other, follow from.
 struct About {
     family: String,
-    /// The context of most of its sources, whose set has just the library's name.
-    own: String,
-    baseline: Vec<String>,
+    /// The context of most of its sources, whose set has just the library's name. None if a command says what it is,
+    /// and this run had no need of it.
+    own: Option<String>,
     /// The libraries whose modules it can import.
     visible: Vec<String>,
+    /// Its sources, if they are all known.
+    sources: Option<HashSet<String>>,
 }
 
 /// The sets of a build, or a part of them.
-#[derive(Default)]
 pub(super) struct Sets {
+    root: PathBuf,
+    toolchain: Hash,
+    /// What comes before and after the context's flags in the arguments of a set.
+    around: (Vec<String>, Vec<String>),
+    /// What stands for the library of the standard library's modules. Some workspace may have one of that name.
+    std: String,
     sets: BTreeMap<Key, Content>,
     libraries: BTreeMap<String, About>,
 }
@@ -122,101 +129,169 @@ fn short(context: Hash) -> String {
     context.to_string()[..8].into()
 }
 
-/// The arguments that a module needs to have in common with its importers, if those have the flags `context`.
-fn baseline(plan: &Planned, context: &[String]) -> Vec<String> {
-    let common = plan.common.all.iter().chain(&plan.common.cxx);
-    let all = plan.toolchain.arguments(Language::Cxx, common.chain(context).cloned().collect());
-    plan.toolchain.database_arguments(&all)
+/// The path of a unit's source from its folder.
+fn subject(unit: &TranslationUnit) -> String {
+    let inside = Path::new(&unit.source).strip_prefix(&unit.work_directory);
+    inside.map_or(unit.source.clone(), |path| path.display().to_string().replace('\\', "/"))
 }
 
 impl Sets {
-    pub fn new(plan: &Planned) -> Sets {
-        let resolved = &plan.resolved;
-        let about = |context_flags: &[String], family: &str, visible| {
-            let context = flags::context_flags(context_flags);
-            let own = short(graph::context(plan.toolchain.id, &context));
-            About { family: family.into(), own, baseline: baseline(plan, &context), visible }
-        };
-        let of_library = |library: &Library| {
+    /// `all` has every library of the build, of which `plan` may lack some that this run had no need of.
+    pub fn new(plan: &Planned, all: &Resolved, root: &Path) -> Sets {
+        let common = plan.common.all.iter().chain(&plan.common.cxx).cloned();
+        let marker = String::new();
+        let around = plan.toolchain.arguments(Language::Cxx, common.chain([marker.clone()]).collect());
+        let around = plan.toolchain.database_arguments(&around);
+        let at = around.iter().position(|argument| *argument == marker).expect("it is among them");
+        let around = (around[..at].to_vec(), around[at + 1..].to_vec());
+
+        let own = |flags: &[String]| Some(short(graph::context(plan.toolchain.id, &flags::context_flags(flags))));
+        let is_open = |text: &String| all.commands.keys().any(|command| text.contains(&format!("{{{command}}}")));
+        let std = if all.libraries.iter().any(|l| l.name == "std") { "(std)" } else { "std" }.to_string();
+        let about = |library: &Library| {
+            let library = plan.resolved.libraries.iter().find(|l| l.name == library.name).unwrap_or(library);
             // One that is like most of them: C++, and without settings of its own.
             let unit = library.units.iter().min_by_key(|unit| (unit.language != Language::Cxx, unit.special))?;
             // A variant's modules are its original's.
-            let has_modules =
-                |name: &&String| resolved.libraries.iter().any(|l| l.name == **name && l.variant_of.is_none());
+            let has_modules = |name: &&String| all.libraries.iter().any(|l| l.name == **name && l.variant_of.is_none());
             let others = library.visible.iter().filter(|name| **name != library.name).filter(has_modules);
-            let visible = others.cloned().chain([STD.to_string()]).collect();
-            let family = library.variant_of.as_ref().unwrap_or(&library.name);
-            Some((library.name.clone(), about(&unit.context_flags, family, visible)))
+            let sources = library.units.iter().map(|unit| &unit.source);
+            let about = About {
+                family: library.variant_of.as_ref().unwrap_or(&library.name).clone(),
+                own: if unit.context_flags.iter().any(is_open) { None } else { own(&unit.context_flags) },
+                visible: others.cloned().chain([std.clone()]).collect(),
+                sources: (!sources.clone().any(is_open)).then(|| sources.cloned().collect()),
+            };
+            Some((library.name.clone(), about))
         };
-        let std = (STD.to_string(), about(&resolved.std_flags, STD, vec![]));
-        let libraries = std::iter::once(std).chain(resolved.libraries.iter().filter_map(of_library)).collect();
-        Sets { sets: BTreeMap::new(), libraries }
+        let mut libraries: BTreeMap<String, About> = all.libraries.iter().filter_map(about).collect();
+        let own = own(&plan.resolved.std_flags);
+        libraries.insert(std.clone(), About { family: std.clone(), own, visible: vec![], sources: None });
+        Sets { root: root.into(), toolchain: plan.toolchain.id, around, std, sets: BTreeMap::new(), libraries }
     }
 
-    pub fn add(&mut self, plan: &Planned, node: &Node, unit: TranslationUnit) {
-        let set = self.sets.entry((node.library.clone(), short(node.context))).or_default();
+    pub fn add(&mut self, node: &Node, unit: TranslationUnit) {
+        let sources = self.libraries.get(&node.library).and_then(|about| about.sources.as_ref());
+        // A library of the workspace may have the same name as the one for `import std`.
+        let is_std = node.library == "std" && !sources.is_some_and(|sources| sources.contains(&node.subject));
+        let library = if is_std { &self.std } else { &node.library };
+        let set = self.sets.entry((library.clone(), short(node.context))).or_default();
         if set.units.is_empty() {
-            set.baseline = baseline(plan, &flags::context_flags(&node.flags[..node.context_len]));
+            let context = flags::context_flags(&node.flags[..node.context_len]);
+            set.baseline = [&self.around.0[..], &context, &self.around.1].concat();
         }
-        set.units.insert(unit.source.clone(), unit);
+        set.is_new = true;
+        set.units.insert(node.subject.clone(), unit);
     }
 
     fn name(&self, (library, context): &Key) -> String {
-        match self.libraries[library].own == *context {
+        match self.libraries[library].own.as_ref() == Some(context) {
             true => library.clone(),
             false => format!("{library}@{context}"),
         }
     }
 
-    /// Which set of this build `set` is, which an earlier run wrote. None if it is of something else.
-    fn key(&self, set: &Set) -> Option<Key> {
-        let name = set.name.as_deref()?;
-        if let Some(about) = self.libraries.get(name) {
-            // Another build has other flags under this name.
-            return (about.baseline == set.baseline_arguments).then(|| (name.into(), about.own.clone()));
-        }
-        let (library, context) = name.rsplit_once('@')?;
-        self.libraries.contains_key(library).then(|| (library.into(), context.into()))
-    }
-
-    /// The file's text, with those units of `old` that are not replaced: by a unit here, or since their source
-    /// `is_named`.
-    pub fn merged(mut self, old: Vec<Set>, is_named: impl Fn(&str) -> bool) -> Result<Vec<u8>> {
+    /// Takes over what an earlier run wrote and still holds, except for units whose source `is_named`.
+    fn keep(&mut self, old: Vec<Set>, is_named: impl Fn(&str) -> bool) {
+        let mut kept: Vec<(Key, Set)> = Vec::new();
         for set in old {
-            let Some(key) = self.key(&set) else { continue };
-            let content = self.sets.entry(key).or_default();
+            let Some(name) = set.name.as_deref() else { continue };
+            let (library, in_name) = match name.rsplit_once('@') {
+                Some((library, context)) => (library, Some(context)),
+                None => (name, None),
+            };
+            let Some(about) = self.libraries.get_mut(library) else { continue };
+            let inner = set.baseline_arguments.strip_prefix(&self.around.0[..]);
+            let context = inner.and_then(|rest| rest.strip_suffix(&self.around.1[..]));
+            let context = context.map(|flags| short(graph::context(self.toolchain, flags)));
+            let context = match (context, in_name) {
+                (Some(context), None) => context,
+                (Some(context), Some(named)) if context == named => context,
+                // It is of another toolchain, and then the others are too.
+                _ => return,
+            };
+            if in_name.is_none() && *about.own.get_or_insert(context.clone()) != context {
+                // Another build has other flags under this name.
+                continue;
+            }
+            kept.push(((library.into(), context), set));
+        }
+
+        // No other source has these modules any more.
+        let mut providers: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for ((library, _), content) in &self.sets {
+            for (subject, unit) in &content.units {
+                providers.extend(unit.provides.keys().map(|m| (m.clone(), (library.clone(), subject.clone()))));
+            }
+        }
+        let root = compdb::real(&self.root);
+        let is_here = |folder: &str| Path::new(folder) == self.root || compdb::real(Path::new(folder)) == root;
+        for ((library, context), set) in kept {
+            let sources = self.libraries[&library].sources.as_ref();
+            let content = self.sets.entry((library.clone(), context)).or_default();
             if content.units.is_empty() {
                 content.baseline = set.baseline_arguments;
             }
-            for unit in set.translation_units.into_iter().filter(|unit| !is_named(&unit.source)) {
-                content.units.entry(unit.source.clone()).or_insert(unit);
+            for unit in set.translation_units {
+                let subject = subject(&unit);
+                let is_source = sources.is_none_or(|sources| sources.contains(&subject));
+                let own = (library.clone(), subject);
+                let has_moved = unit.provides.keys().any(|m| providers.get(m).is_some_and(|provider| *provider != own));
+                if is_here(&unit.work_directory) && is_source && !has_moved && !is_named(&unit.source) {
+                    content.units.entry(own.1).or_insert(unit);
+                }
             }
         }
         self.sets.retain(|_, content| !content.units.is_empty());
+        self.drop_unseen();
+    }
 
-        let mut order: Vec<(bool, String, Key)> = Vec::new();
-        for (key, content) in &self.sets {
-            // A reader may take the first unit of a source, which should be the one of its own library.
-            let ending = format!(".{}.o", key.1);
-            let is_for_others = content.units.values().all(|unit| unit.object.ends_with(&ending));
-            order.push((is_for_others, self.name(key), key.clone()));
+    /// Those that `key` sees.
+    fn seen(&self, (library, context): &Key) -> Vec<Key> {
+        let visible = self.libraries[library].visible.iter().map(|library| (library.clone(), context.clone()));
+        visible.filter(|key| self.sets.contains_key(key)).collect()
+    }
+
+    /// Whether all that is in a set is there for other libraries. The names of its outputs say so.
+    fn is_for_others(&self, key: &Key) -> bool {
+        let ending = format!(".{}.o", key.1);
+        self.sets[key].units.values().all(|unit| unit.object.ends_with(&ending))
+    }
+
+    /// Drops the sets that were for libraries which now have other flags.
+    fn drop_unseen(&mut self) {
+        let is_wanted = |key: &&Key| self.sets[key].is_new || !self.is_for_others(key);
+        let mut pending: Vec<Key> = self.sets.keys().filter(is_wanted).cloned().collect();
+        let mut wanted = BTreeSet::new();
+        while let Some(key) = pending.pop() {
+            if !wanted.contains(&key) {
+                pending.extend(self.seen(&key));
+                wanted.insert(key);
+            }
         }
-        order.sort();
-        let present: BTreeSet<Key> = self.sets.keys().cloned().collect();
-        let mut sets = Vec::new();
-        for (_, name, key) in order {
-            let content = self.sets.remove(&key).unwrap_or_default();
-            let about = &self.libraries[&key.0];
-            let seen = about.visible.iter().map(|library| (library.clone(), key.1.clone()));
-            sets.push(Set {
+        self.sets.retain(|key, _| wanted.contains(key));
+    }
+
+    /// The file's text, with what holds of the `old` sets.
+    pub fn merged(mut self, old: Vec<Set>, is_named: impl Fn(&str) -> bool) -> Result<Vec<u8>> {
+        self.keep(old, is_named);
+        // A reader may take the first unit of a source, which should be the one of its own library.
+        let heads = self.sets.keys().map(|key| {
+            let visible: Vec<String> = self.seen(key).iter().map(|key| self.name(key)).collect();
+            (self.is_for_others(key), self.name(key), self.libraries[&key.0].family.clone(), visible)
+        });
+        let heads: Vec<_> = heads.collect();
+        let mut sets: Vec<_> = heads.into_iter().zip(self.sets.into_values()).collect();
+        sets.sort_by(|((a_others, a, ..), _), ((b_others, b, ..), _)| (a_others, a).cmp(&(b_others, b)));
+        let set =
+            |((_, name, family_name, visible_sets), content): ((bool, String, String, Vec<String>), Content)| Set {
                 name: Some(name),
-                family_name: about.family.clone(),
-                visible_sets: seen.filter(|key| present.contains(key)).map(|key| self.name(&key)).collect(),
+                family_name,
+                visible_sets,
                 baseline_arguments: content.baseline,
                 translation_units: content.units.into_values().collect(),
-            });
-        }
-        let file = File { version: VERSION, revision: 0, sets };
+            };
+        let file = File { version: VERSION, revision: 0, sets: sets.into_iter().map(set).collect() };
         serde_json::to_vec_pretty(&file).map_err(|e| Error(e.to_string()))
     }
 }
