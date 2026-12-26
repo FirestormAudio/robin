@@ -7,14 +7,14 @@ Status: built, and described as built. Covers the compiler interface and GCC on 
 Robin builds with Clang alone. This lets a toolchain be GCC instead, with the same promises: modules found by scanning,
 `import std`, identical bytes in every checkout, and one cache shared by all of them.
 
-*Assumed, not stated by Kate:* the reason is to let projects that use GCC, on Linux or for firmware, use Robin.
+Projects that use GCC, on Linux or for firmware, can then use Robin.
 
 ### Goals
 
 - A toolchain with `compiler = "g++"` builds libraries, executables, plugins and link lists, and runs tests, on Linux.
 - Two checkouts at different paths make identical objects, BMIs, archives and programs, and the second compiles nothing.
 - Clang builds do not change: the same command lines and the same cache keys. Existing caches stay valid.
-- `robin compdb` works with GCC builds, and serves both clangd and clice (Kate's wish).
+- `robin compdb` works with GCC builds, and serves both clangd and clice.
 - What GCC cannot do fails early, with a message that names the setting.
 
 ### Not in this version
