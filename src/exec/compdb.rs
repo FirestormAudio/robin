@@ -6,12 +6,37 @@ use super::*;
 use crate::compiler::Compile;
 use serde_json::Value;
 
+/// Its fields are in the order that those of an old entry are written in.
 #[derive(Serialize)]
 struct Entry {
+    arguments: Vec<String>,
     directory: String,
     file: String,
-    arguments: Vec<String>,
     output: String,
+}
+
+/// An entry of the file: one that was there, whatever it has, or a new one.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Item {
+    Old(Value),
+    New(Entry),
+}
+
+impl Item {
+    fn file(&self) -> Option<&str> {
+        match self {
+            Item::Old(entry) => entry["file"].as_str(),
+            Item::New(entry) => Some(&entry.file),
+        }
+    }
+
+    fn output(&self) -> Option<&str> {
+        match self {
+            Item::Old(entry) => entry["output"].as_str(),
+            Item::New(entry) => Some(&entry.output),
+        }
+    }
 }
 
 /// An entry, and where it goes.
@@ -68,17 +93,16 @@ pub fn write(
         files::write_whole(path, text, Path::new(&aside))
     };
     let commands = || {
-        let mut all = others()?;
+        let mut all: Vec<Item> = others()?.into_iter().map(Item::Old).collect();
         for Listed { entry, is_std, is_own } in entries {
-            let entry = serde_json::to_value(entry).map_err(|e| Error(e.to_string()))?;
             let mut at = all.len();
             if is_std {
                 // Those with other flags stay, as other sources need them. The module's own goes before them.
-                all.retain(|old| old["output"] != entry["output"]);
-                let first = all.iter().position(|old| is_own && old["file"] == entry["file"]);
+                all.retain(|old| old.output() != Some(&entry.output));
+                let first = all.iter().position(|old| is_own && old.file() == Some(&entry.file));
                 at = first.unwrap_or(all.len());
             }
-            all.insert(at, entry);
+            all.insert(at, Item::New(entry));
         }
         write(output, &serde_json::to_vec_pretty(&all).map_err(|e| Error(e.to_string()))?)
     };
@@ -204,11 +228,13 @@ impl Runner<'_> {
         // matter to it. It then gets all of the build's, so that its command does not depend on what else is listed.
         let std_flags = flags::context_flags(&plan.resolved.std_flags);
         let std_context = graph::context(plan.toolchain.id, &std_flags);
-        let mut placed: HashSet<Hash> = HashSet::new();
-        let mut folders: HashSet<String> = HashSet::new();
-        let mut entries = Vec::new();
-        let mut sets = with_sets.then(|| Sets::new(&plan, &request.resolved, root));
-        for (at, i) in listed.into_iter().enumerate() {
+        let placed: Mutex<HashSet<Hash>> = Mutex::default();
+        let place = |bmi: Hash| {
+            let is_first = placed.lock().unwrap().insert(bmi);
+            if is_first { self.place(bmi, &plan.toolchain.compiler.bmi(bmi)) } else { Ok(()) }
+        };
+        let folders: Mutex<HashSet<String>> = Mutex::default();
+        let describe = |i: usize| -> Result<(Listed, Option<TranslationUnit>)> {
             let node = &nodes[i];
             let is_std = is_std(node);
             let is_own = node.action != Action::Bmi || is_std && node.context == std_context;
@@ -219,21 +245,16 @@ impl Runner<'_> {
             let flags = context.iter().chain(local);
             let args = self.arguments(&plan.toolchain, &plan.common, node.language, &node.subject, flags)?;
             let modules: BTreeMap<String, Hash> = inputs(i).into_iter().flat_map(|made| made.modules).collect();
-            for bmi in modules.values() {
-                if placed.insert(*bmi) {
-                    self.place(*bmi, &plan.toolchain.compiler.bmi(*bmi))?;
-                }
-            }
+            modules.values().try_for_each(|bmi| place(*bmi))?;
             let folder = format!("{}/{}/{}", layout::COMPDB, plan.build, node.library);
             let output = match is_own {
                 true => format!("{folder}/{}.o", member(&node.subject)),
                 false => format!("{folder}/{}.{:.8}.o", member(&node.subject), node.context.to_string()),
             };
             // Whoever runs the command as it is needs the folder.
-            if !folders.contains(&folder) {
+            if folders.lock().unwrap().insert(folder.clone()) {
                 std::fs::create_dir_all(self.ws.root.join(&folder))
                     .map_err(|e| Error(format!("cannot create {folder}: {e}")))?;
-                folders.insert(folder);
             }
             let what = Compile {
                 args: &args,
@@ -246,11 +267,12 @@ impl Runner<'_> {
             let arguments = plan.toolchain.database_entry(&what, &output);
             let directory = root.display().to_string();
             let file = root.join(&node.subject).display().to_string();
-            if let Some(sets) = &mut sets {
+            let mut unit = None;
+            if with_sets {
                 let compiler = plan.toolchain.compiler;
                 let bmi =
                     |module: &str| match made[i].lock().unwrap().as_ref().and_then(|made| made.modules.get(module)) {
-                        Some(bmi) => self.place(*bmi, &compiler.bmi(*bmi)).map(|()| compiler.bmi(*bmi)),
+                        Some(bmi) => place(*bmi).map(|()| compiler.bmi(*bmi)),
                         // There is none. This is where one could be.
                         None => Ok(format!("{}{}", output.strip_suffix('o').unwrap_or(&output), compiler.bmi_ending())),
                     };
@@ -261,23 +283,38 @@ impl Runner<'_> {
                 }
                 local_arguments.extend(plan.toolchain.database_flags(what.provides));
                 let provides = provides(&request.resolved, node).map(|module| Ok((module.to_string(), bmi(module)?)));
-                sets.add(
-                    node,
-                    TranslationUnit {
-                        source: file.clone(),
-                        language: build_database::language(node.language).into(),
-                        arguments: arguments.clone(),
-                        local_arguments,
-                        work_directory: directory.clone(),
-                        object: output.clone(),
-                        private: build_database::is_private(&request.resolved, node),
-                        provides: provides.into_iter().collect::<Result<_>>()?,
-                        requires: node.scan.as_ref().map(|scan| scan.requires.clone()).unwrap_or_default(),
-                    },
-                );
+                unit = Some(TranslationUnit {
+                    source: file.clone(),
+                    language: build_database::language(node.language).into(),
+                    arguments: arguments.clone(),
+                    local_arguments,
+                    work_directory: directory.clone(),
+                    object: output.clone(),
+                    private: build_database::is_private(&request.resolved, node),
+                    provides: provides.into_iter().collect::<Result<_>>()?,
+                    requires: node.scan.as_ref().map(|scan| scan.requires.clone()).unwrap_or_default(),
+                });
+            }
+            Ok((Listed { entry: Entry { arguments, directory, file, output }, is_std, is_own }, unit))
+        };
+        // They do not depend on each other. A few are not worth a thread.
+        let share = listed.len().div_ceil(self.options.jobs.max(1)).max(100);
+        let described = std::thread::scope(|scope| {
+            let describe = &describe;
+            let parts: Vec<_> = listed
+                .chunks(share)
+                .map(|part| scope.spawn(move || part.iter().map(|i| describe(*i)).collect::<Vec<_>>()))
+                .collect();
+            parts.into_iter().flat_map(|part| part.join().expect("it does not panic")).collect::<Result<Vec<_>>>()
+        })?;
+        let mut sets = with_sets.then(|| Sets::new(&plan, &request.resolved, root));
+        let mut entries = Vec::new();
+        for (at, (entry, unit)) in described.into_iter().enumerate() {
+            if let Some((sets, unit)) = sets.as_mut().zip(unit) {
+                sets.add(&nodes[listed[at]], unit);
             }
             if at < entry_count {
-                entries.push(Listed { entry: Entry { directory, file, arguments, output }, is_std, is_own });
+                entries.push(entry);
             }
         }
         Ok((entries, sets, self.all_problems(failures)))
