@@ -108,3 +108,11 @@ fn a_change_to_the_library_reaches_those_who_use_it() {
     let out = s.try_build(&["debug"]);
     assert!(!out.status.success() && stderr(&out).contains("static assertion failed"), "{}", stderr(&out));
 }
+
+#[test]
+fn every_source_gets_the_expected_flags() {
+    if common::only_clang(WHY) {
+        return;
+    }
+    space().check_flags("cross", &["debug"]);
+}

@@ -250,6 +250,10 @@ With `ROBIN_TEST_COMPILER=gcc` they use the `g++` in `/usr`, and leave out what 
 
 One test needs clice: `ROBIN_TEST_CLICE=/path/to/clice cargo test --test compdb -- --ignored`.
 
+`tests/run.sh` runs them faster, several test programs at a time. `tests/expected` has the flags that some of the tests'
+sources have to be compiled with. If a change to them is right, run the tests with `ROBIN_UPDATE_EXPECTED=1` and commit
+the files.
+
 ## License
 
 Robin is free software under the GNU General Public License, version 3 or any later version. See [LICENSE](LICENSE).
