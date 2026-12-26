@@ -264,11 +264,18 @@ impl Toolchain {
     }
 
     /// Fails if a compile of `source` with `args` could read files that it does not tell of. It is the same for every
-    /// source with these. `scratch` is a folder for unfinished files.
-    pub fn check_compile(&self, args: &[String], source: &str, root: &Path, scratch: &Path) -> Result<()> {
+    /// source with these. The names of files that the compile would leave start with `aside`.
+    pub fn check_compile(
+        &self,
+        language: Language,
+        args: &[String],
+        source: &str,
+        aside: &str,
+        root: &Path,
+    ) -> Result<()> {
         match self.compiler {
             Compiler::Clang => Ok(()),
-            Compiler::Gcc => gcc::check_compile(self, args, source, root, scratch),
+            Compiler::Gcc => gcc::check_compile(self, language, args, source, aside, root),
         }
     }
 

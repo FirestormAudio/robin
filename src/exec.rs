@@ -410,7 +410,8 @@ impl Runner<'_> {
             let key: Vec<String> = std::iter::once(&toolchain.name).chain(&args).cloned().collect();
             let mut checked = self.checked_compiles.lock().unwrap();
             if !checked.contains(&key) {
-                toolchain.check_compile(&args, source, &self.ws.root, &self.ws.root.join(&self.scratch))?;
+                let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
+                toolchain.check_compile(language, &args, source, &aside, &self.ws.root)?;
                 checked.insert(key);
             }
         }

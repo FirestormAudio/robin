@@ -1446,7 +1446,10 @@ fn precompiled_headers_are_not_used() {
                 s.put(&header, "#define V 1\n");
                 fs::create_dir_all(s.root.join(&to).parent().unwrap()).unwrap();
                 let std: &[&str] = if language == "c" { &[] } else { &["-std=c++23"] };
-                driver(&s, &[std, &["-g", "-x", &format!("{language}-header"), &header, "-o", &to]].concat());
+                // For `-imacros`, GCC only takes one that has no header of the C library in it.
+                let empty: &[&str] = if name == "macros" { &["-imacros", "/dev/null"] } else { &[] };
+                let kind = format!("{language}-header");
+                driver(&s, &[std, empty, &["-g", "-x", &kind, &header, "-o", &to]].concat());
                 s.put(&header, "#define V 2\n");
             }
             if ending == "c" {
@@ -1632,10 +1635,13 @@ fn a_specs_file_that_lets_precompiled_headers_in_is_refused() {
         s.put("low/h.h", "#define V 2\n");
         (s, parts)
     };
+    let run = |s: &Space, args: &[&str]| {
+        assert!(Command::new(program(&compiler())).args(args).current_dir(&s.root).status().unwrap().success());
+    };
     let precompile = |s: &Space| {
         s.put("low/h.h", "#define V 1\n");
-        let args = ["-g", "-x", "c-header", "low/h.h", "-o", "low/h.h.gch"];
-        assert!(Command::new(program(&compiler())).args(args).current_dir(&s.root).status().unwrap().success());
+        // Without the empty file, GCC only takes it for an `-include`, as it has a header of the C library in it.
+        run(s, &["-imacros", "/dev/null", "-g", "-Og", "-x", "c-header", "low/h.h", "-o", "low/h.h.gch"]);
         s.put("low/h.h", "#define V 2\n");
     };
     let refused = |s: &Space, file: &str| {
@@ -1645,7 +1651,7 @@ fn a_specs_file_that_lets_precompiled_headers_in_is_refused() {
     };
     // GCC itself refuses `-Wp,` and `-Xpreprocessor` there.
     let named = ", \"-specs=outer.specs\", \"-save-temps=obj\"";
-    for how in ["-imacros low/h.h", "-imacroslow/h.h", "--imacros low/h.h", "--imacros=low/h.h"] {
+    for how in ["-imacros low/h.h", "-imacroslow/h.h", "--imacros low/h.h", "--imacros=low/h.h", "--im low/h.h"] {
         println!("{how}");
         for ending in ["c", "S", "cpp"] {
             let (s, _) = space(ending, named);
@@ -1672,11 +1678,36 @@ fn a_specs_file_that_lets_precompiled_headers_in_is_refused() {
     s.put("few.specs", "*cpp_unique_options:\n-quiet %i\n\n");
     refused(&s, "few.specs");
 
+    // Those that only do so in the very command that compiles, or that have GCC refuse any other.
+    let refuse_others = "%{!MD:%{!M:%{!fsyntax-only:%eno list}}} -imacros low/h.h";
+    let conditions = ["MD", "MF*", "MT*", "o*", "c", "frandom-seed*"];
+    let conditions = conditions.map(|flag| format!("%{{{flag}:-imacros low/h.h}}"));
+    for text in conditions.iter().map(String::as_str).chain([refuse_others]) {
+        eprintln!("{text}");
+        let (s, _) = space("c", ", \"-specs=some.specs\"");
+        s.put("some.specs", &format!("*cpp:\n+ {text}\n\n"));
+        precompile(&s);
+        refused(&s, "some.specs");
+    }
+    // Such names alone do no harm.
+    let (s, _) = space("c", ", \"-specs=names.specs\"");
+    s.put("names.specs", "*cpp:\n+ -DHAVE_imacros=1 -Ilow/imacros -DV=2\n\n");
+    s.build(&["debug:low"]);
+
     // There it comes after the empty file, and so do the user's own flags.
     let (s, _) = space("c", ", \"-specs=late.specs\"");
     let (plain, _) = space("c", ", \"-imacros\", \"low/h.h\"");
     s.put("late.specs", "*cc1:\n+ -imacros low/h.h\n\n");
     precompile(&s);
+    // GCC by itself does take the precompiled one.
+    let object = |name: &str| {
+        run(&s, &["-specs=late.specs", "-g", "-Og", "-x", "c", "-c", "low/u.c", "-o", name]);
+        fs::read(s.root.join(name)).unwrap()
+    };
+    let stale = object("stale.o");
+    fs::rename(s.root.join("low/h.h.gch"), s.root.join("low/away")).unwrap();
+    assert!(object("fresh.o") != stale);
+    fs::rename(s.root.join("low/away"), s.root.join("low/h.h.gch")).unwrap();
     s.build(&["debug:low"]);
     plain.build(&["debug:low"]);
     same(&s.outputs(), &plain.outputs());

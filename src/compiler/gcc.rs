@@ -241,31 +241,46 @@ pub fn is_compile_in_doubt(toolchain: &Toolchain, language: Language, args: &[St
 }
 
 /// Fails if a specs file has the compiler read something before the empty file of `NO_PRECOMPILED`, or keeps that from
-/// it. What the driver would run shows this, however the file does it.
-pub fn check_compile(toolchain: &Toolchain, args: &[String], source: &str, root: &Path, scratch: &Path) -> Result<()> {
-    let question = [ABOUT].into_iter().map(String::from).chain(args.iter().cloned());
-    let question = question.chain(["-c", source].map(String::from)).collect();
+/// it. What the driver would run shows this, however the file does it. It can go by any flag of the compile, so the
+/// question has all of them, and `ABOUT` is one that it cannot see.
+///
+/// Scans need no such question. If one read a precompiled header, its list could lack a file, but not one that the
+/// compile reads: those are compared.
+pub fn check_compile(
+    toolchain: &Toolchain,
+    language: Language,
+    args: &[String],
+    source: &str,
+    aside: &str,
+    root: &Path,
+) -> Result<()> {
+    let mut question = compile_arguments(args, language, source, true, aside).args;
+    question.insert(0, ABOUT.into());
     // From a file, it could pass some of them on in another, and not show them.
-    let done = run(&Cmd { long: Long::Direct, ..working_command(toolchain, question, scratch, root) }, scratch)?;
-    if !done.ok {
-        // Then the compile fails too, and says why.
-        return Ok(());
-    }
+    let cmd = Cmd { long: Long::Direct, ..working_command(toolchain, question, folder(aside), root) };
+    let done = run(&cmd, root)?;
     let said = String::from_utf8_lossy(&done.stderr);
+    if !done.ok {
+        fail!("toolchain `{}`: GCC does not compile with these flags:\n{}", toolchain.name, errors(&said));
+    }
     // The first command that gets the source is the one that preprocesses it.
     let command = shown_commands(&said).find(|args| args.iter().any(|arg| arg == source));
-    let names_macros = |text: &str| text.contains("imacros");
+    // The compiler also knows the long name by its start, and takes more arguments from an `@file`.
+    let is_in_the_way = |arg: &String| ["-imacros", "--im", "@"].iter().any(|start| arg.starts_with(start));
     let is_kept = command.is_some_and(|args| {
         let at = args.windows(2).position(|pair| pair == NO_PRECOMPILED);
-        // The compiler takes more arguments from an `@file`.
-        at.is_some_and(|at| !args[..at].iter().any(|arg| names_macros(arg) || arg.starts_with('@')))
+        at.is_some_and(|at| !args[..at].iter().any(is_in_the_way))
     });
     if is_kept {
         return Ok(());
     }
     let all: Vec<&str> = read_specs(&said).collect();
-    let reads = |file: &&str| std::fs::read(root.join(file)).is_ok_and(|t| names_macros(&String::from_utf8_lossy(&t)));
-    let named: Vec<&str> = all.iter().copied().filter(reads).collect();
+    let names_macros = |file: &&str| {
+        let text = std::fs::read(root.join(file)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        text.contains("-imacros") || text.contains("--im")
+    };
+    let named: Vec<&str> = all.iter().copied().filter(names_macros).collect();
     let files = if named.is_empty() { all } else { named }.join(", ");
     fail!(
         "toolchain `{}`: with the specs file {files}, GCC could take a precompiled header without a look at whether \
@@ -433,27 +448,46 @@ fn without_colours(said: &str) -> String {
     })
 }
 
-pub fn compile(toolchain: &Toolchain, what: &Compile, aside: &str, root: &Path) -> Result<Compiling> {
-    let named = |ending: &str| format!("{aside}.{ending}");
-    let (object, bmi) = (what.object.then(|| named("o")), what.provides.map(|_| named(BMI)));
-    let depfile = (what.language != Language::Asm).then(|| named("d"));
-    let mut args = what.args.to_vec();
+/// All arguments of a compile, and the files that it leaves by them.
+struct CompileArguments {
+    args: Vec<String>,
+    object: Option<String>,
+    depfile: Option<String>,
+}
+
+fn compile_arguments(
+    args: &[String],
+    language: Language,
+    source: &str,
+    makes_object: bool,
+    aside: &str,
+) -> CompileArguments {
+    let object = makes_object.then(|| format!("{aside}.o"));
+    let depfile = (language != Language::Asm).then(|| format!("{aside}.d"));
+    let mut args = args.to_vec();
     // Names that have to be unique, such as those that `-flto` makes up, are random otherwise.
-    args.push(format!("-frandom-seed={}", what.source));
+    args.push(format!("-frandom-seed={source}"));
     match &object {
-        None => args.extend(["-fmodule-only", "-c", what.source].map(String::from)),
-        Some(object) => args.extend(["-c", what.source, "-o", object].map(String::from)),
+        None => args.extend(["-fmodule-only", "-c", source].map(String::from)),
+        Some(object) => args.extend(["-c", source, "-o", object].map(String::from)),
     }
     if let Some(depfile) = &depfile {
         args.extend(["-MD", "-MT", "x", "-MF", depfile].map(String::from));
     }
-    let mut own = Vec::new();
-    let is_cxx = what.language == Language::Cxx;
-    if is_cxx {
+    if language == Language::Cxx {
         args.push(PLAIN_LIST.into());
     }
+    CompileArguments { args, object, depfile }
+}
+
+pub fn compile(toolchain: &Toolchain, what: &Compile, aside: &str, root: &Path) -> Result<Compiling> {
+    let named = |ending: &str| format!("{aside}.{ending}");
+    let bmi = what.provides.map(|_| named(BMI));
+    let CompileArguments { args, object, depfile } =
+        compile_arguments(what.args, what.language, what.source, what.object, aside);
+    let mut own = Vec::new();
     let mut cmd = working_command(toolchain, args, folder(aside), root);
-    if is_cxx {
+    if what.language == Language::Cxx {
         // Also if there are none: without a map, GCC looks for modules and headers in its folder `gcm.cache`.
         let mut modules: String =
             what.modules.iter().map(|(name, bmi)| format!("{name} {}\n", Compiler::Gcc.bmi(*bmi))).collect();
@@ -481,6 +515,12 @@ pub fn archive(toolchain: &Toolchain, members: &[&str], output: &str, folder: &P
     Cmd { program: toolchain.ar.clone(), ..working_command(toolchain, args, folder, folder) }
 }
 
+/// The errors in what GCC `said` with `ABOUT`. The rest is about GCC itself.
+fn errors(said: &str) -> String {
+    let errors: Vec<&str> = said.lines().filter(|line| line.contains("error: ")).collect();
+    if errors.is_empty() { said.trim_end().to_string() } else { errors.join("\n") }
+}
+
 /// What GCC says of a link with `flags`: what it reads, where it looks and the command that it would run.
 fn ask_of_link(toolchain: &Toolchain, flags: &[String], root: &Path, scratch: &Path) -> Result<String> {
     // With the first it runs nothing. The object does not have to be there.
@@ -492,9 +532,7 @@ fn ask_of_link(toolchain: &Toolchain, flags: &[String], root: &Path, scratch: &P
         fail!("GCC does not link");
     }
     if !done.ok {
-        // The rest is about GCC itself.
-        let errors: Vec<&str> = said.lines().filter(|line| line.contains("error: ")).collect();
-        fail!("{}", if errors.is_empty() { said.trim_end().to_string() } else { errors.join("\n") });
+        fail!("{}", errors(&said));
     }
     Ok(said.into_owned())
 }
