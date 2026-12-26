@@ -85,8 +85,8 @@ What to know about it:
 - When run by hand, GCC puts modules in a folder `gcm.cache`. If there is one in the root of the workspace, with a
   module made of a header that a source includes, the build fails and asks you to remove the folder.
 - Precompiled headers (`x.h.gch`) are not used, since GCC does not check whether the header has changed since. For
-  C and assembly, a specs file that mentions `-imacros`, or that replaces GCC's rules for the preprocessor, is refused,
-  and so is one that takes flags from an `@file`. Put such flags in `flags` in `robin.toml` instead. For C++, a specs
+  C and assembly, a specs file that mentions `-imacros` or takes it away, or that replaces GCC's rules for the
+  preprocessor, is refused, and so is one that takes flags from an `@file`. Put such flags in `flags` in `robin.toml` instead. For C++, a specs
   file must not take `-fmodules` away: GCC would then use precompiled headers, and Robin does not notice.
 - A link with `-wrapper` is refused, since Robin could not tell which linker that starts.
 
