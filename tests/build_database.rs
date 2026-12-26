@@ -139,10 +139,16 @@ fn naming_a_file_drops_what_no_longer_is() {
 
 #[test]
 fn checkouts_differ_only_in_their_paths() {
-    let (a, b) = (Space::small(), Space::small());
+    let (a, mut b) = (Space::small(), Space::small());
+    // As on one machine. Clang does not write the same `std` twice with some flags, `-fno-rtti -Og` among them.
+    b.cache = a.cache.clone();
     let text = |s: &Space| {
-        Database::of(s, &["debug"]);
-        s.read("build_database.json").replace(&*s.root.to_string_lossy().replace('\\', "\\\\"), "ROOT")
+        let all = Database::of(s, &["debug"]);
+        // Robin's name for the folder, which may be another than the test's.
+        let root = all.sets()[0]["translation-units"][0]["work-directory"].to_string();
+        let text = s.read("build_database.json");
+        assert!(text.contains(root.trim_matches('"')));
+        text.replace(root.trim_matches('"'), "ROOT")
     };
     assert_eq!(text(&a), text(&b));
 }
