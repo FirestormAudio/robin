@@ -1,9 +1,11 @@
 //! What is on disk: listings and content hashes.
 use crate::{Error, Result, fail, layout};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Every file under `root`, relative, with `/` separators, sorted. Skips hidden folders and Cargo's `target` folders,
@@ -69,6 +71,17 @@ pub fn normal(path: &str) -> String {
         }
     }
     if parts.is_empty() { ".".into() } else { parts.join("/") }
+}
+
+/// Whether `normal` would certainly leave `path` as it is. It may do so with others too.
+pub fn is_normal(path: &str) -> bool {
+    let odd = path.is_empty() || path.starts_with('.') || path.ends_with('/') || path.contains("//");
+    !odd && !path.contains("/.")
+}
+
+/// As `normal`, but without a copy where `path` is that already.
+pub fn normal_or_same(path: &str) -> Cow<'_, str> {
+    if is_normal(path) { path.into() } else { normal(path).into() }
 }
 
 /// A BLAKE3 content hash, written as 64 hex digits.
@@ -205,19 +218,52 @@ struct Known {
     settled: bool,
 }
 
+/// For maps by path, where the standard library's takes much of the time a check takes.
+pub type FastHasher = foldhash::fast::RandomState;
+
+/// A map by path that many threads use at once. A check of all sources asks it for every header of every source, so with
+/// one lock the threads would mostly wait for each other.
+struct Paths<T> {
+    parts: [Part<T>; 64],
+    hasher: FastHasher,
+}
+
+/// Alone in its cache lines, so that taking one lock does not slow down its neighbours.
+#[repr(align(128))]
+struct Part<T>(Mutex<PathMap<T>>);
+
+type PathMap<T> = HashMap<String, T, FastHasher>;
+
+impl<T> Default for Paths<T> {
+    fn default() -> Paths<T> {
+        Paths { parts: std::array::from_fn(|_| Part(Mutex::default())), hasher: FastHasher::default() }
+    }
+}
+
+impl<T> Paths<T> {
+    /// The part that has `path`, if any does. Nobody else can use it meanwhile.
+    fn of(&self, path: &str) -> MutexGuard<'_, PathMap<T>> {
+        self.parts[self.hasher.hash_one(path) as usize % self.parts.len()].0.lock().unwrap()
+    }
+
+    fn parts(&self) -> impl Iterator<Item = MutexGuard<'_, PathMap<T>>> {
+        self.parts.iter().map(|part| part.0.lock().unwrap())
+    }
+}
+
 /// Content hashes of the files a build reads, remembered between runs. Within a run each file has one answer.
 pub struct Files {
     root: PathBuf,
     before: HashMap<String, Known>,
-    now: Mutex<HashMap<String, Known>>,
+    now: Paths<Known>,
     listing: OnceLock<Vec<String>>,
     /// The same of the folder with the dependencies.
     fetched: OnceLock<Vec<String>>,
-    folders: Mutex<HashMap<String, Folder>>,
+    folders: Paths<Folder>,
 }
 
 /// The names in one folder, and which of them are folders.
-pub type Folder = Arc<HashMap<String, bool>>;
+pub type Folder = Arc<HashMap<String, bool, FastHasher>>;
 
 impl Files {
     /// With `rehash`, nothing remembered from earlier runs is used.
@@ -227,22 +273,22 @@ impl Files {
         Files {
             root: root.into(),
             before: before.unwrap_or_default(),
-            now: Mutex::default(),
+            now: Paths::default(),
             listing: OnceLock::new(),
             fetched: OnceLock::new(),
-            folders: Mutex::default(),
+            folders: Paths::default(),
         }
     }
 
     pub fn hash(&self, path: &str) -> Result<Hash> {
-        if let Some(known) = self.now.lock().unwrap().get(path) {
+        if let Some(known) = self.now.of(path).get(path) {
             return Ok(known.hash);
         }
         let known = match self.look(path) {
             Ok(known) => known,
             Err(e) => fail!("cannot read {path}: {e}"),
         };
-        Ok(self.now.lock().unwrap().entry(path.into()).or_insert(known).hash)
+        Ok(self.now.of(path).entry(path.into()).or_insert(known).hash)
     }
 
     fn look(&self, path: &str) -> std::io::Result<Known> {
@@ -268,7 +314,7 @@ impl Files {
     /// The hash of a file that some program has read since `start`, or None if that program may have read other
     /// contents.
     pub fn hash_read(&self, path: &str, start: SystemTime) -> Result<Option<Hash>> {
-        if self.now.lock().unwrap().contains_key(path) {
+        if self.now.of(path).contains_key(path) {
             return if self.unchanged(path) { self.hash(path).map(Some) } else { Ok(None) };
         }
         let known = self.look(path).map_err(|e| crate::Error(format!("cannot read {path}: {e}")))?;
@@ -278,12 +324,12 @@ impl Files {
         if last + COARSE.as_nanos() >= start.as_nanos() && !layout::is_own(path) {
             return Ok(None);
         }
-        Ok(Some(self.now.lock().unwrap().entry(path.into()).or_insert(known).hash))
+        Ok(Some(self.now.of(path).entry(path.into()).or_insert(known).hash))
     }
 
     /// Whether `path` still has the contents this run hashed.
     pub fn unchanged(&self, path: &str) -> bool {
-        let Some(known) = self.now.lock().unwrap().get(path).cloned() else { return false };
+        let Some(known) = self.now.of(path).get(path).cloned() else { return false };
         let full = self.root.join(path);
         match Stat::read(&full) {
             Ok(stat) if stat == known.stat => {
@@ -296,20 +342,20 @@ impl Files {
 
     /// Whether this run has hashed `path`.
     pub fn is_known(&self, path: &str) -> bool {
-        self.now.lock().unwrap().contains_key(path)
+        self.now.of(path).contains_key(path)
     }
 
     /// Takes back what this run knows of `path`, which Robin itself is about to change.
     pub fn forget(&self, path: &str) {
-        self.now.lock().unwrap().remove(path);
+        self.now.of(path).remove(path);
     }
 
     /// What is in the folder `dir`, whatever its name and wherever it is; nothing if there is no such folder.
     pub fn folder(&self, dir: &str) -> Folder {
-        if let Some(known) = self.folders.lock().unwrap().get(dir) {
+        if let Some(known) = self.folders.of(dir).get(dir) {
             return known.clone();
         }
-        let mut found = HashMap::new();
+        let mut found = HashMap::default();
         for entry in std::fs::read_dir(self.root.join(dir)).into_iter().flatten().flatten() {
             let is_dir = match entry.file_type() {
                 Ok(kind) if !kind.is_symlink() => kind.is_dir(),
@@ -319,7 +365,7 @@ impl Files {
                 found.insert(name, is_dir);
             }
         }
-        self.folders.lock().unwrap().entry(dir.into()).or_insert(Arc::new(found)).clone()
+        self.folders.of(dir).entry(dir.into()).or_insert(Arc::new(found)).clone()
     }
 
     /// Whether there is a file `path`, going by `folder`.
@@ -340,8 +386,7 @@ impl Files {
         };
         let changed = dirs.iter().any(new);
         if changed {
-            let mut known = self.folders.lock().unwrap();
-            dirs.iter().for_each(|d| drop(known.remove(d)));
+            dirs.iter().for_each(|d| drop(self.folders.of(d).remove(d)));
         }
         changed
     }
@@ -362,12 +407,14 @@ impl Files {
     /// unfinished file. With `prune`, it forgets files that are gone.
     pub fn save(&self, aside: &Path, prune: bool) -> Result<()> {
         let mut all = self.before.clone();
-        for (path, known) in self.now.lock().unwrap().iter() {
-            if known.settled {
-                all.insert(path.clone(), known.clone())
-            } else {
-                all.remove(path)
-            };
+        for part in self.now.parts() {
+            for (path, known) in part.iter() {
+                if known.settled {
+                    all.insert(path.clone(), known.clone())
+                } else {
+                    all.remove(path)
+                };
+            }
         }
         if prune {
             all.retain(|path, _| self.root.join(path).exists());
