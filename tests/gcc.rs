@@ -1689,7 +1689,8 @@ fn a_specs_file_that_lets_precompiled_headers_in_is_refused() {
         precompile(&s);
         refused(&s, "some.specs");
     }
-    // One that only scans or only one of the sources sees, one that has it in another file, and one after the empty file.
+    // One that only scans or only one of the sources sees, one that has it in another file, and one that comes after the
+    // empty file.
     for text in [
         "*self_spec:\n+ %{E:%<imacros*}",
         "*self_spec:\n+ %{E:%<i*}",
