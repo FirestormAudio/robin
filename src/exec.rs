@@ -145,6 +145,7 @@ fn session<T>(
         shown: Mutex::default(),
         flag_files: Mutex::default(),
         hidden_files: Mutex::default(),
+        checked_compiles: Mutex::default(),
         search_folders: Mutex::default(),
         programs: Mutex::default(),
         placed: Mutex::default(),
@@ -199,6 +200,8 @@ struct Runner<'a> {
     flag_files: Mutex<HashMap<String, Option<String>>>,
     /// The files that only a compiler can find, by the toolchain and all arguments.
     hidden_files: Mutex<HashMap<Vec<String>, Vec<String>>>,
+    /// The arguments with which `Toolchain::check_compile` has passed, after the toolchain.
+    checked_compiles: Mutex<HashSet<Vec<String>>>,
     /// The folders a compiler searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
@@ -402,7 +405,16 @@ impl Runner<'_> {
         if language == Language::Cxx && self.look(source)?.is_module_unit {
             args.extend(common.module_unit.iter().cloned());
         }
-        Ok(toolchain.arguments(language, args))
+        let args = toolchain.arguments(language, args);
+        if toolchain.is_compile_in_doubt(language, &args) {
+            let key: Vec<String> = std::iter::once(&toolchain.name).chain(&args).cloned().collect();
+            let mut checked = self.checked_compiles.lock().unwrap();
+            if !checked.contains(&key) {
+                toolchain.check_compile(&args, source, &self.ws.root, &self.ws.root.join(&self.scratch))?;
+                checked.insert(key);
+            }
+        }
+        Ok(args)
     }
 
     /// Whether the cache has these contents.

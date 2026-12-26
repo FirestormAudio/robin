@@ -84,8 +84,9 @@ What to know about it:
   programs write their profiles into `.robin/tmp`.
 - When run by hand, GCC puts modules in a folder `gcm.cache`. If there is one in the root of the workspace, with a
   module made of a header that a source includes, the build fails and asks you to remove the folder.
-- Precompiled headers (`x.h.gch`) are not used, since GCC does not check whether the header has changed since. The
-  exception is a specs file with an `-imacros` of its own, for C sources and assembly: do not keep one for that header.
+- Precompiled headers (`x.h.gch`) are not used, since GCC does not check whether the header has changed since. A specs
+  file can get in the way of that for C sources and assembly, by an `-imacros` in its `*cpp:`. Such a build is refused:
+  put the `-imacros` in `flags` in `robin.toml` instead.
 - A link with `-wrapper` is refused, since Robin could not tell which linker that starts.
 
 A change to GCC, to the programs that it starts, or to a specs file that it reads builds again what depends on it. That
