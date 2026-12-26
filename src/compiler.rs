@@ -263,8 +263,9 @@ impl Toolchain {
         }
     }
 
-    /// Fails if a compile of `source` with `args` could read files that it does not tell of. It is the same for every
-    /// source with these. The names of files that the compile would leave start with `aside`.
+    /// Fails if a compile with `args` could read files that it does not tell of. The answer holds for every source with
+    /// these; `source` is one of them. The files that `args` have the compiler read have to be hashed before. The names
+    /// of files that the compile would leave start with `aside`.
     pub fn check_compile(
         &self,
         language: Language,

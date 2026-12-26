@@ -240,12 +240,11 @@ pub fn is_compile_in_doubt(toolchain: &Toolchain, language: Language, args: &[St
     !first_flags(language).is_empty() && (toolchain.reads_unnamed_files || names_specs(args))
 }
 
-/// Fails if a specs file has the compiler read something before the empty file of `NO_PRECOMPILED`, or keeps that from
-/// it. What the driver would run shows this, however the file does it. It can go by any flag of the compile, so the
-/// question has all of them, and `ABOUT` is one that it cannot see.
+/// Fails if a specs file could have the compiler read something before the empty file of `NO_PRECOMPILED`, or keep that
+/// from it. A file can do so for some sources only, or only in a scan, so one that names the flag at all is refused.
+/// What the driver would run shows whether one replaces the rule that passes the empty file on.
 ///
-/// Scans need no such question. If one read a precompiled header, its list could lack a file, but not one that the
-/// compile reads: those are compared.
+/// The files have to be hashed before this, so that a later change of their text is noticed.
 pub fn check_compile(
     toolchain: &Toolchain,
     language: Language,
@@ -260,34 +259,57 @@ pub fn check_compile(
     let cmd = Cmd { long: Long::Direct, ..working_command(toolchain, question, folder(aside), root) };
     let done = run(&cmd, root)?;
     let said = String::from_utf8_lossy(&done.stderr);
-    if !done.ok {
-        fail!("toolchain `{}`: GCC does not compile with these flags:\n{}", toolchain.name, errors(&said));
+    let files: Vec<&str> = read_specs(&said).collect();
+    let mut refused = Vec::new();
+    for file in &files {
+        let text = std::fs::read(root.join(file))
+            .map_err(|e| Error(format!("toolchain `{}`: cannot read the specs file {file}: {e}", toolchain.name)))?;
+        if may_change_macros(&String::from_utf8_lossy(&text)) {
+            refused.push(*file);
+        }
     }
-    // The first command that gets the source is the one that preprocesses it.
-    let command = shown_commands(&said).find(|args| args.iter().any(|arg| arg == source));
-    // The compiler also knows the long name by its start, and takes more arguments from an `@file`.
-    let is_in_the_way = |arg: &String| ["-imacros", "--im", "@"].iter().any(|start| arg.starts_with(start));
-    let is_kept = command.is_some_and(|args| {
-        let at = args.windows(2).position(|pair| pair == NO_PRECOMPILED);
-        at.is_some_and(|at| !args[..at].iter().any(is_in_the_way))
-    });
-    if is_kept {
-        return Ok(());
+    if refused.is_empty() {
+        if !done.ok {
+            fail!("toolchain `{}`: GCC does not compile with these flags:\n{}", toolchain.name, errors(&said));
+        }
+        // The first command that gets the source is the one that preprocesses it.
+        let command = shown_commands(&said).find(|args| args.iter().any(|arg| arg == source));
+        if command.is_some_and(|args| args.windows(2).any(|pair| pair == NO_PRECOMPILED)) {
+            return Ok(());
+        }
+        refused = files;
     }
-    let all: Vec<&str> = read_specs(&said).collect();
-    let names_macros = |file: &&str| {
-        let text = std::fs::read(root.join(file)).unwrap_or_default();
-        let text = String::from_utf8_lossy(&text);
-        text.contains("-imacros") || text.contains("--im")
-    };
-    let named: Vec<&str> = all.iter().copied().filter(names_macros).collect();
-    let files = if named.is_empty() { all } else { named }.join(", ");
     fail!(
-        "toolchain `{}`: with the specs file {files}, GCC could take a precompiled header without a look at whether \
-         the header has changed since; take the `-imacros` out of the file, or what replaces GCC's own rules for the \
-         preprocessor, and put flags for it in `flags` in robin.toml",
-        toolchain.name
+        "toolchain `{}`: with the specs file {}, GCC could take a precompiled header without a look at whether the \
+         header has changed since; take out what it says of `-imacros`, each `@file`, or what replaces GCC's own rules \
+         for the preprocessor, and put flags for it in `flags` in robin.toml",
+        toolchain.name,
+        refused.join(", ")
     )
+}
+
+/// Whether the text of a specs file has something that can add an `-imacros` or take one away, whatever the conditions
+/// around it.
+fn may_change_macros(text: &str) -> bool {
+    const NAME: &str = "imacros";
+    let word = |rest: &str| -> String { rest.chars().take_while(char::is_ascii_alphanumeric).collect() };
+    // The compiler also knows the long name by its start.
+    let is_short = |(at, sign): (usize, &str)| {
+        let word = word(&text[at + sign.len()..]);
+        word.len() > 1 && NAME.starts_with(&word)
+    };
+    // `%<i*` takes away all flags that start so.
+    let takes_away = |(at, sign): (usize, &str)| {
+        let rest = &text[at + sign.len()..];
+        let word = word(rest);
+        rest[word.len()..].starts_with('*') && NAME.starts_with(&word)
+    };
+    // The compiler takes more flags from an `@file`. At the start of a line, it is the ending of a source's name.
+    let names_file = |(at, _): (usize, &str)| text[..at].ends_with([' ', '\t', ':', '}']);
+    text.contains(NAME)
+        || text.match_indices("--").any(is_short)
+        || text.match_indices("%<").chain(text.match_indices("%>")).any(takes_away)
+        || text.match_indices('@').any(names_file)
 }
 
 /// Refuses a flag that says where GCC's programs are, since those have to be known before anything else is.
@@ -823,5 +845,30 @@ held.cppm:6:40: note: something else
         let args = ["/a+b/collect2", "", "-m", "elf", "a \"b\\ $c\nd", "-fuse-ld=lld", "x.o"];
         assert_eq!(shown_command(said).unwrap(), args);
         assert_eq!(shown_command("Target: x\nCOLLECT_GCC_OPTIONS='-g'\n"), None);
+    }
+
+    #[test]
+    fn finds_what_a_specs_file_can_do_to_the_empty_file() {
+        for text in [
+            "*cpp:\n+ %{E:-imacros a.h}",
+            "--imacros=a.h",
+            "%{MD:--im a.h}",
+            "--imac\ta.h",
+            "%<imacros",
+            "%{E:%<imacros*}",
+            "%<i*",
+            "%<im* x",
+            "%<*",
+            "%>imac*",
+            "%{MD:@more.txt}",
+            "-DX @more.txt",
+        ] {
+            assert!(may_change_macros(text), "{text}");
+        }
+        for text in
+            ["--image-base=0", "--i", "%<i", "%<include*", "%{i*:-DI}", "%<m*", "@c:\ncc1 %i", "%@{I*&F*}", "%:x(--)"]
+        {
+            assert!(!may_change_macros(text), "{text}");
+        }
     }
 }

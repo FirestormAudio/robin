@@ -116,9 +116,10 @@ impl Runner<'_> {
                 let Unit { source, language, local_flags, .. } = wanted[i].unit;
                 let flags = wanted[i].context_flags.iter().chain(local_flags);
                 let args = self.arguments(&toolchain, &common, *language, source, flags)?;
-                let key = self.with_flag_files(&toolchain, scanner.key(&args, source)?, &args)?;
+                let flag_files = self.flag_files(&toolchain, &args)?;
+                let key = self.with_files(scanner.key(&args, source)?, &flag_files)?;
                 let run = || {
-                    let done = scanner.scan(key, &args, source)?;
+                    let done = scanner.scan(key, &args, source, &flag_files)?;
                     self.scans.fetch_add(1, Ordering::Relaxed);
                     Ok(done)
                 };

@@ -1689,26 +1689,71 @@ fn a_specs_file_that_lets_precompiled_headers_in_is_refused() {
         precompile(&s);
         refused(&s, "some.specs");
     }
-    // Such names alone do no harm.
-    let (s, _) = space("c", ", \"-specs=names.specs\"");
-    s.put("names.specs", "*cpp:\n+ -DHAVE_imacros=1 -Ilow/imacros -DV=2\n\n");
+    // One that only scans or only one of the sources sees, one that has it in another file, and one after the empty file.
+    for text in [
+        "*self_spec:\n+ %{E:%<imacros*}",
+        "*self_spec:\n+ %{E:%<i*}",
+        "*self_spec:\n+ %{E:%>im*}",
+        "*cpp:\n+ %{frandom-seed=v.c:-imacros low/h.h}",
+        "*cpp:\n+ %{MD:@more.txt}",
+        "*cc1:\n+ -imacros low/h.h",
+    ] {
+        println!("{text}");
+        let (s, _) = space("c", ", \"-specs=some.specs\", \"-save-temps=obj\"");
+        s.put("more.txt", "-imacros low/h.h\n");
+        s.put("robin.toml", &(s.read("robin.toml") + "\n[library.two]\nsources = [\"first.c\", \"v.c\"]\n"));
+        s.put("first.c", "int first;\n");
+        s.put("v.c", "int value = V;\n");
+        s.put("some.specs", &format!("{text}\n\n"));
+        precompile(&s);
+        refused(&s, "some.specs");
+        let said = stderr(&s.try_build(&["debug:two", "-j", "1"]));
+        assert!(said.contains("some.specs") && said.contains("precompiled header"), "{said}");
+    }
+    // Flags that only look like it do no harm.
+    let (s, _) = space("c", ", \"-specs=other.specs\"");
+    s.put("other.specs", "*cpp:\n+ -DV=2 %<i %<include* %{i*:-DI}\n\n*link:\n+ --image-base=0\n\n");
     s.build(&["debug:low"]);
 
-    // There it comes after the empty file, and so do the user's own flags.
-    let (s, _) = space("c", ", \"-specs=late.specs\"");
-    let (plain, _) = space("c", ", \"-imacros\", \"low/h.h\"");
-    s.put("late.specs", "*cc1:\n+ -imacros low/h.h\n\n");
+    // The user's own flag comes after the empty file.
+    let own = ", \"-imacros\", \"low/h.h\"";
+    let ((s, _), (clean, _)) = (space("c", own), space("c", own));
     precompile(&s);
     // GCC by itself does take the precompiled one.
-    let object = |name: &str| {
-        run(&s, &["-specs=late.specs", "-g", "-Og", "-x", "c", "-c", "low/u.c", "-o", name]);
-        fs::read(s.root.join(name)).unwrap()
+    let object = |s: &Space| {
+        run(s, &["-imacros", "low/h.h", "-g", "-Og", "-x", "c", "-c", "low/u.c", "-o", "u.o"]);
+        fs::read(s.root.join("u.o")).unwrap()
     };
-    let stale = object("stale.o");
-    fs::rename(s.root.join("low/h.h.gch"), s.root.join("low/away")).unwrap();
-    assert!(object("fresh.o") != stale);
-    fs::rename(s.root.join("low/away"), s.root.join("low/h.h.gch")).unwrap();
+    assert!(object(&s) != object(&clean));
     s.build(&["debug:low"]);
-    plain.build(&["debug:low"]);
-    same(&s.outputs(), &plain.outputs());
+    clean.build(&["debug:low"]);
+    same(&s.outputs(), &clean.outputs());
+}
+
+/// What is stored of a scan goes by the text that the file had before it.
+#[test]
+fn a_scan_with_a_specs_file_that_changes_meanwhile_is_not_kept() {
+    if !gcc() {
+        return;
+    }
+    let (s, tools) = checkout_with_tools();
+    s.edit("robin.toml", "flags = [\"-g\"]", "flags = [\"-g\", \"-specs=my.specs\"]");
+    s.put("one/robin.toml", "[library.one]\nsources = [\"one.cpp\"]\n");
+    s.put("one/one.cpp", "int one = 1;\n");
+    let specs = "*cc1plus:\n+ -DMORE=1\n\n";
+    s.put("my.specs", specs);
+    let driver = tools.join("bin").join(compiler());
+    let real = program(&compiler());
+    let with = |change: &str| {
+        // The same text each time, so that the toolchain stays the same.
+        s.put("change", change);
+        let text = "case \"$*\" in *-fdeps-file=*) . ./change;; esac\nexec";
+        script(&driver, &format!("{text} {} \"$@\"\n", real.display()));
+    };
+    with("printf '*cc1plus:\\n+ -DMORE=2\\n\\n' > my.specs\n");
+    let said = stderr(&s.try_build(&["debug:one"]));
+    assert!(said.contains("my.specs changed during the build"), "{said}");
+    s.put("my.specs", specs);
+    with("");
+    assert_eq!(s.build(&["debug:one"]).scans, 1);
 }

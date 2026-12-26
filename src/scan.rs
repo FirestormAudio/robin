@@ -85,8 +85,9 @@ impl Scanner<'_> {
         records.into_iter().find(holds).map(|r| r.scan)
     }
 
-    /// Scans `source` and stores the answer. Also returns the most memory it took.
-    pub fn scan(&self, key: Hash, args: &[String], source: &str) -> Result<(Scan, u64)> {
+    /// Scans `source` and stores the answer. Also returns the most memory it took. `key` has the contents of
+    /// `flag_files`, which `args` have the compiler read.
+    pub fn scan(&self, key: Hash, args: &[String], source: &str, flag_files: &[String]) -> Result<(Scan, u64)> {
         let folders = include_folders(args);
         let mut tries = 0;
         let mut before = None;
@@ -129,6 +130,9 @@ impl Scanner<'_> {
             }
             std::thread::sleep(Duration::from_millis(30));
         };
+        if let Some(path) = flag_files.iter().find(|path| !self.files.unchanged(path)) {
+            fail!("{path} changed during the build; build again");
+        }
         let mut records: Vec<Record> = self.cache.get(Kind::Scans, key).unwrap_or_default();
         records.insert(0, Record { scan: scan.clone(), asks, candidates });
         records.truncate(KEPT);
@@ -706,7 +710,7 @@ mod tests {
             let key = scanner.key(&args, source)?;
             match scanner.known(key, &args) {
                 Some(scan) => Ok((scan, false)),
-                None => Ok((scanner.scan(key, &args, source)?.0, true)),
+                None => Ok((scanner.scan(key, &args, source, &[])?.0, true)),
             }
         }
     }

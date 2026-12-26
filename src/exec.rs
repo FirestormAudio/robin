@@ -410,6 +410,10 @@ impl Runner<'_> {
             let key: Vec<String> = std::iter::once(&toolchain.name).chain(&args).cloned().collect();
             let mut checked = self.checked_compiles.lock().unwrap();
             if !checked.contains(&key) {
+                // The check goes by the text of these, which is not to change after it.
+                for path in self.flag_files(toolchain, &args)? {
+                    self.files.hash(&path)?;
+                }
                 let aside = format!("{}/{}", self.scratch, self.cache.scratch_name());
                 toolchain.check_compile(language, &args, source, &aside, &self.ws.root)?;
                 checked.insert(key);
