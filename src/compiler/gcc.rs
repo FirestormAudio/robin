@@ -143,8 +143,10 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
     for library in &loaded {
         id.push(hash(library)?);
     }
+    let mut reads_unnamed_files = false;
     for specs in read_specs(&about) {
         id.extend(["specs".to_string(), hash(&ws.root.join(specs))?]);
+        reads_unnamed_files = true;
     }
     let id = Hash::of(&id.iter().map(|part| part.as_bytes()).collect::<Vec<_>>());
 
@@ -154,7 +156,17 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
     base_flags.push("-fno-canonical-system-headers".into());
     base_flags.extend(chosen);
     let cxx = linked.unwrap_or(driver);
-    Ok(Toolchain { name: name.into(), compiler: Compiler::Gcc, id, scanner: cxx.clone(), cxx, ar, base_flags, env })
+    Ok(Toolchain {
+        name: name.into(),
+        compiler: Compiler::Gcc,
+        id,
+        scanner: cxx.clone(),
+        cxx,
+        ar,
+        base_flags,
+        reads_unnamed_files,
+        env,
+    })
 }
 
 /// The libraries that `programs` load, and those that these load in turn, as libbfd does libsframe.
@@ -221,6 +233,46 @@ pub fn specs_files(toolchain: &Toolchain, args: &[String], root: &Path, scratch:
         fail!("{} cannot read its specs files:\n{}", toolchain.cxx.display(), about.trim_end());
     }
     Ok(read_specs(&about).map(String::from).collect())
+}
+
+/// Only a specs file can get in the way of `NO_PRECOMPILED`: all other flags come after it.
+pub fn is_compile_in_doubt(toolchain: &Toolchain, language: Language, args: &[String]) -> bool {
+    !first_flags(language).is_empty() && (toolchain.reads_unnamed_files || names_specs(args))
+}
+
+/// Fails if a specs file has the compiler read something before the empty file of `NO_PRECOMPILED`, or keeps that from
+/// it. What the driver would run shows this, however the file does it.
+pub fn check_compile(toolchain: &Toolchain, args: &[String], source: &str, root: &Path, scratch: &Path) -> Result<()> {
+    let question = [ABOUT].into_iter().map(String::from).chain(args.iter().cloned());
+    let question = question.chain(["-c", source].map(String::from)).collect();
+    // From a file, it could pass some of them on in another, and not show them.
+    let done = run(&Cmd { long: Long::Direct, ..working_command(toolchain, question, scratch, root) }, scratch)?;
+    if !done.ok {
+        // Then the compile fails too, and says why.
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&done.stderr);
+    // The first command that gets the source is the one that preprocesses it.
+    let command = shown_commands(&said).find(|args| args.iter().any(|arg| arg == source));
+    let names_macros = |text: &str| text.contains("imacros");
+    let is_kept = command.is_some_and(|args| {
+        let at = args.windows(2).position(|pair| pair == NO_PRECOMPILED);
+        // The compiler takes more arguments from an `@file`.
+        at.is_some_and(|at| !args[..at].iter().any(|arg| names_macros(arg) || arg.starts_with('@')))
+    });
+    if is_kept {
+        return Ok(());
+    }
+    let all: Vec<&str> = read_specs(&said).collect();
+    let reads = |file: &&str| std::fs::read(root.join(file)).is_ok_and(|t| names_macros(&String::from_utf8_lossy(&t)));
+    let named: Vec<&str> = all.iter().copied().filter(reads).collect();
+    let files = if named.is_empty() { all } else { named }.join(", ");
+    fail!(
+        "toolchain `{}`: with the specs file {files}, GCC could take a precompiled header without a look at whether \
+         the header has changed since; take the `-imacros` out of the file, or what replaces GCC's own rules for the \
+         preprocessor, and put flags for it in `flags` in robin.toml",
+        toolchain.name
+    )
 }
 
 /// Refuses a flag that says where GCC's programs are, since those have to be known before anything else is.
@@ -518,11 +570,16 @@ fn find_linker(toolchain: &Toolchain, said: &str, root: &Path) -> Result<String>
     Ok(in_bin(&name))
 }
 
-/// The arguments of the last command that GCC shows with `-###`. Such a command follows a space at the start of a line,
-/// and has an argument in quotes if it is not plain.
+/// The arguments of the last command that GCC shows with `-###`.
 fn shown_command(said: &str) -> Option<Vec<String>> {
+    shown_commands(said).last()
+}
+
+/// The arguments of each such command. It follows a space at the start of a line, and has an argument in quotes if that
+/// is not plain.
+fn shown_commands(said: &str) -> impl Iterator<Item = Vec<String>> {
     let starts = said.match_indices("\n ").map(|(at, _)| &said[at + 1..]);
-    starts.map(shown_arguments).filter(|args| !args.is_empty()).last()
+    starts.map(shown_arguments).filter(|args| !args.is_empty())
 }
 
 /// The arguments up to the end of the line. In quotes, an argument can have more lines.

@@ -1614,3 +1614,70 @@ fn temporary_files_change_no_output() {
         assert_eq!((shared.list(), shared.scans), (vec![], 0));
     }
 }
+
+/// GCC would read that file before the empty one that keeps it from precompiled headers.
+#[test]
+fn a_specs_file_that_lets_precompiled_headers_in_is_refused() {
+    if !gcc() {
+        return;
+    }
+    let space = |ending: &str, flags: &str| {
+        let s = Space::small();
+        let (_, parts) = own_toolchain(&s);
+        s.edit("robin.toml", "flags = [\"-std=c++23\", \"-Wall\", \"-Werror\"]", "cxx_flags = [\"-std=c++23\"]");
+        s.edit("robin.toml", "flags = [\"-g\"]", &format!("flags = [\"-g\"{flags}]"));
+        s.put("low/robin.toml", "[library.low]\nsources = [\"u.*\"]\n");
+        let value = if ending == "S" { ".data\n.globl value\nvalue: .long V\n" } else { "int value = V;\n" };
+        s.put(&format!("low/u.{ending}"), value);
+        s.put("low/h.h", "#define V 2\n");
+        (s, parts)
+    };
+    let precompile = |s: &Space| {
+        s.put("low/h.h", "#define V 1\n");
+        let args = ["-g", "-x", "c-header", "low/h.h", "-o", "low/h.h.gch"];
+        assert!(Command::new(program(&compiler())).args(args).current_dir(&s.root).status().unwrap().success());
+        s.put("low/h.h", "#define V 2\n");
+    };
+    let refused = |s: &Space, file: &str| {
+        let said = stderr(&s.try_build(&["debug:low", "-v"]));
+        assert!(said.contains(file) && said.contains("precompiled header") && !said.contains(" -c "), "{said}");
+        assert!(said.contains("toolchain `host`") && said.contains("`flags`"), "{said}");
+    };
+    // GCC itself refuses `-Wp,` and `-Xpreprocessor` there.
+    let named = ", \"-specs=outer.specs\", \"-save-temps=obj\"";
+    for how in ["-imacros low/h.h", "-imacroslow/h.h", "--imacros low/h.h", "--imacros=low/h.h"] {
+        println!("{how}");
+        for ending in ["c", "S", "cpp"] {
+            let (s, _) = space(ending, named);
+            s.put("outer.specs", "%include <inner.specs>\n");
+            s.put("inner.specs", &format!("*cpp:\n+ {how}\n\n"));
+            if ending == "cpp" {
+                // C++ takes no precompiled header. GCC itself does not know every spelling there.
+                if how.starts_with("-imacros ") {
+                    s.build(&["debug:low"]);
+                }
+                continue;
+            }
+            refused(&s, "inner.specs");
+            precompile(&s);
+            refused(&s, "inner.specs");
+        }
+    }
+    // One that GCC finds by itself.
+    let (s, parts) = space("c", "");
+    fs::write(parts.join("specs"), "*cpp:\n+ -imacros low/h.h\n\n").unwrap();
+    refused(&s, "/specs");
+    // One that keeps the empty file from the compiler.
+    let (s, _) = space("c", ", \"-specs=few.specs\"");
+    s.put("few.specs", "*cpp_unique_options:\n-quiet %i\n\n");
+    refused(&s, "few.specs");
+
+    // There it comes after the empty file, and so do the user's own flags.
+    let (s, _) = space("c", ", \"-specs=late.specs\"");
+    let (plain, _) = space("c", ", \"-imacros\", \"low/h.h\"");
+    s.put("late.specs", "*cc1:\n+ -imacros low/h.h\n\n");
+    precompile(&s);
+    s.build(&["debug:low"]);
+    plain.build(&["debug:low"]);
+    same(&s.outputs(), &plain.outputs());
+}

@@ -98,6 +98,7 @@ pub fn open(what: &Opening) -> Result<Toolchain> {
         scanner: scan_deps,
         ar,
         base_flags,
+        reads_unnamed_files: false,
         env: Default::default(),
     })
 }

@@ -255,6 +255,23 @@ impl Toolchain {
         }
     }
 
+    /// Whether `args`, for a compile, have to pass `check_compile`, which takes a moment.
+    pub fn is_compile_in_doubt(&self, language: Language, args: &[String]) -> bool {
+        match self.compiler {
+            Compiler::Clang => false,
+            Compiler::Gcc => gcc::is_compile_in_doubt(self, language, args),
+        }
+    }
+
+    /// Fails if a compile of `source` with `args` could read files that it does not tell of. It is the same for every
+    /// source with these. `scratch` is a folder for unfinished files.
+    pub fn check_compile(&self, args: &[String], source: &str, root: &Path, scratch: &Path) -> Result<()> {
+        match self.compiler {
+            Compiler::Clang => Ok(()),
+            Compiler::Gcc => gcc::check_compile(self, args, source, root, scratch),
+        }
+    }
+
     /// `args` without those that name such files.
     pub fn without_hidden_files(&self, args: &[String]) -> Vec<String> {
         match self.compiler {

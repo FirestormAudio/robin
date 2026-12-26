@@ -46,7 +46,7 @@ Tried with GCC 16.2.1 on x86-64, and read in `gcc/cp/module.cc` of the branch `r
 | With `PWD=/proc/self/cwd` and `-ffile-prefix-map=/proc/self/cwd=.`, objects with `-g` do not name the checkout | No real path in the arguments |
 | `-no-canonical-prefixes` through Robin's link gives header paths through the link, but GCC resolves the path of a system header if that makes it shorter | `-fno-canonical-system-headers` too |
 | Without a map, GCC takes a header for a module if its own folder `gcm.cache`, in the folder it runs in, has one made of it, and then does not list what the header reads | Every compile gets a map, an empty one too. A scan cannot have one, as GCC then wants every import in it, so a scan that took a header for a module is an error |
-| In C sources, GCC takes a precompiled header `x.h.gch` for `x.h` without a look at whether that has changed, and lists neither as read | C sources and assembly get `-imacros /dev/null` as their first flags: after any other file, GCC takes no precompiled header |
+| In C sources, GCC takes a precompiled header `x.h.gch` for `x.h` without a look at whether that has changed, and lists neither as read | C sources and assembly get `-imacros /dev/null` as their first flags: after any other file, GCC takes no precompiled header. A specs file that puts an `-imacros` before them, or drops them, is refused, as `-###` shows |
 | `-###` says which specs files GCC reads, where it looks for programs and what it would run, and starts nothing | Robin asks that, and does not work it out itself |
 | `g++` is only a driver; `cc1plus` compiles | The identity covers the programs it starts |
 | BMIs are checked against major and minor versions only | Robin's identity has to tell builds apart |

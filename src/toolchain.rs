@@ -22,6 +22,8 @@ pub struct Toolchain {
     pub ar: PathBuf,
     /// Given to every compile.
     pub base_flags: Vec<String>,
+    /// Whether the compiler reads files, other than headers and libraries, that no flag names.
+    pub reads_unnamed_files: bool,
     /// What its programs get in their environment.
     pub env: BTreeMap<String, String>,
 }
