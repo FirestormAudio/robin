@@ -721,17 +721,28 @@ pub fn read_link_list(list: &[u8]) -> Vec<String> {
 
 /// Without a map of modules: no editor reads GCC's BMIs, and those that build modules find them by their sources. They
 /// do that with Clang, so the flags are such that it can.
-pub fn database_entry(toolchain: &Toolchain, what: &Compile, output: &str) -> Vec<String> {
-    let mut args = vec![toolchain.cxx.display().to_string()];
+/// Those of `args` that editors can use.
+pub fn database_arguments(args: &[String]) -> Vec<String> {
     // To Clang, the first asks for modules made of headers, which fails for the C library's. It needs none for others.
     // It does not know the second, for which clang-tidy fails.
     let left_out = ["-fmodules", "-fno-canonical-system-headers"];
-    let given = what.args.strip_prefix(&NO_PRECOMPILED.map(String::from)).unwrap_or(what.args);
-    args.extend(given.iter().filter(|arg| !left_out.contains(&arg.as_str())).cloned());
-    if what.provides.is_some_and(|module| module == "std" || module.starts_with("std.")) {
-        // With `-Werror`, clangd would give up on the module. GCC does not mind a `-Wno-` that it does not know.
-        args.extend(Compiler::Clang.std_flags().iter().map(|flag| flag.to_string()));
+    let given = args.strip_prefix(&NO_PRECOMPILED.map(String::from)).unwrap_or(args);
+    given.iter().filter(|arg| !left_out.contains(&arg.as_str())).cloned().collect()
+}
+
+/// What editors need besides, for a source that `provides` a module.
+pub fn database_flags(provides: Option<&str>) -> Vec<String> {
+    if !provides.is_some_and(|module| module == "std" || module.starts_with("std.")) {
+        return vec![];
     }
+    // With `-Werror`, clangd would give up on the module. GCC does not mind a `-Wno-` that it does not know.
+    Compiler::Clang.std_flags().iter().map(|flag| flag.to_string()).collect()
+}
+
+pub fn database_entry(toolchain: &Toolchain, what: &Compile, output: &str) -> Vec<String> {
+    let mut args = vec![toolchain.cxx.display().to_string()];
+    args.extend(database_arguments(what.args));
+    args.extend(database_flags(what.provides));
     args.extend(["-c", what.source, "-o", output].map(String::from));
     args
 }

@@ -40,6 +40,8 @@ pub struct Node {
     pub language: Language,
     /// Everything but the toolchain's own flags, the BMIs and the outputs.
     pub flags: Vec<String>,
+    /// How many of `flags` are the context's; the rest are the source's own.
+    pub context_len: usize,
     pub context: Hash,
     pub scan: Option<Scan>,
     /// Nodes whose outputs this one uses. They all come earlier.
@@ -98,7 +100,8 @@ pub fn plan(
         Planner { toolchain, resolved, importer, providers: HashMap::new(), jobs: Vec::new(), index: HashMap::new() };
     for (name, unit) in &std.modules {
         // Programs link its objects, whose BMIs then serve importers with the same flags.
-        let own = (!programs.is_empty()).then(|| context(toolchain, &context_flags(&unit.context_flags)));
+        let own = (resolved.std_is_linked || !programs.is_empty())
+            .then(|| context(toolchain, &context_flags(&unit.context_flags)));
         planner.providers.insert(name.clone(), Provider { unit, own });
     }
     // Whoever imports the module of a variant gets the original's interface, built with their own flags.
@@ -331,6 +334,7 @@ impl<'a> Planner<'a> {
             library: name.into(),
             language: Language::Cxx,
             flags: vec![],
+            context_len: 0,
             context: context(self.toolchain, &[]),
             scan: None,
             deps,
@@ -360,6 +364,7 @@ impl<'a> Planner<'a> {
                 language: job.unit.language,
                 library: job.unit.library.clone(),
                 flags: job.flags,
+                context_len: job.context_len,
                 context: job.context,
                 broken: job.broken || job.scan.as_ref().is_some_and(|scan| scan.failed.is_some()),
                 scan: job.scan,
@@ -481,6 +486,7 @@ mod tests {
             std: None,
             platform_flags: vec![],
             std_flags: vec![],
+            std_is_linked: false,
             link_flags: vec![],
             tests: BTreeMap::new(),
         };

@@ -397,6 +397,22 @@ impl Toolchain {
         }
     }
 
+    /// Those of a compile's `args` that are in the commands of a compilation database.
+    pub fn database_arguments(&self, args: &[String]) -> Vec<String> {
+        match self.compiler {
+            Compiler::Clang => args.to_vec(),
+            Compiler::Gcc => gcc::database_arguments(args),
+        }
+    }
+
+    /// The flags that such a command has besides, for a source that `provides` a module.
+    pub fn database_flags(&self, provides: Option<&str>) -> Vec<String> {
+        match self.compiler {
+            Compiler::Clang => vec![],
+            Compiler::Gcc => gcc::database_flags(provides),
+        }
+    }
+
     /// The command that a compilation database has for a source, with the compiler first.
     pub fn database_entry(&self, what: &Compile, output: &str) -> Vec<String> {
         match self.compiler {
