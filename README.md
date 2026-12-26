@@ -99,8 +99,8 @@ robin build debug
 ```
 
 The library is written to `.robin/out/debug/libgreet.a`. Robin keeps all its files for a workspace in `.robin`,
-which Git ignores. It removes those that no build has used for two weeks, and the outputs of targets that no longer
-exist.
+which Git ignores. It removes those that no build has used for two weeks, the outputs of targets that no longer
+exist, and, after an hour, the archives that no [link list](docs/link-lists.md) names any more.
 
 Robin starts nothing new after a failure. With `--keep-going`, or `-k`, it does all the work that does not depend on
 what failed, and then shows every error.

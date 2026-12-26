@@ -1,5 +1,5 @@
 //! Runs a build: commands, scans, compiles and archives, each only if the cache has no answer.
-use crate::budget::{Budget, Claims, Limits};
+use crate::budget::{Budget, Claim, Claims, Limits};
 use crate::cache::{Cache, Kind};
 use crate::compiler::{AboutLink, Link, Linker};
 use crate::files::{self, Files, Hash};
@@ -81,6 +81,7 @@ pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Resul
         let is_wanted = |build: &str, path: &str, owner: &str| !ws.whole || tidy::is_wanted(ws, build, path, owner);
         tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), is_wanted);
         tidy::sweep(&ws.root, &cache);
+        tidy::unlisted(&ws.root, &cache);
         if ws.whole {
             tidy::compile_commands(ws);
         }

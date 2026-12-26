@@ -51,6 +51,7 @@ impl Runner<'_> {
             if let Some(blob) = input.archive {
                 let library = &from.library;
                 let path = kept(blob, &plan.resolved.library(library).output);
+                let Some(_claim) = self.keep(blob)? else { return Ok(Turn::Claimed) };
                 match from.action {
                     // Those are not in the cache.
                     Action::Cargo => self.copy_local(&layout::link_input(blob, "a"), blob, &path)?,
@@ -67,6 +68,7 @@ impl Runner<'_> {
             } else {
                 let blob = input.object.expect("a link's inputs are objects and archives");
                 let path = kept(blob, &format!("{}.o", files::name(&from.subject)));
+                let Some(_claim) = self.keep(blob)? else { return Ok(Turn::Claimed) };
                 self.place(blob, &path)?;
                 objects.push(Named { path, hash: blob.to_string() });
             }
@@ -121,6 +123,16 @@ impl Runner<'_> {
         }
         self.journal.is(&id, key);
         Ok(Turn::Done(Made::default()))
+    }
+
+    /// Keeps others from removing the folder of `blob` as one that no list names. None if somebody is at it.
+    fn keep(&self, blob: Hash) -> Result<Option<Claim>> {
+        let folder = self.ws.root.join(layout::by_contents(layout::LINK, blob));
+        let claim = self.claims.try_claim(tidy::listed_claim(&folder))?;
+        if claim.is_some() {
+            tidy::will_list(&folder);
+        }
+        Ok(claim)
     }
 
     /// The files that `link_flags` name, without those that only the flags for compiles name.
