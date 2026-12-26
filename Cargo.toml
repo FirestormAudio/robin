@@ -12,6 +12,7 @@ blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 flate2 = "1.1.11"
+foldhash = "0.2"
 globset = "0.4"
 lzma-rust2 = { version = "0.27.0", default-features = false, features = ["xz", "std"] }
 serde = { version = "1", features = ["derive"] }
