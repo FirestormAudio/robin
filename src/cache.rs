@@ -46,8 +46,10 @@ pub enum Kind {
 pub struct Cache {
     /// The folder for this version of the layout.
     pub dir: PathBuf,
-    /// Names this use of the cache, and starts the names of its scratch files.
+    /// Names this use of the cache, and starts the names of its scratch files. It ends with `name`.
     id: String,
+    /// What no other cache is called, so that scratch files show which one their run used.
+    name: String,
     /// Locked for as long as this lasts, so that others can tell whether we are alive.
     lease: File,
     next: AtomicU64,
@@ -67,6 +69,8 @@ impl Cache {
         let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
         // Never used twice, even if the system gives out our process number again.
         let id = format!("{}-{since:x}-{}", std::process::id(), OPENED.fetch_add(1, Ordering::Relaxed));
+        let name = name(&dir, &id);
+        let id = format!("{id}-{name}");
         let path = dir.join("leases").join(&id);
         let lease = loop {
             let lease = File::create(&path).and_then(|file| file.lock().map(|()| file));
@@ -76,7 +80,7 @@ impl Cache {
                 break lease;
             }
         };
-        Ok(Cache { dir, id, lease, next: AtomicU64::new(0), stored: AtomicU64::new(0) })
+        Ok(Cache { dir, id, name, lease, next: AtomicU64::new(0), stored: AtomicU64::new(0) })
     }
 
     pub fn lease(&self) -> &str {
@@ -164,6 +168,9 @@ impl Cache {
 
     /// Removes what dead processes left here and in `scratch`, a folder of files and folders with scratch names. That
     /// may also hold those of processes with another cache, of which we cannot tell; they get a day.
+    ///
+    /// Something can be left without its lease: a dead process's compilers may go on for a moment, and
+    /// clang-scan-deps even makes the folder of its output again. The name still says that it was ours.
     pub fn sweep(&self, scratch: &Path) {
         const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
         let own = self.dir.join("tmp");
@@ -178,7 +185,8 @@ impl Cache {
             let path = entry.path();
             let modified = entry.metadata().and_then(|meta| meta.modified());
             let is_old = modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > DAY));
-            if !path.starts_with(&own) && !leases.join(owner).exists() && !is_old {
+            let is_ours = path.starts_with(&own) || owner.rsplit('-').next() == Some(&self.name);
+            if !is_ours && !leases.join(owner).exists() && !is_old {
                 continue;
             }
             let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
@@ -244,6 +252,22 @@ impl Cache {
             Error(format!("cannot write to the cache at {}: {e}", path.display()))
         })
     }
+}
+
+/// What the cache in `dir` is called. If it has no name yet, it gets one made from `id`, which is never used twice.
+fn name(dir: &Path, id: &str) -> String {
+    let path = dir.join("name");
+    let known =
+        || std::fs::read_to_string(&path).ok().filter(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+    if let Some(name) = known() {
+        return name;
+    }
+    let name = Hash::of_bytes(id.as_bytes()).to_string()[..16].to_string();
+    let aside = dir.join("tmp").join(format!("{id}-name"));
+    // Another process may do the same just now, or sweep our file away. With a lost name, all is well but for our
+    // leftovers, which may get a day.
+    let _ = std::fs::write(&aside, &name).and_then(|()| replace(&aside, &path));
+    known().unwrap_or(name)
 }
 
 /// When the process with this lease opened the cache.
