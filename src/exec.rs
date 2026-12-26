@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 mod archive;
+mod build_database;
 mod cargo;
 mod commands;
 pub mod compdb;

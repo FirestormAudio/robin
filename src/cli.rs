@@ -88,6 +88,10 @@ struct CompdbArgs {
     /// The file to write [default: compile_commands.json in the workspace]
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
+    /// Also write build_database.json in the workspace, which says what each target is made of
+    // Hidden until an editor can read the file. Then it is to be written always.
+    #[arg(long, hide = true)]
+    build_database: bool,
     #[command(flatten)]
     common: CommonArgs,
 }
@@ -333,11 +337,14 @@ fn compdb(args: &CompdbArgs) -> Outcome<bool> {
     let options = options(&args.common, true).map_err(mistake)?;
     let output = args.output.clone().unwrap_or(ws.root.join("compile_commands.json"));
     let request = Request { resolved, targets };
-    let (count, report) = compdb::write(&ws, &request, &files, &output, &options).map_err(failure)?;
+    let database = args.build_database.then(|| ws.root.join("build_database.json"));
+    let (count, report) =
+        compdb::write(&ws, &request, &files, &output, database.as_deref(), &options).map_err(failure)?;
     report.failures.iter().for_each(|failure| eprintln!("{failure}\n"));
     write_report(&args.common, &report).map_err(failure)?;
     let seconds = report.ms as f64 / 1000.0;
-    eprint!("wrote {count} commands to {} in {seconds:.2} s", output.display());
+    let also = database.map(|path| format!(" and the build database to {}", path.display())).unwrap_or_default();
+    eprint!("wrote {count} commands to {}{also} in {seconds:.2} s", output.display());
     match report.failures.len() {
         0 => eprintln!(),
         errors => eprintln!(", with {}", counted(errors, "error")),

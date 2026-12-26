@@ -1,5 +1,7 @@
-//! Writes a compilation database: the command that compiles each source, for editors and other tools.
+//! Writes a compilation database: the command that compiles each source, for editors and other tools. Writes a build
+//! database too, if asked to.
 use super::archive::member;
+use super::build_database::{self, Sets, TranslationUnit, provides};
 use super::*;
 use crate::compiler::Compile;
 use serde_json::Value;
@@ -24,25 +26,32 @@ struct Listed {
 /// Writes the commands for the sources of `request`'s targets to `output`, or replaces only those of `files`. A module
 /// that others import with other flags has a command for each. The modules that the commands name are built. If they
 /// name none, since editors make them, the modules of the standard library that the sources need have commands too.
+/// If `database` is a path, a build database goes there, for the same sources and the modules they need.
 /// Returns how many commands it wrote, and lists what went wrong.
 pub fn write(
     ws: &Workspace,
     request: &Request,
     files: &[String],
     output: &Path,
+    database: Option<&Path>,
     options: &Options,
 ) -> Result<(usize, Report)> {
     let root = std::path::absolute(&ws.root).map_err(|e| Error(format!("{}: {e}", ws.root.display())))?;
     let named: Vec<PathBuf> = files.iter().map(|file| real(&root.join(file))).collect();
     let others = || if files.is_empty() { Ok(vec![]) } else { others(output, &named) };
-    // Before any work, since this may fail.
+    let old_sets = || match database {
+        Some(path) if !files.is_empty() => build_database::read(path),
+        _ => Ok(vec![]),
+    };
+    // Before any work, since these may fail.
     others()?;
+    old_sets()?;
 
     let mut request = Request { resolved: request.resolved.clone(), targets: request.targets.clone() };
     query::singly(&mut request.resolved);
     let cache = Cache::open(&options.cache)?;
-    let commands = |runner: &Runner| runner.commands(&request, files, &root);
-    let ((entries, failures), mut report, _) = session(ws, options, &cache, true, commands)?;
+    let commands = |runner: &Runner| runner.commands(&request, files, &root, database.is_some());
+    let ((entries, sets, failures), mut report, _) = session(ws, options, &cache, true, commands)?;
     report.failures = failures;
     let count = entries.len();
     // Others may do this for other files at the same time, and each has to keep what the last one wrote.
@@ -50,23 +59,33 @@ pub fn write(
     let lock = std::fs::File::options().write(true).create(true).truncate(false).open(root.join(layout::COMPDB_LOCK));
     let lock = lock.map_err(failed)?;
     lock.lock().map_err(failed)?;
-    let mut all = others()?;
-    for Listed { entry, is_std, is_own } in entries {
-        let entry = serde_json::to_value(entry).map_err(|e| Error(e.to_string()))?;
-        let mut at = all.len();
-        if is_std {
-            // Those with other flags stay, as other sources need them. The module's own goes before them.
-            all.retain(|old| old["output"] != entry["output"]);
-            let first = all.iter().position(|old| is_own && old["file"] == entry["file"]);
-            at = first.unwrap_or(all.len());
+    let write = |path: &Path, text: &[u8]| {
+        // Beside it, since it may be on another disk than the workspace.
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(format!(".{}", cache.scratch_name()));
+        files::write_whole(path, text, Path::new(&aside))
+    };
+    let commands = || {
+        let mut all = others()?;
+        for Listed { entry, is_std, is_own } in entries {
+            let entry = serde_json::to_value(entry).map_err(|e| Error(e.to_string()))?;
+            let mut at = all.len();
+            if is_std {
+                // Those with other flags stay, as other sources need them. The module's own goes before them.
+                all.retain(|old| old["output"] != entry["output"]);
+                let first = all.iter().position(|old| is_own && old["file"] == entry["file"]);
+                at = first.unwrap_or(all.len());
+            }
+            all.insert(at, entry);
         }
-        all.insert(at, entry);
-    }
-    let text = serde_json::to_vec_pretty(&all).map_err(|e| Error(e.to_string()))?;
-    // Beside it, since it may be on another disk than the workspace.
-    let mut aside = output.as_os_str().to_owned();
-    aside.push(format!(".{}", cache.scratch_name()));
-    let written = files::write_whole(output, &text, Path::new(&aside));
+        write(output, &serde_json::to_vec_pretty(&all).map_err(|e| Error(e.to_string()))?)
+    };
+    let is_named = |source: &str| named.contains(&real(Path::new(source)));
+    // Both at once, since each takes a while for a large workspace.
+    let written = std::thread::scope(|scope| {
+        let sets = database.map(|path| scope.spawn(|| write(path, &sets.merged(old_sets()?, is_named)?)));
+        commands().and(sets.map_or(Ok(()), |done| done.join().expect("it does not panic")))
+    });
     // By hand, since a process forked at this moment would hold a copy of the lock a little longer.
     let _ = lock.unlock();
     written?;
@@ -105,7 +124,14 @@ pub fn source(root: &Path, file: &str) -> Result<String> {
 }
 
 impl Runner<'_> {
-    fn commands(&self, request: &Request, files: &[String], root: &Path) -> Result<(Vec<Listed>, Vec<String>)> {
+    /// The entries for a compilation database, the sets for a build database if `with_sets`, and what went wrong.
+    fn commands(
+        &self,
+        request: &Request,
+        files: &[String],
+        root: &Path,
+        with_sets: bool,
+    ) -> Result<(Vec<Listed>, Sets, Vec<String>)> {
         self.forget_problems();
         let plan = self.plan(request)?;
         let nodes = &plan.nodes;
@@ -137,6 +163,17 @@ impl Runner<'_> {
         if !reads_bmis {
             listed.extend((0..nodes.len()).filter(|i| needed[*i] && is_std(&nodes[*i])));
         }
+        let entry_count = listed.len();
+        if with_sets {
+            // It has all that the sources need, so that each import is of something in it, and says where the BMI of
+            // each module is, also of one that nothing imports.
+            let known = |i: &usize| !nodes[*i].flags.iter().chain([&nodes[*i].subject]).any(is_unknown);
+            let is_listed: HashSet<usize> = listed.iter().copied().collect();
+            listed.extend((0..nodes.len()).filter(|i| needed[*i] && !is_listed.contains(i)).filter(known));
+            for i in &listed {
+                needed[*i] |= provides(&plan.resolved, &nodes[*i]).is_some();
+            }
+        }
         for i in 0..nodes.len() {
             needed[i] &= reads_bmis && !nodes[i].broken && nodes[i].deps.iter().all(|dep| needed[*dep]);
         }
@@ -165,17 +202,19 @@ impl Runner<'_> {
         let std_flags = flags::context_flags(&plan.resolved.std_flags);
         let std_context = graph::context(plan.toolchain.id, &std_flags);
         let mut placed: HashSet<Hash> = HashSet::new();
+        let mut folders: HashSet<String> = HashSet::new();
         let mut entries = Vec::new();
-        for i in listed {
+        let mut sets = if with_sets { Sets::new(&plan) } else { Sets::default() };
+        for (at, i) in listed.into_iter().enumerate() {
             let node = &nodes[i];
             let is_std = is_std(node);
             let is_own = node.action != Action::Bmi || is_std && node.context == std_context;
-            let flags: Vec<&String> = match is_own && node.action == Action::Bmi {
-                true => plan.resolved.std_flags.iter().chain(&node.flags[std_flags.len()..]).collect(),
-                false => node.flags.iter().collect(),
-            };
-            let args =
-                self.arguments(&plan.toolchain, &plan.common, node.language, &node.subject, flags.into_iter())?;
+            let (mut context, local) = node.flags.split_at(node.context_len);
+            if is_own && node.action == Action::Bmi {
+                context = &plan.resolved.std_flags;
+            }
+            let flags = context.iter().chain(local);
+            let args = self.arguments(&plan.toolchain, &plan.common, node.language, &node.subject, flags)?;
             let modules: BTreeMap<String, Hash> = inputs(i).into_iter().flat_map(|made| made.modules).collect();
             for bmi in modules.values() {
                 if placed.insert(*bmi) {
@@ -188,8 +227,11 @@ impl Runner<'_> {
                 false => format!("{folder}/{}.{:.8}.o", member(&node.subject), node.context.to_string()),
             };
             // Whoever runs the command as it is needs the folder.
-            std::fs::create_dir_all(self.ws.root.join(&folder))
-                .map_err(|e| Error(format!("cannot create {folder}: {e}")))?;
+            if !folders.contains(&folder) {
+                std::fs::create_dir_all(self.ws.root.join(&folder))
+                    .map_err(|e| Error(format!("cannot create {folder}: {e}")))?;
+                folders.insert(folder);
+            }
             let what = Compile {
                 args: &args,
                 source: &node.subject,
@@ -199,14 +241,37 @@ impl Runner<'_> {
                 modules: &modules,
             };
             let arguments = plan.toolchain.database_entry(&what, &output);
-            let entry = Entry {
-                directory: root.display().to_string(),
-                file: root.join(&node.subject).display().to_string(),
-                arguments,
-                output,
-            };
-            entries.push(Listed { entry, is_std, is_own });
+            let directory = root.display().to_string();
+            let file = root.join(&node.subject).display().to_string();
+            if with_sets {
+                let compiler = plan.toolchain.compiler;
+                let bmi =
+                    |module: &str| match made[i].lock().unwrap().as_ref().and_then(|made| made.modules.get(module)) {
+                        Some(bmi) => self.place(*bmi, &compiler.bmi(*bmi)).map(|()| compiler.bmi(*bmi)),
+                        // There is none. This is where one could be.
+                        None => Ok(format!("{}{}", output.strip_suffix('o').unwrap_or(&output), compiler.bmi_ending())),
+                    };
+                let provides = provides(&plan.resolved, node).map(|module| Ok((module.to_string(), bmi(module)?)));
+                sets.add(
+                    &plan,
+                    node,
+                    TranslationUnit {
+                        source: file.clone(),
+                        language: build_database::language(node.language).into(),
+                        arguments: arguments.clone(),
+                        local_arguments: [&flags::split(context).1, local].concat(),
+                        work_directory: directory.clone(),
+                        object: output.clone(),
+                        private: build_database::is_private(&plan.resolved, node),
+                        provides: provides.into_iter().collect::<Result<_>>()?,
+                        requires: node.scan.as_ref().map(|scan| scan.requires.clone()).unwrap_or_default(),
+                    },
+                );
+            }
+            if at < entry_count {
+                entries.push(Listed { entry: Entry { directory, file, arguments, output }, is_std, is_own });
+            }
         }
-        Ok((entries, self.all_problems(failures)))
+        Ok((entries, sets, self.all_problems(failures)))
     }
 }

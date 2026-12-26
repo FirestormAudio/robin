@@ -40,6 +40,8 @@ pub struct Node {
     pub language: Language,
     /// Everything but the toolchain's own flags, the BMIs and the outputs.
     pub flags: Vec<String>,
+    /// How many of `flags` are the context's; the rest are the source's own.
+    pub context_len: usize,
     pub context: Hash,
     pub scan: Option<Scan>,
     /// Nodes whose outputs this one uses. They all come earlier.
@@ -331,6 +333,7 @@ impl<'a> Planner<'a> {
             library: name.into(),
             language: Language::Cxx,
             flags: vec![],
+            context_len: 0,
             context: context(self.toolchain, &[]),
             scan: None,
             deps,
@@ -360,6 +363,7 @@ impl<'a> Planner<'a> {
                 language: job.unit.language,
                 library: job.unit.library.clone(),
                 flags: job.flags,
+                context_len: job.context_len,
                 context: job.context,
                 broken: job.broken || job.scan.as_ref().is_some_and(|scan| scan.failed.is_some()),
                 scan: job.scan,

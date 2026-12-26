@@ -29,15 +29,19 @@ fn ignorable(flag: &str) -> bool {
 
 /// The flags of `flags` that a BMI must share with its importer. Leaves out those known not to matter.
 pub fn context_flags(flags: &[String]) -> Vec<String> {
-    let mut kept = Vec::new();
+    split(flags).0
+}
+
+/// Those flags, and the ones known not to matter.
+pub fn split(flags: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut kept, mut left_out) = (Vec::new(), Vec::new());
     let mut value = false;
     for flag in flags {
-        if value || !ignorable(flag) {
-            kept.push(flag.clone());
-        }
+        let to = if value || !ignorable(flag) { &mut kept } else { &mut left_out };
+        to.push(flag.clone());
         value = !value && TAKES_VALUE.contains(&flag.as_str());
     }
-    kept
+    (kept, left_out)
 }
 
 /// Whether `flag` includes a file before the source, which it names itself or in the next argument.

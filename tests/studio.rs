@@ -3,6 +3,8 @@
 //! fetched library, built with and without sanitizers. Robin links nothing on Windows.
 #![cfg(unix)]
 mod common;
+#[path = "common/database.rs"]
+mod database;
 use common::{Space, stderr};
 use std::process::Command;
 
@@ -264,6 +266,20 @@ fn everything_works_together() {
     let (_, failed, said) = test(&s, "checked");
     assert_eq!(failed, ["loud"]);
     assert!(said.contains("engine/gain.cpp:3:") && said.contains("signed integer overflow"), "{said}");
+}
+
+#[test]
+fn its_build_database_says_enough_to_compile_it() {
+    let Some(s) = space() else { return };
+    let all = database::Database::of(&s, &["debug"]);
+    // The variant has other flags, but its modules are the original's.
+    let loud = all.set("engine_loud");
+    assert_eq!(loud["family-name"], "engine");
+    let units = loud["translation-units"].as_array().unwrap();
+    assert!(units.iter().all(|unit| unit["provides"].as_object().unwrap().is_empty()), "{loud:#}");
+    if !common::only_clang("Robin builds no modules for editors then") {
+        all.compile_all();
+    }
 }
 
 /// A file, what it has and what it gets instead, the actions that need it, and the tests that fail.
