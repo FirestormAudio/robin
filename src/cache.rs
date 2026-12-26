@@ -69,17 +69,9 @@ impl Cache {
         let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
         // Never used twice, even if the system gives out our process number again.
         let id = format!("{}-{since:x}-{}", std::process::id(), OPENED.fetch_add(1, Ordering::Relaxed));
-        let name = name(&dir, &id);
+        let name = name(&dir, &id)?;
         let id = format!("{id}-{name}");
-        let path = dir.join("leases").join(&id);
-        let lease = loop {
-            let lease = File::create(&path).and_then(|file| file.lock().map(|()| file));
-            let lease = lease.map_err(|e| Error(format!("cannot lock {}: {e}", path.display())))?;
-            // Another process may have taken it for a dead one's and removed it before we had the lock.
-            if path.exists() {
-                break lease;
-            }
-        };
+        let lease = take_lease(&dir, &id)?;
         Ok(Cache { dir, id, name, lease, next: AtomicU64::new(0), stored: AtomicU64::new(0) })
     }
 
@@ -254,20 +246,38 @@ impl Cache {
     }
 }
 
+/// A locked file that shows others that `id` runs.
+fn take_lease(dir: &Path, id: &str) -> Result<File> {
+    let path = dir.join("leases").join(id);
+    loop {
+        let lease = File::create(&path).and_then(|file| file.lock().map(|()| file));
+        let lease = lease.map_err(|e| Error(format!("cannot lock {}: {e}", path.display())))?;
+        // Another process may have taken it for a dead one's and removed it before we had the lock.
+        if path.exists() {
+            return Ok(lease);
+        }
+    }
+}
+
 /// What the cache in `dir` is called. If it has no name yet, it gets one made from `id`, which is never used twice.
-fn name(dir: &Path, id: &str) -> String {
+fn name(dir: &Path, id: &str) -> Result<String> {
     let path = dir.join("name");
     let known =
         || std::fs::read_to_string(&path).ok().filter(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()));
     if let Some(name) = known() {
-        return name;
+        return Ok(name);
     }
     let name = Hash::of_bytes(id.as_bytes()).to_string()[..16].to_string();
+    // Without it, others may sweep our file away. Windows even removes a file that got another name since it was asked
+    // to, and that would be the cache's name.
+    let lease = take_lease(dir, id)?;
     let aside = dir.join("tmp").join(format!("{id}-name"));
-    // Another process may do the same just now, or sweep our file away. With a lost name, all is well but for our
-    // leftovers, which may get a day.
+    // Another process may do the same just now. With a lost name, all is well but for our leftovers, which may get a
+    // day.
     let _ = std::fs::write(&aside, &name).and_then(|()| replace(&aside, &path));
-    known().unwrap_or(name)
+    let _ = std::fs::remove_file(dir.join("leases").join(id));
+    drop(lease);
+    Ok(known().unwrap_or(name))
 }
 
 /// When the process with this lease opened the cache.
@@ -311,6 +321,29 @@ mod tests {
     /// The one stored file that holds `text`.
     fn stored(cache: &Cache, text: &str) -> PathBuf {
         files_under(&cache.dir).into_iter().find(|p| fs::read_to_string(p).is_ok_and(|t| t.contains(text))).unwrap()
+    }
+
+    #[test]
+    fn a_name_in_the_making_is_left_alone() {
+        let f = fixture();
+        let dir = f.dir.path().join("cache/v1");
+        let aside = dir.join("tmp/1-2-3-name");
+        let lease = take_lease(&dir, "1-2-3").unwrap();
+        fs::write(&aside, "").unwrap();
+        f.cache.sweep(f.dir.path().join("none").as_path());
+        assert!(aside.exists());
+        drop(lease);
+        f.cache.sweep(f.dir.path().join("none").as_path());
+        assert!(!aside.exists());
+    }
+
+    #[test]
+    fn naming_a_cache_leaves_nothing_else() {
+        let f = fixture();
+        let dir = f.dir.path().join("cache/v1");
+        assert!(dir.join("name").is_file());
+        assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(dir.join("leases")).unwrap().count(), 1);
     }
 
     #[test]
