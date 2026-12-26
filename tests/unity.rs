@@ -98,12 +98,18 @@ fn with_gcc_sources_that_import_stay_out() {
 fn many_with_a_module() -> Space {
     let s = many();
     s.edit("many/robin.toml", "sources = [", "sources = [\"held.cppm\", ");
+    // Only GCC needs a standard header here, and Windows has none for the tests.
+    let numbers = match common::gcc() {
+        true => "#include <vector>\nusing Numbers = std::vector<int>;\n",
+        false => "struct Numbers {\n\tint one;\n\tint front() const { return one; }\n};\n",
+    };
+    s.put("many/numbers.h", &format!("#pragma once\n{numbers}"));
     s.put(
         "many/held.cppm",
-        "module;\n#include <vector>\nexport module held;\nexport extern \"C++\" struct Held { int one; };\n\
-         export inline std::vector<int> held() { return {1}; }\n",
+        "module;\n#include \"numbers.h\"\nexport module held;\nexport extern \"C++\" struct Held { int one; };\n\
+         export inline Numbers held() { return {1}; }\n",
     );
-    s.put("many/d.cpp", "#include <vector>\nint d() { return std::vector<int>{1}.front(); }\n");
+    s.put("many/d.cpp", "#include \"numbers.h\"\nint d() { return Numbers{1}.front(); }\n");
     s
 }
 
