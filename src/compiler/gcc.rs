@@ -268,8 +268,8 @@ pub fn check_compile(toolchain: &Toolchain, args: &[String], source: &str, root:
     let named: Vec<&str> = all.iter().copied().filter(reads).collect();
     let files = if named.is_empty() { all } else { named }.join(", ");
     fail!(
-        "toolchain `{}`: with the specs file {files}, GCC could take a precompiled header without a look at whether the \
-         header has changed since; take the `-imacros` out of the file, or what replaces GCC's own rules for the \
+        "toolchain `{}`: with the specs file {files}, GCC could take a precompiled header without a look at whether \
+         the header has changed since; take the `-imacros` out of the file, or what replaces GCC's own rules for the \
          preprocessor, and put flags for it in `flags` in robin.toml",
         toolchain.name
     )
