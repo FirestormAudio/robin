@@ -1,5 +1,5 @@
 //! Runs a build: commands, scans, compiles and archives, each only if the cache has no answer.
-use crate::budget::{Budget, Claim, Claims, Limits};
+use crate::budget::{Budget, Claims, Limits};
 use crate::cache::{Cache, Kind};
 use crate::compiler::{AboutLink, Link, Linker};
 use crate::files::{self, Files, Hash};
@@ -11,13 +11,13 @@ use crate::resolve::{Language, Resolved, Unit, expand};
 use crate::scan::{Scan, Scanner, has_import, imports, is_module_unit, parse_depfile};
 use crate::schedule::{AGAIN, LARGE, SMALL, Turn, schedule};
 use crate::toolchain::{self, Toolchain};
-use crate::{Error, Result, fail, flags, layout, progress, std_provider, tidy, trim, why};
+use crate::{Error, Result, fail, flags, layout, progress, std_provider, thin, tidy, trim, why};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 mod archive;
@@ -257,6 +257,8 @@ struct Look {
 struct Made {
     object: Option<Hash>,
     archive: Option<Hash>,
+    /// If the archive is thin, the name and the contents of each object that it names.
+    members: Arc<Vec<(String, Hash)>>,
     /// Every module its importers reach through it, itself included, with its BMI.
     modules: BTreeMap<String, Hash>,
 }
@@ -555,6 +557,20 @@ impl Runner<'_> {
         }
         self.files.forget(path);
         self.copy_out(blob, &self.ws.root.join(path))
+    }
+
+    /// Like `place`, for what goes once no link list names it.
+    fn place_listed(&self, blob: Hash, path: &str) -> Result<()> {
+        let _kept = tidy::keep(&self.claims, &self.ws.root.join(path))?;
+        self.place(blob, path)
+    }
+
+    /// Puts the archive of `made` at `path`, and all that it names, if it is thin, where it says.
+    fn place_archive(&self, made: &Made, path: &str) -> Result<()> {
+        for (name, object) in made.members.iter() {
+            self.place_listed(*object, &layout::listed(object, name))?;
+        }
+        self.place_listed(made.archive.expect("whoever asks has one"), path)
     }
 
     /// The path of an output of `target`, which goes on record.

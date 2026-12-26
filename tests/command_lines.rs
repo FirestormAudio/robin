@@ -85,6 +85,9 @@ fn told(s: &Space) -> Vec<String> {
         if arg == ld {
             return "--ld-path=LD".into();
         }
+        if arg.ends_with("/out.a") {
+            return "SCRATCH/out.a".into();
+        }
         let arg = arg.replace(&resources, "RESOURCES").replace(&real, "ROOT").replace(&root, "ROOT");
         without_hashes(&without_scratch(&arg))
     };
@@ -109,7 +112,8 @@ fn without_scratch(arg: &str) -> String {
 
 /// `arg` with `HASH` for each hash.
 fn without_hashes(arg: &str) -> String {
-    let is_hash = |part: &&str| part.len() == 64 && part.chars().all(|c| c.is_ascii_hexdigit());
+    // The names of folders have only the start of one.
+    let is_hash = |part: &&str| [16, 64].contains(&part.len()) && part.chars().all(|c| c.is_ascii_hexdigit());
     let hashes: Vec<&str> = arg.split(|c: char| !c.is_ascii_alphanumeric()).filter(is_hash).collect();
     hashes.iter().fold(arg.to_string(), |arg, hash| arg.replace(hash, "HASH"))
 }
@@ -200,9 +204,17 @@ fn clang_is_told_what_it_always_was() {
 
     wanted.push("llvm-ar qcsD out.a low__low.cppm.o low__low.cpp.o low__c.c.o low__s.s.o low__t.S.o".into());
 
+    // What is linked, on Linux, is an archive that only names its objects.
+    let linked = if cfg!(target_os = "linux") { ".robin/link/HASH/liblow.a" } else { ".robin/link/HASH.a" };
+    if cfg!(target_os = "linux") {
+        let names = ["low__low.cppm.o", "low__low.cpp.o", "low__c.c.o", "low__s.s.o", "low__t.S.o"];
+        let members: String = names.iter().map(|name| format!(" HASH/{name}")).collect();
+        wanted.push(format!("llvm-ar qcsD --thin SCRATCH/out.a{members}"));
+    }
+
     let linker = if MAC { "LD" } else { ".robin/tc/t/root/bin/ld.lld" };
     let shared = if MAC { "-bundle" } else { "-shared" };
-    let (object, archive) = (".robin/link/HASH.o", ".robin/link/HASH.a");
+    let (object, archive) = (".robin/link/HASH.o", linked);
     let whole = match MAC {
         true => format!("-Wl,-force_load,{archive}"),
         false => format!("-Wl,--whole-archive {archive} -Wl,--no-whole-archive"),

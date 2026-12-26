@@ -64,16 +64,24 @@ impl Runner<'_> {
         let linker = &plan.linkers[&about_link.linker];
         // Named by their contents, so that no other build changes them, and the same in every checkout.
         let program = plan.resolved.library(name);
-        let (mut objects, mut listed) = (Vec::new(), Vec::new());
+        let (mut objects, mut thin, mut listed) = (Vec::new(), Vec::new(), Vec::new());
         for (input, from) in inputs.iter().zip(&node.deps) {
             let (blob, ending) = match (input.archive, input.object) {
                 (Some(archive), _) => (archive, "a"),
                 (None, object) => (object.expect("a link's inputs are objects and archives"), "o"),
             };
-            let path = layout::link_input(blob, ending);
-            let whole = input.archive.is_some() && is_whole(plan, program, &plan.nodes[*from].library);
+            let library = &plan.nodes[*from].library;
+            let is_thin = !input.members.is_empty();
+            let path = match is_thin {
+                true => layout::listed(blob, &plan.resolved.library(library).output),
+                false => layout::link_input(blob, ending),
+            };
+            let whole = input.archive.is_some() && is_whole(plan, program, library);
             listed.push(LinkInput { path: path.clone(), whole });
-            objects.push((blob, path));
+            match is_thin {
+                true => thin.push((input, path)),
+                false => objects.push((blob, path)),
+            }
         }
         let parts: Vec<_> = std::iter::once(program).chain(plan.resolved.linked(name)).collect();
 
@@ -121,6 +129,9 @@ impl Runner<'_> {
             }
             self.begin(&id, &about);
             self.place_inputs(&objects)?;
+            for (input, path) in &thin {
+                self.place_archive(input, path)?;
+            }
             let mut tries = 0;
             let (made, peak) = loop {
                 match self.run_link(plan, name, &args).map_err(explain)? {

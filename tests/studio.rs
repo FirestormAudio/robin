@@ -255,6 +255,13 @@ fn everything_works_together() {
         assert_eq!(all, ["gain", "loads", "loud", "mix", "names", "sounds", "wave"], "{build}");
         assert_eq!(failed, [""; 0], "{build}: {said}");
     }
+    // Links on Linux do not need the libraries themselves, which only the folder of outputs has.
+    let libraries = ["archive engine", "archive engine_loud", "archive names"];
+    let libraries: Vec<String> =
+        libraries.iter().flat_map(|library| [library.to_string(), library.to_string()]).collect();
+    let made = if cfg!(target_os = "linux") { libraries } else { vec![] };
+    let more = s.build(&["debug", "checked"]);
+    assert_eq!((more.list(), more.scans), (made, 0));
     let again = s.build(&["debug", "checked"]);
     assert_eq!((again.list(), again.scans), (vec![], 0));
 
@@ -356,6 +363,7 @@ fn an_edit_reruns_what_it_has_to_and_no_more() {
 fn try_edits(edits: &[Edit]) -> String {
     let mut wrong = String::new();
     let Some(s) = space() else { return wrong };
+    s.build(&["debug"]);
     assert_eq!(test(&s, "debug").1, [""; 0]);
     for (path, from, to, expected, fail) in edits {
         s.edit(path, from, to);

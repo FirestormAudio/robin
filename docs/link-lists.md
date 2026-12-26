@@ -18,6 +18,11 @@ it names as they were. Once no list names such a file any more, it stays
 for at least an hour, for a tool that still links by the list as it was. The next build after that removes it.
 Files that no build has used for two weeks go too.
 
+On Linux, the archives of libraries are thin: they hold the symbols and the paths of the objects, not the objects. That
+way, a change to one source of a large library adds one object, not another copy of them all. Linkers read such an
+archive like any other, but only where it is, and `ar x` does not. `ar t` prints the objects' paths. For an
+archive that holds its objects, name the library itself to `robin build`, which puts one in `.robin/out/<build>`.
+
 ## The file
 
 | Key | Value |
@@ -41,6 +46,7 @@ An archive has these keys, and an object has the `path` and the `hash`:
 | `target` | The library's name |
 | `kind` | `library`, or `cargo target` for one that Cargo built |
 | `path` | The file, relative to the workspace. Its name is `lib<target>.a`, in a folder named by its contents |
+| `thin` | `true` if the archive only names its objects, which stay beside it in `.robin/link`. The key is missing if not |
 | `whole` | Whether to link every object in it, also those that nothing calls |
 | `hash` | It changes with the file's contents |
 

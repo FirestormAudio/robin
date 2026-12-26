@@ -17,6 +17,7 @@ pub mod scan;
 pub mod schedule;
 pub mod std_provider;
 pub mod test;
+pub mod thin;
 pub mod tidy;
 pub mod toolchain;
 pub mod trim;
