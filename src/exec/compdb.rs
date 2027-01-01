@@ -72,7 +72,8 @@ pub fn write(
     others()?;
     old_sets()?;
 
-    let mut request = Request { resolved: request.resolved.clone(), targets: request.targets.clone() };
+    let mut request =
+        Request { resolved: request.resolved.clone(), targets: request.targets.clone(), products: vec![] };
     query::singly(&mut request.resolved);
     // Its BMI is then the same whichever sources are named.
     request.resolved.std_is_linked = request.resolved.libraries.iter().any(|l| l.kind.is_linked());

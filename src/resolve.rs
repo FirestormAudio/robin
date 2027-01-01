@@ -2,8 +2,8 @@
 use crate::compiler::Compiler;
 use crate::flags::{TAKES_VALUE, includes_file};
 use crate::manifest::{
-    BUILT_IN, Command, CompilerName, Declared, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test,
-    Value, When, Workspace, glob, lists,
+    BUILT_IN, Command, CompilerName, Declared, Intent, JOBS, Kind, Lto, OUT, Platform, Product, Profile, Public,
+    Settings, Std, Test, Value, When, Workspace, glob, lists,
 };
 use crate::{Error, Result, fail, files, layout};
 use globset::GlobMatcher;
@@ -123,6 +123,8 @@ pub struct Resolved {
     /// The platform's and profile's flags for linking.
     pub link_flags: Vec<String>,
     pub tests: BTreeMap<String, Test>,
+    /// With all but the programs, link lists, tools, `{out}` and `{jobs}` filled in.
+    pub products: BTreeMap<String, Product>,
 }
 
 impl Resolved {
@@ -312,20 +314,59 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         };
         tests.insert(name.clone(), expanded().map_err(|e| in_file(&test.file, &format!("test `{name}`"), e))?);
     }
+    let mut products = BTreeMap::new();
+    let mut elsewhere: BTreeMap<String, Vec<String>> = ws
+        .libraries
+        .iter()
+        .filter(|(_, l)| !active.has(&l.settings.only))
+        .map(|(name, l)| (name.clone(), l.settings.only.clone()))
+        .collect();
+    for (name, product) in &ws.products {
+        let needs = product.needs(ws);
+        if let Some(only) = needs.iter().find_map(|need| elsewhere.get(need)) {
+            let only = only.clone();
+            elsewhere.insert(name.clone(), only);
+            continue;
+        }
+        if !active.has(&product.only) {
+            elsewhere.insert(name.clone(), product.only.clone());
+            continue;
+        }
+        // Only some of the workspace was loaded, and not for this one.
+        if product.check_names(name, ws).is_err() {
+            continue;
+        }
+        let fill = |text: &String| {
+            active.check_braces(text)?;
+            expand(text, |name| {
+                if [OUT, JOBS].contains(&name) || ws.tools.contains_key(name) || needs.contains(name) {
+                    return Some(format!("{{{name}}}"));
+                }
+                let value = active.expand(&format!("{{{name}}}")).ok()?;
+                let is_option = ws.options.contains_key(name.strip_suffix(".index").unwrap_or(name));
+                Some(if is_option { value } else { ws.root.join(value).display().to_string() })
+            })
+        };
+        let expanded = || -> Result<Product> {
+            Ok(Product {
+                run: product.run.iter().map(fill).collect::<Result<_>>()?,
+                env: product.env.iter().map(|(k, v)| Ok((k.clone(), fill(v)?))).collect::<Result<_>>()?,
+                ..product.clone()
+            })
+        };
+        let expanded = expanded().map_err(|e| in_file(&product.file, &format!("product `{name}`"), e))?;
+        products.insert(name.clone(), expanded);
+    }
     let resolved = Resolved {
         tests,
+        products,
         build: build.into(),
         profile: chosen.profile.clone(),
         toolchain: platform.toolchain.clone(),
         compiler: ws.toolchains[&platform.toolchain].compiler.clone(),
         options: active.options.clone(),
         libraries,
-        elsewhere: ws
-            .libraries
-            .iter()
-            .filter(|(_, l)| !active.has(&l.settings.only))
-            .map(|(name, l)| (name.clone(), l.settings.only.clone()))
-            .collect(),
+        elsewhere,
         commands,
         std,
         std_flags,

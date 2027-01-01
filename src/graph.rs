@@ -557,6 +557,7 @@ mod tests {
             std_is_linked: false,
             link_flags: vec![],
             tests: BTreeMap::new(),
+            products: BTreeMap::new(),
         };
         (resolved, scans)
     }

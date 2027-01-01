@@ -143,6 +143,28 @@ fn unused_dependencies_are_not_fetched() {
 }
 
 #[test]
+fn a_product_fetches_what_it_needs() {
+    for described in [true, false] {
+        let (s, dir) = from_git();
+        // Another that nothing of the product's needs, and that is not there.
+        let gone = git(&s.dir.path().join("gone.git"), &"0".repeat(40));
+        let manifest = if described { "manifest = \"deps/gone.toml\"\n" } else { "" };
+        s.put("robin.toml", &format!("{}\n[fetch.gone]\n{manifest}{gone}\n", s.read("robin.toml")));
+        s.put("deps/gone.toml", "[library.gone]\nsources = [\"gone.cpp\"]\n");
+        s.put("other/robin.toml", "[library.other]\nsources = [\"{gone}/a.cpp\"]\n");
+        s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\ndeps = [\"dep\"]\n");
+        s.put("prog/main.cpp", "#include <dep.h>\nint main() { return dep() - 7; }\n");
+        s.edit("prog/robin.toml", "[exe", "[product.pack]\nrun = [\"{prog}\", \"{out}\"]\noutputs = [\"a\"]\n[exe");
+        // The program writes nothing, so the product fails, but only after that was built.
+        let said = stderr(&s.try_build(&["debug:pack"]));
+        assert!(!said.contains("gone"), "{said}");
+        assert!(s.root.join(".robin/fetch/dep").is_dir(), "{said}");
+        assert!(!s.root.join(".robin/fetch/gone").exists());
+        drop(dir);
+    }
+}
+
+#[test]
 fn a_build_that_leaves_out_all_of_the_workspace_builds_nothing() {
     let (s, _) = from_git();
     s.edit("app/robin.toml", "[library.app]", "[library.app]\nonly = [\"release\"]");

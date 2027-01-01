@@ -46,7 +46,7 @@ impl Runner<'_> {
             let mut resolved = resolve::resolve(self.ws, build, overrides)?;
             query::singly(&mut resolved);
             let targets = everything(self.ws, &resolved);
-            self.plan(&Request { resolved, targets })
+            self.plan(&Request { resolved, targets, products: vec![] })
         };
         let failed = plan().err();
         self.all_problems(failed.into_iter().collect())

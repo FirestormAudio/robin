@@ -32,6 +32,7 @@ pub struct Workspace {
     /// The names of the dependencies it can fetch.
     pub fetches: BTreeSet<String>,
     pub tests: Map<Test>,
+    pub products: Map<Product>,
     pub commands: Map<Command>,
     pub libraries: Map<Library>,
     /// Whether all of it was loaded, rather than what some targets need.
@@ -256,7 +257,68 @@ pub struct Test {
     pub file: String,
 }
 
-/// The path of a test's output, written in one way only.
+/// What a command makes from programs and link lists.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Product {
+    /// The program and its arguments.
+    pub run: Vec<String>,
+    #[serde(default)]
+    pub env: Map<String>,
+    /// The files that it makes, in the build's folder of outputs.
+    pub outputs: Vec<String>,
+    /// The platforms, profiles and builds that have it, of those that have all it needs. Empty for all.
+    #[serde(default)]
+    pub only: Vec<String>,
+    /// The robin.toml it came from, for messages.
+    #[serde(skip)]
+    pub file: String,
+}
+
+impl Product {
+    /// The names that stand in its braces.
+    pub fn names(&self) -> BTreeSet<String> {
+        self.run.iter().chain(self.env.values()).flat_map(|text| crate::resolve::names(text)).collect()
+    }
+
+    /// The executables, plugins and link lists that it names.
+    pub fn needs(&self, ws: &Workspace) -> BTreeSet<String> {
+        let is_linked = |name: &String| ws.libraries.get(name).is_some_and(|l| l.kind.is_linked());
+        self.names().into_iter().filter(is_linked).collect()
+    }
+
+    /// Fails if something in braces is nothing that it can have.
+    pub fn check_names(&self, name: &str, ws: &Workspace) -> Result<()> {
+        let needs = self.needs(ws);
+        let is_known = |name: &String| {
+            [OUT, JOBS].contains(&name.as_str())
+                || needs.contains(name)
+                || ws.tools.contains_key(name)
+                || ws.is_known_early(name)
+        };
+        match self.names().iter().find(|name| !is_known(name)) {
+            Some(unknown) => fail!("{}: product `{name}`: there is nothing called `{unknown}`", self.file),
+            None => Ok(()),
+        }
+    }
+
+    fn finished(self, file: &str) -> Result<Product> {
+        if self.run.is_empty() {
+            fail!("it needs a program in `run`");
+        }
+        if self.outputs.is_empty() {
+            fail!("it needs `outputs`");
+        }
+        let outputs = self.outputs.iter().map(|path| output(path)).collect::<Result<Vec<_>>>()?;
+        let mut seen = BTreeSet::new();
+        if let Some(twice) = outputs.iter().find(|path| !seen.insert(*path)) {
+            fail!("`{twice}` is twice in `outputs`");
+        }
+        Ok(Product { file: file.into(), outputs, ..self })
+    }
+}
+
+/// The path of a test's or product's output, written in one way only.
 fn output(path: &str) -> Result<String> {
     use std::path::Component;
     let mut parts = Vec::new();
@@ -301,6 +363,7 @@ struct Top {
 struct Targets {
     commands: Map<Command>,
     tests: Map<Test>,
+    products: Map<Product>,
     all: Vec<(Kind, String, Settings)>,
 }
 
@@ -423,9 +486,13 @@ pub fn load_with(
     let mut libraries = BTreeMap::new();
     let mut commands = BTreeMap::new();
     let mut tests: Map<Test> = BTreeMap::new();
+    let mut products: Map<Product> = BTreeMap::new();
     for manifest in manifests {
         let Manifest { dir, file, text, targets, tree, from, declared } = manifest;
-        for name in targets.commands.keys().chain(targets.all.iter().map(|(_, name, _)| name)) {
+        let own_products = targets.products.into_iter().filter(|_| from.is_none());
+        let own_products: Vec<_> = own_products.collect();
+        let names = targets.commands.keys().chain(targets.all.iter().map(|(_, name, _)| name));
+        for name in names.chain(own_products.iter().map(|(name, _)| name)) {
             if let Some(other) = owners.insert(name.clone(), file.clone()) {
                 fail!("target `{name}` is declared in both {other} and {file}");
             }
@@ -441,6 +508,10 @@ pub fn load_with(
             let (dir, file) = (dir.clone(), file.clone());
             let library = Library { kind, declared, dir, file, fetched: from.is_some(), settings };
             libraries.insert(name, (library, tree));
+        }
+        for (name, product) in own_products {
+            let product = product.finished(&file).map_err(|e| Error(format!("{file}: product `{name}`: {e}")))?;
+            products.insert(name, product);
         }
         // A dependency's own tests are not ours to run.
         for (name, test) in targets.tests.into_iter().filter(|_| from.is_none()) {
@@ -493,6 +564,7 @@ pub fn load_with(
         tools: top.tool,
         fetches: top.fetch.into_keys().collect(),
         tests,
+        products,
         commands,
         libraries: BTreeMap::new(),
     };
@@ -656,6 +728,16 @@ impl<'a> Mentions<'a> {
 }
 
 impl Top {
+    /// Whether `{name}` in a product is anything but a program or a link list.
+    fn has_early(&self, name: &str) -> bool {
+        let mut links = self.toolchain.values().flat_map(|t| t.links.keys());
+        [OUT, JOBS, "root"].contains(&name)
+            || self.option.contains_key(name.strip_suffix(".index").unwrap_or(name))
+            || self.tool.contains_key(name)
+            || self.fetch.contains_key(name)
+            || links.any(|link| link == name)
+    }
+
     /// Has `rule` make its targets, which it writes as a robin.toml in the root would.
     fn made(
         &self,
@@ -746,15 +828,28 @@ impl Top {
     ) -> BTreeSet<String> {
         let mut targets: BTreeMap<&str, (&Manifest, &Settings)> = BTreeMap::new();
         let mut commands: BTreeMap<&str, (&Manifest, &Command)> = BTreeMap::new();
+        let mut products: BTreeMap<&str, &Product> = BTreeMap::new();
         for manifest in manifests.iter().chain(described.values()) {
             let own = manifest.targets.all.iter();
             targets.extend(own.map(|(_, name, settings)| (name.as_str(), (manifest, settings))));
             commands.extend(manifest.targets.commands.iter().map(|(name, c)| (name.as_str(), (manifest, c))));
+            if manifest.from.is_none() {
+                products.extend(manifest.targets.products.iter().map(|(name, product)| (name.as_str(), product)));
+            }
         }
         let mut now = Mentions::default();
         match wanted {
-            Some(names) => now.deps.extend(names.iter().map(|n| n.as_str())),
+            Some(names) => {
+                now.deps.extend(names.iter().map(|n| n.as_str()).filter(|name| !products.contains_key(name)))
+            }
             None => now.deps.extend(targets.iter().filter(|(_, (m, _))| m.from.is_none()).map(|(name, _)| *name)),
+        }
+        // A product stands for what it names. That may be in a dependency that brings a manifest of its own.
+        let is_wanted = |name: &str| wanted.is_none_or(|wanted| wanted.contains(name));
+        for product in products.iter().filter(|(name, _)| is_wanted(name)).map(|(_, product)| product) {
+            let texts = || product.run.iter().chain(product.env.values()).map(|t| t.as_str());
+            now.texts.extend(texts());
+            now.deps.extend(texts().flat_map(in_braces).filter(|name| !self.has_early(name)));
         }
         for platform in self.platform.values() {
             now.presets.extend(platform.use_.iter().map(|t| t.as_str()));
@@ -862,6 +957,10 @@ const TOP: [&str; 10] =
 /// compile starts with: the toolchain's, the platform's and the profile's.
 pub const BUILT_IN: [&str; 4] = ["cxx", "clang", "out", "flags"];
 
+/// The folder that a command or a product writes to, and how many jobs a product may run at once.
+pub const OUT: &str = "out";
+pub const JOBS: &str = "jobs";
+
 /// Fails if this is an older Robin than the `wanted` one.
 fn check_version(wanted: &toml::Value) -> Result<()> {
     let numbers = |text: &str| -> Option<[u32; 3]> {
@@ -921,6 +1020,9 @@ fn parse(file: &str, text: &str, is_top: bool) -> Result<Parsed> {
     }
     if let Some(tests) = take(&mut table, "test").map_err(located)? {
         targets.tests = tests;
+    }
+    if let Some(products) = take(&mut table, "product").map_err(located)? {
+        targets.products = products;
     }
     let is_known = |key: &str| is_top && TOP.contains(&key);
     let other: Vec<_> = table.get_ref().keys().filter(|key| !is_known(key.get_ref())).cloned().collect();
@@ -1056,23 +1158,33 @@ impl Workspace {
         Ok(())
     }
 
+    /// Whether `{name}` stands for an option's value, a toolchain's folder or that of a dependency.
+    fn is_known_early(&self, name: &str) -> bool {
+        name == "root"
+            || self.options.contains_key(name.strip_suffix(".index").unwrap_or(name))
+            || self.fetches.contains(name)
+            || self.toolchains.values().any(|t| t.links.contains_key(name))
+    }
+
     /// Nor may the names that can be in braces.
     fn check_placeholders(&self) -> Result<()> {
         let folders: BTreeSet<&String> = self.toolchains.values().flat_map(|t| t.links.keys()).collect();
         let is_program = |l: &Library| matches!(l.kind, Kind::Executable | Kind::Plugin);
         let programs = self.libraries.iter().filter(|(_, l)| is_program(l)).map(|(name, _)| name);
-        let kinds: [(&str, Vec<&String>); 6] = [
+        let lists = self.libraries.iter().filter(|(_, l)| l.kind == Kind::LinkList).map(|(name, _)| name);
+        let kinds: [(&str, Vec<&String>); 7] = [
             ("an option", self.options.keys().collect()),
             ("a toolchain's folder", folders.into_iter().collect()),
             ("a dependency", self.fetches.iter().collect()),
             ("a command", self.commands.keys().collect()),
             ("a tool", self.tools.keys().collect()),
             ("a program", programs.collect()),
+            ("a link list", lists.collect()),
         ];
         let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
         for (kind, names) in &kinds {
             for name in names {
-                if *name == "root" || BUILT_IN.contains(&name.as_str()) {
+                if ["root", JOBS].contains(&name.as_str()) || BUILT_IN.contains(&name.as_str()) {
                     fail!("`{name}` cannot be the name of {kind}, since `{{{name}}}` is Robin's own");
                 }
                 if let Some(other) = seen.insert(name, kind) {
@@ -1209,6 +1321,31 @@ impl Workspace {
             let is_executable = self.libraries.get(&test.run).is_some_and(|l| l.kind == Kind::Executable);
             if !is_executable && !self.tools.contains_key(&test.run) {
                 fail!("{}: test `{name}`: there is no executable or tool `{}`", test.file, test.run);
+            }
+        }
+        for (name, product) in &self.products {
+            let wrong = |e: String| Err(Error(format!("{}: product `{name}`: {e}", product.file)));
+            self.check_only(&product.only).or_else(|e| wrong(e.0))?;
+            if self.whole {
+                product.check_names(name, self)?;
+            }
+            for output in &product.outputs {
+                let Some(other) = outputs.insert(output.clone(), format!("an output of product `{name}`")) else {
+                    continue;
+                };
+                match other.strip_prefix("an output of product ") {
+                    Some(other) => fail!("{}: products {other} and `{name}` both write `{output}`", product.file),
+                    None => wrong(format!("`{output}` is {other}"))?,
+                }
+            }
+        }
+        for (output, whose) in &outputs {
+            let folders = output.match_indices('/').map(|(at, _)| &output[..at]);
+            let is_product = |whose: &str| whose.contains(" product `");
+            for (folder, other) in folders.filter_map(|folder| outputs.get_key_value(folder)) {
+                if is_product(whose) || is_product(other) {
+                    fail!("`{output}`, {whose}, is inside `{folder}`, which is {other}");
+                }
             }
         }
         for output in self.tests.values().filter_map(|test| test.output.as_ref()) {

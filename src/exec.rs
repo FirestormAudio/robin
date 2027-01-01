@@ -53,6 +53,8 @@ pub struct Options {
 pub struct Request {
     pub resolved: Resolved,
     pub targets: Vec<String>,
+    /// What to make from them.
+    pub products: Vec<String>,
 }
 
 /// The targets of a request for everything, which is all of the workspace's own.

@@ -274,7 +274,7 @@ fn test(args: &TestArgs) -> Outcome<bool> {
     // Tests that only run tools need no build, and so no toolchain.
     let needs_build = targets.clone();
     let targets: Vec<String> = targets.into_iter().collect();
-    let requests = if targets.is_empty() { vec![] } else { vec![Request { resolved, targets }] };
+    let requests = if targets.is_empty() { vec![] } else { vec![Request { resolved, targets, products: vec![] }] };
     let options = options(&args.common, args.keep_going).map_err(mistake)?;
     let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
     if !report.failures.is_empty() && !args.keep_going {
@@ -369,7 +369,8 @@ fn query(args: &QueryArgs) -> Outcome<()> {
     args.targets.iter().try_for_each(|name| resolved.check_has(name)).map_err(mistake)?;
     let options = options(&args.common, false).map_err(mistake)?;
     let (document, report) =
-        exec::query::query(&ws, &Request { resolved, targets }, args.targets.is_empty(), &options).map_err(failure)?;
+        exec::query::query(&ws, &Request { resolved, targets, products: vec![] }, args.targets.is_empty(), &options)
+            .map_err(failure)?;
     write_report(&args.common, &report).map_err(failure)?;
     let text = serde_json::to_string(&document).map_err(|e| failure(Error(e.to_string())))?;
     match writeln!(std::io::stdout(), "{text}") {
@@ -403,7 +404,7 @@ fn compdb(args: &CompdbArgs) -> Outcome<bool> {
     }
     let options = options(&args.common, true).map_err(mistake)?;
     let output = args.output.clone().unwrap_or(ws.root.join("compile_commands.json"));
-    let request = Request { resolved, targets };
+    let request = Request { resolved, targets, products: vec![] };
     let database = args.build_database.then(|| ws.root.join("build_database.json"));
     let (count, report) =
         compdb::write(&ws, &request, &files, &output, database.as_deref(), &options).map_err(failure)?;
@@ -548,7 +549,8 @@ fn requests(args: &BuildArgs, ws: &manifest::Workspace) -> Result<Vec<Request>> 
             Some((build, target)) => (build, Some(target)),
             None => (request.as_str(), None),
         };
-        check_targets(ws, target.map(String::from).iter())?;
+        let is_target = |name: &&str| !ws.products.contains_key(*name);
+        check_targets(ws, target.filter(is_target).map(String::from).iter())?;
         let at = builds.iter().position(|(b, ..)| *b == build).unwrap_or_else(|| {
             builds.push((build, vec![], false));
             builds.len() - 1
@@ -561,9 +563,26 @@ fn requests(args: &BuildArgs, ws: &manifest::Workspace) -> Result<Vec<Request>> 
     let mut requests = Vec::new();
     for (build, targets, all) in builds {
         let resolved = resolve::resolve(ws, build, &options)?;
-        targets.iter().try_for_each(|name| resolved.check_has(name))?;
-        let targets = if all { everything(ws, &resolved) } else { targets };
-        requests.push(Request { resolved, targets });
+        let (mut products, targets): (Vec<String>, Vec<String>) =
+            targets.into_iter().partition(|name| ws.products.contains_key(name));
+        for name in &products {
+            let product = &ws.products[name];
+            product.check_names(name, ws)?;
+            product.needs(ws).iter().try_for_each(|need| resolved.check_has(need))?;
+        }
+        targets.iter().chain(&products).try_for_each(|name| resolved.check_has(name))?;
+        let mut targets = if all { everything(ws, &resolved) } else { targets };
+        if all {
+            products = resolved.products.keys().cloned().collect();
+        }
+        for need in products.iter().flat_map(|name| ws.products[name].needs(ws)) {
+            if !targets.contains(&need) {
+                targets.push(need);
+            }
+        }
+        products.sort();
+        products.dedup();
+        requests.push(Request { resolved, targets, products });
     }
     Ok(requests)
 }
