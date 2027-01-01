@@ -118,7 +118,7 @@ run = "hello"
 ```sh
 robin test debug                 # build and run all tests with the build `debug`
 robin test debug greet 'net*'    # those whose names contain `greet` or start with `net`
-robin test debug net_tests       # also all that the program `net_tests` runs
+robin test debug net_tests       # also all tests that run the program `net_tests`
 robin test debug --label fast --junit results.xml
 robin test debug --keep-going    # if some do not build, run the others; those count as failed
 ```
@@ -223,8 +223,9 @@ compiling anything. [docs/query.md](docs/query.md) describes the format.
 | `ROBIN_CACHE_SIZE` | How large the cache may grow, such as `50G` | 20 GB |
 | `ROBIN_CACHE` | The cache folder | `~/.cache/robin`, `~/Library/Caches/robin` or `%LOCALAPPDATA%\robin` |
 
-On Linux and Windows, Robin also leaves room for other programs. It starts nothing that could leave less than 5% of the
-machine's memory free, unless nothing else of Robin's is running.
+On Linux and Windows, Robin also leaves room for other programs. It starts an action only if it expects 5% of the
+machine's memory to stay free, going by what the action took the last time. Each running build can always have one
+action, however little is free. In a container, this is usually about the memory of the host.
 
 On Linux, the cache follows `XDG_CACHE_HOME` if that is set. When a build ends with the cache above its limit, Robin
 removes what was not used for the longest time, down to 80% of the limit. It keeps what running builds have used. You

@@ -27,8 +27,8 @@ fn in_budget(cache: &Cache, lease: &str, more: &str) {
     std::fs::write(cache.dir.join("budget.json"), entry).unwrap();
 }
 
-fn ms_ago(ms: u128) -> u128 {
-    std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() - ms
+fn ms_ago(ms: i64) -> i64 {
+    std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64 - ms
 }
 
 #[test]
@@ -47,7 +47,8 @@ fn leaves_room_for_other_programs() {
 fn counts_an_action_only_while_it_is_new() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path()).unwrap();
-    for (ms, fits) in [(1000, false), (4000, true)] {
+    // One that is yet to come was written before the clock was set back.
+    for (ms, fits) in [(1000, false), (4000, true), (-60_000, true)] {
         in_budget(&cache, cache.lease(), &format!(",\"since\":{}", ms_ago(ms)));
         assert_eq!(on_computer(&cache, 4 * GB).try_take(2 * GB).unwrap().is_some(), fits, "{ms}");
     }
@@ -71,6 +72,51 @@ fn a_dead_robin_is_not_running() {
     let cache = Cache::open(dir.path()).unwrap();
     in_budget(&cache, "nobody", &format!(",\"since\":{}", ms_ago(0)));
     assert!(on_computer(&cache, 0).try_take(2 * GB).unwrap().is_some());
+}
+
+#[test]
+fn a_dead_robins_action_is_not_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let entry = |lease: &str, id: u64, ms: i64| {
+        format!("{{\"lease\":{lease:?},\"id\":{id},\"bytes\":{},\"since\":{}}}", 2 * GB, ms_ago(ms))
+    };
+    let both = format!("[{},{}]", entry("nobody", 1, 0), entry(cache.lease(), 77, 4000));
+    std::fs::write(cache.dir.join("budget.json"), both).unwrap();
+    assert!(on_computer(&cache, 4 * GB).try_take(2 * GB).unwrap().is_some());
+}
+
+/// Or one that another waits for, such as in a test, would wait for that in turn.
+#[test]
+fn one_action_of_each_robin_always_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (outer, inner) = (Cache::open(dir.path()).unwrap(), Cache::open(dir.path()).unwrap());
+    let (outer, inner) = (on_computer(&outer, 0), on_computer(&inner, 0));
+    let _test = outer.try_take(2 * GB).unwrap().unwrap();
+    let first = inner.try_take(2 * GB).unwrap();
+    assert!(first.is_some());
+    assert!(inner.try_take(1).unwrap().is_none());
+    drop(first);
+    assert!(inner.try_take(2 * GB).unwrap().is_some());
+}
+
+#[test]
+fn an_action_begins_when_it_gets_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let budget = on_computer(&cache, 4 * GB);
+    let lock = std::fs::File::create(cache.dir.join("budget.lock")).unwrap();
+    lock.lock().unwrap();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| budget.try_take(GB).unwrap().unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        let released = ms_ago(0);
+        lock.unlock().unwrap();
+        let _slot = waiting.join().unwrap();
+        let entries = std::fs::read(cache.dir.join("budget.json")).unwrap();
+        let entries: serde_json::Value = serde_json::from_slice(&entries).unwrap();
+        assert!(entries[0]["since"].as_i64().unwrap() >= released, "{entries} {released}");
+    });
 }
 
 /// Those of an older Robin.

@@ -55,10 +55,12 @@ pub fn choose(tests: &mut Tests, filters: &[String], labels: &[String], excluded
     Ok(())
 }
 
-/// The tests and programs whose names are close to `filter`, as a question, if there are any.
+/// The tests and programs whose names contain `filter` or are close to it, as a question, if there are any.
 fn suggestion(tests: &Tests, filter: &str) -> String {
     let names: BTreeSet<&str> = tests.iter().flat_map(|(name, test)| [name.as_str(), &test.run]).collect();
-    let scored = names.into_iter().map(|name| (strsim::jaro_winkler(name, filter), name));
+    // Such a name is a program's, which only its whole name takes.
+    let score = |name: &str| if name.contains(filter) { 1.0 } else { strsim::jaro_winkler(name, filter) };
+    let scored = names.into_iter().map(|name| (score(name), name));
     let mut close: Vec<(f64, &str)> = scored.filter(|(score, _)| *score >= 0.85).collect();
     // Equal ones stay in the order of their names.
     close.sort_by(|a, b| b.0.total_cmp(&a.0));

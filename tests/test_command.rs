@@ -572,6 +572,9 @@ fn a_wrong_name_gets_close_ones() {
     );
     let said = refused("pol_spec");
     assert!(said.contains("there is no test like `pol_spec` (did you mean `pool_spec`?)"), "{said}");
+    // Only the whole name of a program takes its tests, so those that contain it come first.
+    let said = refused("her");
+    assert!(said.contains("(did you mean `other_specs`?)"), "{said}");
     let said = refused("zzz");
     assert!(said.contains("there is no test like `zzz`") && !said.contains("did you mean"), "{said}");
 }
