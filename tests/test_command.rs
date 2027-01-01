@@ -524,3 +524,54 @@ fn keep_going_runs_the_tests_that_were_built() {
     let text = std::fs::read_to_string(junit).unwrap();
     assert!(text.contains("tests=\"2\" failures=\"1\"") && text.contains("`bad` was not built"), "{text}");
 }
+
+/// Two programs: `voice_specs` with two tests, and `other_specs` with one that is named like the first program.
+fn named() -> Space {
+    let s = Space::small();
+    s.put(
+        "checks/robin.toml",
+        "[executable.voice_specs]\nsources = [\"main.cpp\"]\n[executable.other_specs]\nsources = [\"main.cpp\"]\n\
+         [test.voice_spec]\nrun = \"voice_specs\"\n[test.pool_spec]\nrun = \"voice_specs\"\n\
+         [test.voice_specs_twin]\nrun = \"other_specs\"\n",
+    );
+    s.put("checks/main.cpp", "int main() {}\n");
+    s
+}
+
+#[test]
+fn a_programs_name_takes_its_tests() {
+    let s = named();
+    let ran = |filters: &[&str]| {
+        let file = s.dir.path().join("results.xml");
+        passes(&s, &[&["debug", "--junit", file.to_str().unwrap()], filters].concat());
+        let report = std::fs::read_to_string(file).unwrap();
+        let names = ["pool_spec", "voice_spec", "voice_specs_twin"];
+        names.into_iter().filter(|name| report.contains(&format!("name=\"{name}\""))).collect::<Vec<_>>()
+    };
+    assert_eq!(ran(&["voice_specs"]), ["pool_spec", "voice_spec", "voice_specs_twin"]);
+    assert_eq!(ran(&["other_specs"]), ["voice_specs_twin"]);
+    assert_eq!(ran(&["voice"]), ["voice_spec", "voice_specs_twin"]);
+    assert_eq!(ran(&["specs"]), ["voice_specs_twin"]);
+    assert_eq!(ran(&["voice_s*c"]), ["voice_spec"]);
+}
+
+#[test]
+fn a_wrong_name_gets_close_ones() {
+    let s = named();
+    let refused = |filter: &str| {
+        let out = run(&s, &["debug", filter]);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        stderr(&out)
+    };
+    let said = refused("voice_spce");
+    assert!(
+        said.contains(
+            "there is no test like `voice_spce` (did you mean `voice_spec`, `voice_specs` or `voice_specs_twin`?)"
+        ),
+        "{said}"
+    );
+    let said = refused("pol_spec");
+    assert!(said.contains("there is no test like `pol_spec` (did you mean `pool_spec`?)"), "{said}");
+    let said = refused("zzz");
+    assert!(said.contains("there is no test like `zzz`") && !said.contains("did you mean"), "{said}");
+}

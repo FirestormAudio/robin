@@ -501,6 +501,9 @@ other processes running.
 | `timeout` | How many seconds it may take. The default is 300 |
 | `output` | A file in `.robin/out/<build>` that gets what it prints, if it passes, without its error messages |
 
+`robin test debug voice` runs the tests whose names contain `voice`. If a program is called exactly that, its tests run
+too.
+
 If this computer cannot run the programs of a platform itself, the platform names an emulator that can. `robin test`
 puts these words before each program. The first is a program on `PATH`, or a path in the workspace if it has a slash:
 

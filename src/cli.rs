@@ -53,7 +53,8 @@ struct BuildArgs {
 struct TestArgs {
     /// The build to test
     build: String,
-    /// Run only the tests whose names contain one of these, or match it if it has a `*`
+    /// Run only the tests whose names contain one of these, or match it if it has a `*`, and those of a program with
+    /// that name
     filters: Vec<String>,
     /// Run only the tests that have one of these labels
     #[arg(long, value_name = "LABEL")]
