@@ -42,7 +42,8 @@ fn mistakes_in_a_product_are_named() {
         ),
         (fine.replace("{prog}", "{nothing}"), "product `pack`: there is nothing called `nothing`"),
         (format!("{fine}env.A = \"{{nothing}}\"\n"), "product `pack`: there is nothing called `nothing`"),
-        (fine.replace("{prog}", "{text}"), "product `pack`: there is nothing called `text`"),
+        (fine.replace("{prog}", "{text}"), "product `pack`: products cannot have `{text}`"),
+        (fine.replace("{prog}", "{cxx}"), "product `pack`: products cannot have `{cxx}`"),
         (format!("{fine}only = [\"nowhere\"]\n"), "product `pack`: only: `nowhere` is not a platform"),
         ("[product.pack]\nrun = []\noutputs = [\"a\"]\n".into(), "product `pack`: it needs a program in `run`"),
         (format!("{fine}[library.pack]\nsources = []\n"), "target `pack` is declared in both"),
@@ -54,6 +55,16 @@ fn mistakes_in_a_product_are_named() {
     ] {
         refused(&text, &["debug"], what);
     }
+}
+
+#[test]
+fn a_query_says_that_it_is_about_targets() {
+    let s = with(&pack("[\"a.bin\"]"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_robin"));
+    let out = command.args(["query", "debug", "pack", "-C"]).arg(&s.root).env("ROBIN_CACHE", &s.cache).output();
+    let out = out.unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("`pack` is a product, which only `robin build` takes"), "{}", stderr(&out));
 }
 
 #[test]
@@ -81,6 +92,7 @@ mod made {
     use super::{Space, stderr, with};
     use crate::common::Report;
     use std::path::Path;
+    use std::process::Command;
     use std::time::{Duration, Instant};
 
     const PACK: &str = "[product.pack]\nrun = [\"{sh}\", \"pack.sh\", \"{prog}\", \"{out}\", \"{jobs}\"]\n\
@@ -178,7 +190,13 @@ mod made {
         let slow = "[library.slow]\nsources = [\"{make}/slow.cpp\"]\n[command.make]\noutputs = [\"slow.cpp\"]\n";
         s.put("slow/robin.toml", &format!("{slow}run = [\"{{sh}}\", \"slow.sh\", \"{{out}}\", {dir:?}]\n"));
         s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\ndeps = [\"slow\"]\n");
-        let mut child = s.command(&["debug:pack"]).spawn().unwrap();
+        stop_once_started(&s, &mut s.command(&["debug:pack"]));
+        assert_eq!(there(&s), [false, false]);
+    }
+
+    /// Runs `command`, and stops it once there is a file `started` beside the workspace.
+    fn stop_once_started(s: &Space, command: &mut Command) {
+        let mut child = command.spawn().unwrap();
         let begun = Instant::now();
         while !s.dir.path().join("started").exists() {
             assert!(begun.elapsed() < Duration::from_secs(60), "it never started");
@@ -187,7 +205,145 @@ mod made {
         // SAFETY: the child has not been waited for, so the number is still its own.
         unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
         assert_eq!(child.wait().unwrap().code(), Some(130));
+    }
+
+    #[test]
+    fn stopping_its_command_leaves_nothing() {
+        let s = space(SCRIPT);
+        s.build(&["debug:pack"]);
+        let dir = s.dir.path().display().to_string();
+        s.put("pack.sh", &format!("{SCRIPT}echo > '{dir}/started'\nsleep 30\n"));
+        stop_once_started(&s, &mut s.command(&["debug:pack"]));
         assert_eq!(there(&s), [false, false]);
+    }
+
+    /// Makes `prog` need a dependency that is not there yet.
+    fn with_dependency(s: &Space) {
+        let fetch = format!("[fetch.dep]\nurl = \"https://localhost/a\"\nsha256 = \"{}\"\n", "0".repeat(64));
+        s.put("robin.toml", &format!("{}\n{fetch}manifest = \"dep.toml\"\n", s.read("robin.toml")));
+        s.put("dep.toml", "[library.dep]\nsources = [\"a.cpp\"]\n");
+        s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\ndeps = [\"dep\"]\n");
+    }
+
+    /// Runs Robin with another `curl`, which `script` is.
+    fn with_curl(s: &Space, script: &str) -> Command {
+        use std::os::unix::fs::PermissionsExt;
+        s.put("../bin/curl", &format!("#!/bin/sh\n{script}"));
+        let bin = s.root.join("../bin");
+        std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = s.command(&["debug:pack"]);
+        command.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+        command
+    }
+
+    #[test]
+    fn a_failed_or_stopped_fetch_leaves_no_old_one() {
+        let s = space(SCRIPT);
+        s.build(&["debug"]);
+        with_dependency(&s);
+        let out = with_curl(&s, "exit 1\n").output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(stderr(&out).contains("cannot fetch `dep`"), "{}", stderr(&out));
+        assert_eq!(there(&s), [false, false]);
+
+        let s = space(SCRIPT);
+        s.build(&["debug"]);
+        with_dependency(&s);
+        let dir = s.dir.path().display().to_string();
+        stop_once_started(&s, &mut with_curl(&s, &format!("echo > '{dir}/started'\nexec sleep 30\n")));
+        assert_eq!(there(&s), [false, false]);
+    }
+
+    /// The product `pack` with these outputs, and a script that writes them.
+    fn writes(s: &Space, outputs: &[&str]) {
+        s.put("pack/robin.toml", &super::pack(&format!("{outputs:?}")));
+        let write = |file: &&str| format!("mkdir -p $(dirname $2/{file})\necho {file} > $2/{file}\n");
+        s.put("pack.sh", &outputs.iter().map(write).collect::<String>());
+    }
+
+    #[test]
+    fn a_file_can_become_a_folder_and_a_folder_a_file() {
+        let s = space(SCRIPT);
+        for outputs in [&["img/a", "img/b/c"][..], &["img"], &["img/a"], &["img"]] {
+            writes(&s, outputs);
+            s.build(&["debug:pack"]);
+            for output in outputs {
+                assert_eq!(s.read(&format!(".robin/out/debug/{output}")).trim(), *output);
+            }
+        }
+        // What a program was can be a folder too.
+        s.put("prog/robin.toml", "[executable.other]\nsources = [\"main.cpp\"]\n");
+        writes(&s, &["prog/a"]);
+        s.edit("pack/robin.toml", "{prog}", "{other}");
+        s.build(&["debug:pack"]);
+        assert_eq!(s.read(".robin/out/debug/prog/a").trim(), "prog/a");
+    }
+
+    #[test]
+    fn a_failed_build_leaves_none_under_an_older_name() {
+        for (first, good) in [(&["debug"][..], true), (&["debug", "-k"], false)] {
+            let s = space(SCRIPT);
+            if !good {
+                s.put("bad/robin.toml", "[library.bad]\nsources = [\"bad.cpp\"]\n");
+                s.put("bad/bad.cpp", "nonsense\n");
+            }
+            assert_eq!(s.try_build(first).status.success(), good);
+            assert_eq!(there(&s), [true, true]);
+            writes(&s, &["new.txt"]);
+            s.put("prog/main.cpp", "int main() { return nothing; }\n");
+            fails(&s, &["debug:pack"]);
+            assert_eq!(there(&s), [false, false]);
+        }
+    }
+
+    #[test]
+    fn an_output_can_be_a_link_to_another() {
+        for outputs in [["lib.so.1", "lib.so"], ["lib.so", "lib.so.1"]] {
+            let s = space("echo lib > $2/lib.so.1\nln -s lib.so.1 $2/lib.so\n");
+            s.put("pack/robin.toml", &super::pack(&format!("{outputs:?}")));
+            s.build(&["debug:pack"]);
+            for output in outputs {
+                assert_eq!(s.read(&format!(".robin/out/debug/{output}")), "lib\n");
+            }
+        }
+    }
+
+    #[test]
+    fn keep_going_makes_those_that_have_their_tools() {
+        let s = space(SCRIPT);
+        s.put("robin.toml", &format!("{}\n[tool.gone]\nfind = [\"no-such-tool\"]\n", s.read("robin.toml")));
+        s.put("lost/robin.toml", "[product.lost]\nrun = [\"{gone}\", \"{out}\"]\noutputs = [\"lost\"]\n");
+        let wanted = "lost/robin.toml: product `lost`: no program for `{gone}` on PATH";
+        let said = fails(&s, &["debug"]);
+        assert!(said.contains(wanted), "{said}");
+        assert_eq!(there(&s), [false, false]);
+        let said = fails(&s, &["debug", "-k"]);
+        assert!(said.contains(wanted), "{said}");
+        assert_eq!(there(&s), [true, true]);
+    }
+
+    #[test]
+    fn a_program_without_a_table_is_looked_for_first_too() {
+        for (program, why) in [("no-such-program", "`no-such-program` on PATH"), ("pack/none.sh", "`pack/none.sh`")] {
+            let s = space(SCRIPT);
+            s.edit("pack/robin.toml", "\"{sh}\"", &format!("{program:?}"));
+            let said = fails(&s, &["debug:pack"]);
+            assert!(said.contains(&format!("pack/robin.toml: product `pack`: there is no program {why}")), "{said}");
+            assert!(!s.root.join(".robin/out/debug/prog").exists());
+        }
+    }
+
+    #[test]
+    fn two_runs_with_different_options_leave_one_whole_product() {
+        let s = space("echo $1 > $2/pack.txt\nsleep 0.1\nmkdir $2/sub\necho $1 > $2/sub/size.txt\n");
+        s.edit("pack/robin.toml", "{prog}", "{greeting}");
+        for _ in 0..3 {
+            let run = |word: &str| s.command(&["debug:pack", "--option", &format!("greeting={word}")]).spawn().unwrap();
+            for mut run in [run("hello"), run("goodbye"), run("hello")] {
+                assert!(run.wait().unwrap().success());
+            }
+            assert_eq!(s.read(".robin/out/debug/pack.txt"), s.read(".robin/out/debug/sub/size.txt"));
+        }
     }
 
     #[test]

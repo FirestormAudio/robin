@@ -513,9 +513,13 @@ outputs = ["app.img", "app.map"]
 `{name}` in `run` and `env` is the full path of an executable, plugin, link list or [tool](#tools) of that name, and
 `{jobs}` is how many jobs the command may run at once.
 
-Robin does not know what the command reads, so it runs every time. The files of the last time are removed before
-anything is built: what is there afterwards is new, and if something fails, nothing is there. Only a mistake in the
-request or in a `robin.toml`, for which Robin exits with 2, leaves them.
+Robin does not know what the command reads, so it runs every time. Different products, and the same product in different
+builds, can be made at the same time: if the command keeps files outside `{out}`, they need to be in different places.
+An output that is a link becomes a copy of the file it leads to.
+
+The files of the last time are removed before anything is built: what is there afterwards is new, and if something
+fails, nothing is there. Only a mistake in the request or in a `robin.toml`, for which Robin exits with 2, may leave
+them.
 
 ## Tests
 

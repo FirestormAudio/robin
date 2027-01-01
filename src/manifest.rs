@@ -297,7 +297,16 @@ impl Product {
                 || ws.is_known_early(name)
         };
         match self.names().iter().find(|name| !is_known(name)) {
-            Some(unknown) => fail!("{}: product `{name}`: there is nothing called `{unknown}`", self.file),
+            Some(other) => {
+                let is_there = BUILT_IN.contains(&other.as_str())
+                    || ws.commands.contains_key(other)
+                    || ws.products.contains_key(other)
+                    || ws.libraries.contains_key(other);
+                if is_there {
+                    fail!("{}: product `{name}`: products cannot have `{{{other}}}`", self.file);
+                }
+                fail!("{}: product `{name}`: there is nothing called `{other}`", self.file)
+            }
             None => Ok(()),
         }
     }
@@ -846,11 +855,13 @@ impl Top {
         }
         // A product stands for what it names. That may be in a dependency that brings a manifest of its own.
         let is_wanted = |name: &str| wanted.is_none_or(|wanted| wanted.contains(name));
+        let mut named = BTreeSet::new();
         for product in products.iter().filter(|(name, _)| is_wanted(name)).map(|(_, product)| product) {
             let texts = || product.run.iter().chain(product.env.values()).map(|t| t.as_str());
             now.texts.extend(texts());
-            now.deps.extend(texts().flat_map(in_braces).filter(|name| !self.has_early(name)));
+            named.extend(product.names().into_iter().filter(|name| !self.has_early(name)));
         }
+        now.deps.extend(named.iter().map(|name| name.as_str()));
         for platform in self.platform.values() {
             now.presets.extend(platform.use_.iter().map(|t| t.as_str()));
             let flags = [&platform.flags, &platform.cxx_flags, &platform.c_flags, &platform.defines];

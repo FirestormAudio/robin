@@ -32,6 +32,7 @@ mod link;
 mod link_list;
 mod plan;
 mod product;
+pub use product::clear_recorded;
 pub mod query;
 
 pub(crate) use commands::find_tool;
@@ -86,8 +87,11 @@ pub struct Ran {
 
 pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Result<Report> {
     let cache = Cache::open(&options.cache)?;
-    product::clear(&ws.root, &requests)?;
-    let tools = product::tools(ws, &requests)?;
+    product::clear(&ws.root, &cache, &requests)?;
+    let tools = product::tools(ws, &requests);
+    if let Some(Err(e)) = tools.values().find(|found| found.is_err()).filter(|_| !options.keep_going) {
+        fail!("{e}");
+    }
     let ((units, failures), mut report, placed) =
         session(ws, options, &cache, options.keep_going, |runner| runner.build(&requests, &tools))?;
     if failures.is_empty() {
@@ -309,8 +313,11 @@ struct Generated {
 }
 
 impl Runner<'_> {
-    fn build(&self, requests: &[Request], tools: &product::Tools) -> Result<(usize, Vec<String>)> {
+    fn build(&self, requests: &[Request], tools: &product::AllTools) -> Result<(usize, Vec<String>)> {
         self.forget_problems();
+        for e in tools.values().filter_map(|found| found.as_ref().err()) {
+            self.go_on_without(Error(e.clone()))?;
+        }
         let mut plans = Vec::new();
         for request in requests {
             let ready = || -> Result<Planned> {
@@ -364,19 +371,24 @@ impl Runner<'_> {
         });
         // If something was lost, all of this is done again.
         if (failures.is_empty() || self.options.keep_going) && !self.lost.load(Ordering::Relaxed) {
-            let mut products: Vec<(&Planned, &String)> = Vec::new();
+            let mut products: Vec<(&Planned, &String, &product::Tools)> = Vec::new();
             for plan in &plans {
                 let failed = |i: &usize| std::ptr::eq(all[*i].0, plan) && !is_made[*i].load(Ordering::Relaxed);
                 let failed: HashSet<&str> = (0..all.len()).filter(failed).map(|i| all[i].1.subject.as_str()).collect();
-                let has_all = |name: &&String| {
-                    plan.resolved.products[*name].names().iter().all(|need| !failed.contains(need.as_str()))
-                };
-                products.extend(plan.products.iter().filter(has_all).map(|name| (plan, name)));
+                for name in &plan.products {
+                    let names = plan.resolved.products[name].names();
+                    let found = tools.get(&(plan.build.clone(), name.clone()));
+                    if let Some(Ok(tools)) = found.filter(|_| !names.iter().any(|need| failed.contains(need.as_str())))
+                    {
+                        products.push((plan, name, tools));
+                    }
+                }
             }
             if !products.is_empty() {
                 let none = vec![vec![]; products.len()];
                 failures.extend(schedule(&none, self.options.jobs, self.options.keep_going, |i| {
-                    self.product(products[i].0, products[i].1, tools)
+                    let (plan, name, tools) = products[i];
+                    self.product(plan, name, tools)
                 }));
             }
         }

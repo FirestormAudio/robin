@@ -65,6 +65,7 @@ find = ["sh"]
 run = ["{sh}", "server/build.sh", "{out}", "{jobs}"]
 env.APP_LIST = "{app}"
 outputs = ["server"]
+only = ["release"]
 ```
 
 ```sh
@@ -73,6 +74,9 @@ set -e
 cargo build --release --manifest-path server/Cargo.toml --target-dir server/target --jobs "$2"
 cp server/target/release/server "$1"
 ```
+
+`only` keeps it to one build. Several that run at once would share the folder `server/target`, and one of them could
+copy the program of another.
 
 The package's build script links the program with what the list names. It uses the crate `serde_json`:
 

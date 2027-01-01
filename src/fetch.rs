@@ -17,6 +17,8 @@ pub struct Fetcher<'a> {
     root: &'a Path,
     cache: &'a Cache,
     files: Files,
+    /// What to do before anything is fetched that is not here yet.
+    before: &'a dyn Fn() -> Result<()>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -54,8 +56,8 @@ struct Packed {
 
 impl<'a> Fetcher<'a> {
     /// With `rehash`, it reads every file again to see whether it is as it should be.
-    pub fn new(root: &'a Path, cache: &'a Cache, rehash: bool) -> Fetcher<'a> {
-        Fetcher { root, cache, files: Files::open(root, rehash) }
+    pub fn new(root: &'a Path, cache: &'a Cache, rehash: bool, before: &'a dyn Fn() -> Result<()>) -> Fetcher<'a> {
+        Fetcher { root, cache, files: Files::open(root, rehash), before }
     }
 
     /// Makes the dependency's folder what the manifest says it is.
@@ -91,8 +93,12 @@ impl<'a> Fetcher<'a> {
             }
             Ok(true)
         };
-        let mut waiting = false;
+        let (mut waiting, mut begun) = (false, false);
         while !place()? {
+            if !begun {
+                (self.before)()?;
+                begun = true;
+            }
             let Some(_claim) = claims.try_claim(key)? else {
                 if !waiting {
                     eprintln!("waiting for another Robin to fetch {name}");

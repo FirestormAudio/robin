@@ -45,7 +45,10 @@ impl Runner<'_> {
         let plan = || {
             let mut resolved = resolve::resolve(self.ws, build, overrides)?;
             query::singly(&mut resolved);
-            let targets = everything(self.ws, &resolved);
+            let mut targets = everything(self.ws, &resolved);
+            // A product's program can be that of a dependency.
+            let needs = resolved.products.keys().flat_map(|name| self.ws.products[name].needs(self.ws));
+            targets.extend(needs.filter(|need| !targets.contains(need)).collect::<BTreeSet<_>>());
             self.plan(&Request { resolved, targets, products: vec![] })
         };
         let failed = plan().err();

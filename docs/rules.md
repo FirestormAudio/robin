@@ -2,7 +2,7 @@
 
 A rule is a kind of target that a workspace defines itself. It is a function, written in
 [Starlark](https://github.com/bazelbuild/starlark/blob/master/spec.md), that turns the attributes in a `robin.toml` into
-generated files, libraries, executables, commands and tests.
+generated files, libraries, executables, commands, tests and products.
 
 ## An example
 
@@ -86,12 +86,13 @@ workspace's root.**
 | `ctx.library(name, ...)` | Makes a library |
 | `ctx.executable(name, ...)` | Makes an executable |
 | `ctx.test(name, ...)` | Makes a test |
+| `ctx.product(name, ...)` | Makes a product |
 
 Name every file that a command reads in `inputs`, or in a depfile that it writes. Robin runs the command again only if
 one of those changes, or a file that `run` itself names. A folder in `run` does not count: list its files, as in `inputs
 = ["data/**"]`. `robin build --check-inputs` tells you what is missing.
 
-The last three take the [settings](manifest.md#targets) that a `robin.toml` has for the same kind of target. For
+The last four take the [settings](manifest.md#targets) that a `robin.toml` has for the same kind of target. For
 libraries and executables that includes `when`:
 
 ```python

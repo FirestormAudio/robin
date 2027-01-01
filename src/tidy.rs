@@ -5,7 +5,7 @@ use crate::files::{Hash, write_whole};
 use crate::layout::{self, since};
 use crate::manifest::{Product, Workspace};
 use crate::schedule::AGAIN;
-use crate::{Result, thin};
+use crate::{Error, Result, thin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
@@ -32,6 +32,10 @@ const PRODUCT: &str = "\0product ";
 /// How the record names the product `name`.
 pub fn of_product(name: &str) -> String {
     format!("{PRODUCT}{name}")
+}
+
+pub fn is_product(owner: &str) -> bool {
+    owner.starts_with(PRODUCT)
 }
 
 /// The file in a folder of Cargo's that says when it was last used.
@@ -226,6 +230,70 @@ pub fn placed(root: &Path, cache: &Cache, build: &str, new: Placed) {
     }
 }
 
+/// Waits until nobody else changes the record of `build`, or moves or removes what is on it, and keeps others from it.
+pub fn placing(root: &Path, claims: &Claims, build: &str) -> Result<Claim> {
+    let folder = root.join(layout::OUT).join(build);
+    let key = Hash::of(&[b"placing", folder.display().to_string().as_bytes()]);
+    loop {
+        if let Some(claim) = claims.try_claim(key)? {
+            return Ok(claim);
+        }
+        std::thread::sleep(AGAIN);
+    }
+}
+
+fn read_record(root: &Path, build: &str) -> Placed {
+    let bytes = std::fs::read(root.join(layout::PLACED).join(build)).ok();
+    bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+fn write_record(root: &Path, cache: &Cache, build: &str, now: &Placed) -> Result<()> {
+    let _ = std::fs::create_dir_all(root.join(layout::TMP));
+    let aside = root.join(layout::TMP).join(cache.scratch_name());
+    let bytes = serde_json::to_vec(now).expect("it is only text");
+    write_whole(&root.join(layout::PLACED).join(build), &bytes, &aside)
+}
+
+/// Puts `new` on the record of `build`, for whoever holds the claim of `placing`.
+pub fn record(root: &Path, cache: &Cache, build: &str, new: Placed) -> Result<()> {
+    let before = read_record(root, build);
+    let mut now = before.clone();
+    now.extend(new);
+    if now == before { Ok(()) } else { write_record(root, cache, build, &now) }
+}
+
+/// Removes the outputs of `build` for which `is_old` holds, given the path and the owner, and takes them off the
+/// record. `also` may be there without being on it.
+pub fn clear(root: &Path, cache: &Cache, build: &str, also: Placed, is_old: impl Fn(&str, &str) -> bool) -> Result<()> {
+    let _claim = placing(root, &Claims::new(cache), build)?;
+    let before = read_record(root, build);
+    let mut all = also;
+    all.extend(before.clone());
+    let (old, now): (Placed, Placed) = all.into_iter().partition(|(file, owner)| is_old(file, owner));
+    for file in old.keys() {
+        let removed = remove_output(&root.join(layout::OUT).join(build), file);
+        removed.map_err(|e| Error(format!("cannot remove {}: {e}", layout::output(build, file))))?;
+    }
+    if now == before { Ok(()) } else { write_record(root, cache, build, &now) }
+}
+
+/// Removes `file` from `folder`, and its own folders too if nothing else is in them. It may not be there.
+fn remove_output(folder: &Path, file: &str) -> std::io::Result<()> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let path = folder.join(file);
+    // Where a file was, there may be a folder now.
+    if !path.symlink_metadata().is_ok_and(|about| about.is_dir()) {
+        match std::fs::remove_file(&path) {
+            Err(e) if ![NotFound, NotADirectory].contains(&e.kind()) => return Err(e),
+            _ => {}
+        }
+    }
+    let inner = path.ancestors().take_while(|dir| *dir != folder);
+    // Neither is a folder that is not there a reason to leave the one around it.
+    inner.for_each(|dir| _ = std::fs::remove_dir(dir));
+    Ok(())
+}
+
 /// Whether `build` still has the file `path` from `owner`, as the record names it.
 pub fn is_wanted(ws: &Workspace, build: &str, path: &str, owner: &str) -> bool {
     let has = |target: &str| ws.libraries.get(target).filter(|l| ws.is_in(build, &l.settings.only));
@@ -253,35 +321,28 @@ pub fn outputs(
         let _ = std::fs::remove_file(root.join(layout::WHY).join(build));
     }
     let records = root.join(layout::PLACED);
+    let claims = Claims::new(cache);
     let mut builds: BTreeSet<String> = new.keys().cloned().collect();
     builds.extend(names(&records));
     for build in builds {
-        let (record, folder) = (records.join(&build), root.join(layout::OUT).join(&build));
-        let read = |bytes: Vec<u8>| serde_json::from_slice::<Placed>(&bytes).ok();
-        let before = std::fs::read(&record).ok().and_then(read).unwrap_or_default();
+        let Ok(_claim) = placing(root, &claims, &build) else { continue };
+        let folder = root.join(layout::OUT).join(&build);
+        let before = read_record(root, &build);
         let mut now = before.clone();
         now.extend(new.remove(&build).unwrap_or_default());
         now.retain(|file, owner| {
             if has_build(&build) && is_wanted(&build, file, owner) {
                 return true;
             }
-            let path = folder.join(file);
             // One that cannot be removed now, such as a program that runs, stays on record.
-            if std::fs::remove_file(&path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
-                return true;
-            }
-            // Its folders go too, if nothing else is in them.
-            let inner = path.ancestors().skip(1).take_while(|dir| *dir != folder);
-            inner.take_while(|dir| std::fs::remove_dir(dir).is_ok()).for_each(drop);
-            false
+            remove_output(&folder, file).is_err()
         });
         if now.is_empty() {
-            let _ = std::fs::remove_file(&record);
+            let _ = std::fs::remove_file(records.join(&build));
             // If anything else is in it, it stays.
             let _ = std::fs::remove_dir(&folder);
         } else if now != before {
-            let aside = root.join(layout::TMP).join(cache.scratch_name());
-            let _ = write_whole(&record, &serde_json::to_vec(&now).unwrap_or_default(), &aside);
+            let _ = write_record(root, cache, &build, &now);
         }
     }
 }
