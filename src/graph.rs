@@ -152,8 +152,7 @@ pub fn plan(
 
     // Each round finds the modules the last round's jobs import, and scans those needed with new flags.
     let mut done = 0;
-    // Found once an import is of none of the pool's.
-    let mut others: Option<HashMap<String, &Unit>> = None;
+    let mut elsewhere = Elsewhere::new(resolved, &pool);
     let mut errors: Vec<String> = Vec::new();
     while done < planner.jobs.len() {
         let round = done..planner.jobs.len();
@@ -167,14 +166,11 @@ pub fn plan(
                         continue;
                     }
                     None => {
-                        let others = others.get_or_insert_with(|| {
-                            let so_far = problems.map_or(0, |p| p.lock().unwrap().len());
-                            let found = modules_elsewhere(resolved, &pool, scan);
-                            // Those of other libraries' scans are not asked for.
-                            problems.inspect(|p| p.lock().unwrap().truncate(so_far));
-                            found
-                        });
-                        Err(planner.unknown(&planner.jobs[job], &module, others, std))
+                        let so_far = problems.map_or(0, |p| p.lock().unwrap().len());
+                        let found = elsewhere.find(&module, scan);
+                        // Those of other libraries' scans are not asked for.
+                        problems.inspect(|p| p.lock().unwrap().truncate(so_far));
+                        Err(planner.unknown(&planner.jobs[job], &module, found, std))
                     }
                     Some(provider) => planner
                         .check_listed(&planner.jobs[job], provider.unit, &module, std)
@@ -226,7 +222,14 @@ pub fn plan(
         }
         let wanted: Vec<(Vec<String>, &Unit)> =
             foreign.iter().map(|(i, u)| (planner.jobs[*i].flags.clone(), *u)).collect();
-        let scans = scan(&wanted.iter().map(|(f, unit)| Wanted { unit, context_flags: f }).collect::<Vec<_>>())?;
+        let wanted: Vec<Wanted> = wanted.iter().map(|(f, unit)| Wanted { unit, context_flags: f }).collect();
+        let scans = match scan(&wanted) {
+            Ok(scans) => scans,
+            Err(e) => {
+                errors.push(e.0);
+                break;
+            }
+        };
         for ((index, unit), scan) in foreign.into_iter().zip(scans) {
             let job = &mut planner.jobs[index];
             job.context_len = job.flags.len();
@@ -241,21 +244,30 @@ pub fn plan(
     planner.finish(&is_wanted, std)
 }
 
-/// The modules of the libraries that are not in `pool`, with their sources.
-fn modules_elsewhere<'a>(
-    resolved: &'a Resolved,
-    pool: &BTreeSet<&str>,
-    scan: &mut ScanAll,
-) -> HashMap<String, &'a Unit> {
-    let mut found = HashMap::new();
-    for unit in resolved.libraries.iter().filter(|l| !pool.contains(l.name.as_str())).flat_map(|l| &l.units) {
-        // One by one, as some may not even be there to scan.
-        let scans = scan(&[Wanted { unit, context_flags: &unit.context_flags }]);
-        if let Some(module) = scans.ok().and_then(|mut scans| scans.pop()?.provides) {
-            found.entry(module).or_insert(unit);
-        }
+/// The modules of the libraries outside a plan, scanned only as far as it takes to find those asked for.
+struct Elsewhere<'a> {
+    unseen: Box<dyn Iterator<Item = &'a Unit> + 'a>,
+    seen: HashMap<String, &'a Unit>,
+}
+
+impl<'a> Elsewhere<'a> {
+    fn new(resolved: &'a Resolved, pool: &'a BTreeSet<&str>) -> Elsewhere<'a> {
+        let others = resolved.libraries.iter().filter(|l| !pool.contains(l.name.as_str()));
+        Elsewhere { unseen: Box::new(others.flat_map(|l| &l.units)), seen: HashMap::new() }
     }
-    found
+
+    /// The source of `module`.
+    fn find(&mut self, module: &str, scan: &mut ScanAll) -> Option<&'a Unit> {
+        while !self.seen.contains_key(module) {
+            let unit = self.unseen.next()?;
+            // One by one, as some may not even be there to scan.
+            let scans = scan(&[Wanted { unit, context_flags: &unit.context_flags }]);
+            if let Some(module) = scans.ok().and_then(|mut scans| scans.pop()?.provides) {
+                self.seen.entry(module).or_insert(unit);
+            }
+        }
+        self.seen.get(module).copied()
+    }
 }
 
 /// `wanted`'s libraries, and all those they depend on.
@@ -364,9 +376,9 @@ impl<'a> Planner<'a> {
         Err(Trouble::Missing(Missing { target: target.name.clone(), provider: provider.library.clone(), text }))
     }
 
-    /// Why there is no `module`, which nothing in the pool provides. One of `others` may.
-    fn unknown(&self, job: &Job, module: &str, others: &HashMap<String, &Unit>, std: &StdModules) -> Trouble {
-        if let Some(Err(trouble)) = others.get(module).map(|unit| self.check_listed(job, unit, module, std)) {
+    /// Why there is no `module`, which nothing in the pool provides. `found` is a source elsewhere that does.
+    fn unknown(&self, job: &Job, module: &str, found: Option<&Unit>, std: &StdModules) -> Trouble {
+        if let Some(Err(trouble)) = found.map(|unit| self.check_listed(job, unit, module, std)) {
             return trouble;
         }
         let importer = (self.importer)(&job.unit.source, module);
@@ -699,6 +711,39 @@ mod tests {
     fn unknown_module_names_the_importer() {
         let e = error("a: a.cpp<ghost");
         assert!(e.contains("a.cpp") && e.contains("ghost"), "{e}");
+    }
+
+    /// Plans `c` and says what is wrong, and which sources it scanned. Those of `broken` cannot be with `-marm`.
+    fn failure(text: &str, broken: &str) -> (String, Vec<String>) {
+        let (resolved, scans) = build(text);
+        let mut scanned = Vec::new();
+        let asks = Asks { importer: &|source, _| source.into(), problems: None, missing: &Mutex::default() };
+        let mut scan_all = |all: &[Wanted]| {
+            let one = |w: &Wanted| {
+                scanned.push(w.unit.source.clone());
+                if w.unit.source == broken && w.context_flags.contains(&"-marm".to_string()) {
+                    fail!("cannot scan {broken}");
+                }
+                Ok(scans[&w.unit.source].clone())
+            };
+            all.iter().map(one).collect()
+        };
+        let nodes = plan(Hash::of(&[]), &resolved, &["c".into()], &StdModules::default(), &mut scan_all, &asks);
+        let e = nodes.expect_err("it is wrong").to_string();
+        (e, scanned)
+    }
+
+    #[test]
+    fn the_search_for_a_module_ends_where_it_is() {
+        let (e, scanned) = failure("a: a.cppm=a; b: b.cppm=b; z: z.cppm=z; c: c.cpp<b d.cpp<a", "");
+        assert!(e.contains("deps = [\"a\"]") && e.contains("deps = [\"b\"]"), "{e}");
+        assert_eq!(scanned, ["c.cpp", "d.cpp", "a.cppm", "b.cppm"]);
+    }
+
+    #[test]
+    fn a_scan_that_fails_hides_no_import_problem() {
+        let (e, _) = failure("a: a.cppm=a; x: x.cppm=x; c!-marm>x: c.cpp<a d.cpp<x", "x.cppm");
+        assert!(e.contains("deps = [\"a\"]") && e.contains("\nerror: cannot scan x.cppm"), "{e}");
     }
 
     #[test]

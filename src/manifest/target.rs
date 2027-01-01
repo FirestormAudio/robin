@@ -73,6 +73,8 @@ pub struct Declared {
     pub file: String,
     pub kind: String,
     pub name: String,
+    /// What a rule takes for its `deps` if it has none.
+    pub deps: Vec<String>,
 }
 
 pub struct Library {
@@ -103,7 +105,7 @@ pub enum Intent {
 }
 
 /// What a library, a preset or a `when` block can say. Paths are relative to the root once loaded.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Settings {
     #[serde(rename = "use")]
@@ -154,14 +156,14 @@ pub struct Settings {
 }
 
 /// What an entry in a list of files stands for.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Found {
     /// The entry, for messages.
     pub entry: String,
     pub files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Public {
     pub defines: Vec<String>,
@@ -169,7 +171,7 @@ pub struct Public {
     pub system_include_dirs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FileSettings {
     pub flags: Vec<String>,

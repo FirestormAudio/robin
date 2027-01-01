@@ -326,11 +326,15 @@ fn check(args: &CheckArgs) -> Outcome<bool> {
         eprintln!("passed over `{build}`, which is for {}", ws.builds[build].hosts.join(" and "));
     }
     let overrides = overrides(&args.common).map_err(mistake)?;
+    // Otherwise it would be a problem of each build.
+    let is_right = |(name, value): (&String, &String)| ws.option(name)?.read(name, value).map(|_| ());
+    overrides.iter().try_for_each(is_right).map_err(mistake)?;
     let options = options(&args.common, true).map_err(mistake)?;
     let look = |ws: &manifest::Workspace| exec::check::check(ws, &builds, &overrides, &options);
     let fix::Fixed { problems, report, refused } = match args.fix {
         true => {
-            let load = || load(&args.common, None).map_err(|(e, _)| e);
+            let load =
+                |file: &str, text: &str| load_instead(&args.common, None, Some((file, text))).map_err(|(e, _)| e);
             fix::fix(ws, &overrides, look, load).map_err(failure)?
         }
         false => {
@@ -485,6 +489,15 @@ fn check_targets<'t>(ws: &manifest::Workspace, mut targets: impl Iterator<Item =
 }
 
 fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
+    load_instead(args, targets, None)
+}
+
+/// Loads the workspace as if the robin.toml that `instead` names had the text there.
+fn load_instead(
+    args: &CommonArgs,
+    targets: Option<BTreeSet<String>>,
+    instead: Option<(&str, &str)>,
+) -> Outcome<manifest::Workspace> {
     let root = manifest::open(&args.directory).map_err(mistake)?;
     let limit = cache_limit().map_err(mistake)?;
     let cache = Cache::open(&cache_folder().map_err(mistake)?).map_err(failure)?;
@@ -492,7 +505,7 @@ fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifes
     cache.sweep(&root.join(layout::TMP));
     let fetcher = Fetcher::new(&root, &cache, args.rehash);
     let (mut fetched, mut failed) = (false, false);
-    let ws = manifest::load_with(&root, targets.as_ref(), &mut |name, what| {
+    let ws = manifest::load_with(&root, targets.as_ref(), instead, &mut |name, what| {
         fetched = true;
         fetcher.fetch(name, what).inspect_err(|_| failed = true)
     });

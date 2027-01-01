@@ -308,17 +308,23 @@ const NAME: &str = "robin.toml";
 
 /// Loads the workspace at `root`, without any dependencies it would fetch.
 pub fn load(root: &Path) -> Result<Workspace> {
-    load_with(root, None, &mut |name, _| fail!("`{name}` has not been fetched"))
+    load_with(root, None, None, &mut |name, _| fail!("`{name}` has not been fetched"))
 }
 
 /// Loads the workspace at `root`. `fetch` is called for each dependency that `wanted`, or all of the workspace's own
-/// targets, may use in any build, and has to put its files in place.
+/// targets, may use in any build, and has to put its files in place. `instead` is a robin.toml and the text to take for
+/// it.
 pub fn load_with(
     root: &Path,
     wanted: Option<&BTreeSet<String>>,
+    instead: Option<(&str, &str)>,
     fetch: &mut dyn FnMut(&str, &Fetch) -> Result<()>,
 ) -> Result<Workspace> {
     let root = open(root)?;
+    let read = |root: &Path, file: &str| match instead {
+        Some((other, text)) if other == file => Ok(text.to_string()),
+        _ => read(root, file),
+    };
     let mut trees = vec![Tree::new(&root, files::walk(&root)?)];
     let mut top = Top::default();
     let mut manifests = Vec::new();
@@ -430,7 +436,7 @@ pub fn load_with(
             commands.insert(name, command);
         }
         for (kind, name, settings) in targets.all {
-            let own = || Declared { file: file.clone(), kind: kind.key().into(), name: name.clone() };
+            let own = || Declared { file: file.clone(), kind: kind.key().into(), name: name.clone(), deps: vec![] };
             let declared = declared.clone().unwrap_or_else(own);
             let (dir, file) = (dir.clone(), file.clone());
             let library = Library { kind, declared, dir, file, fetched: from.is_some(), settings };
@@ -681,7 +687,9 @@ impl Top {
         let is_option = |key: &String| rule.attributes[key].kind == Type::Option;
         let options = values.keys().filter(|key| is_option(key)).cloned().collect();
         let at = |e: Error| Error(format!("{file}: {what}: {e}"));
-        let declared = Some(Declared { file: file.into(), kind: kind.clone(), name: name.clone() });
+        let deps = rule.attributes.get("deps").and_then(|deps| deps.default.as_ref()?.as_array());
+        let deps = deps.into_iter().flatten().filter_map(|dep| Some(dep.as_str()?.to_string())).collect();
+        let declared = Some(Declared { file: file.into(), kind: kind.clone(), name: name.clone(), deps });
         let call = Call { rule: kind, name, folder: dir.into(), attributes: values, options };
         let made = rules.call(&call).map_err(at)?;
         for (path, text) in made.files {

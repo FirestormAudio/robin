@@ -17,39 +17,34 @@ pub struct Fixed {
 }
 
 /// Adds each library that is missing to the robin.toml of the target that needs it, for as long as there are more.
-/// `look` finds the problems of a workspace and `load` reads it again. What makes that fail, or makes a build wrong that
-/// was not, is undone.
+/// `look` finds the problems of a workspace, and `load` reads it with another text for one of its files. What makes
+/// that fail, or makes a build wrong that was not, is not written.
 pub fn fix(
     mut ws: Workspace,
     overrides: &BTreeMap<String, String>,
     look: impl Fn(&Workspace) -> Result<(Vec<Problem>, Report)>,
-    load: impl Fn() -> Result<Workspace>,
+    load: impl Fn(&str, &str) -> Result<Workspace>,
 ) -> Result<Fixed> {
     let mut refused = BTreeMap::new();
     let mut tried = BTreeSet::new();
     loop {
         let (problems, report) = look(&ws)?;
-        let before = tried.clone();
         let mut is_changed = false;
         for missing in problems.iter().filter_map(|problem| problem.missing.as_ref()) {
             let (target, provider) = (&missing.target, &missing.provider);
-            let key = (target.clone(), provider.clone());
-            let Declared { file, kind, name } = ws.libraries[target].declared.clone();
-            if !tried.insert(key.clone()) {
-                // It was added, and a rule did not pass it on.
-                if before.contains(&key) {
-                    let why = || Error(format!("{file}: `deps` of `{kind}.{name}` lists it already"));
-                    refused.entry(key).or_insert_with(why);
-                }
+            if !tried.insert((target.clone(), provider.clone())) {
                 continue;
             }
             match add(&ws, target, provider, overrides, &load) {
-                Ok(changed) => {
+                Ok(Some(changed)) => {
                     ws = changed;
                     is_changed = true;
+                    let Declared { file, kind, name, .. } = &ws.libraries[target].declared;
                     eprintln!("{file}: {kind} `{name}` now lists `{provider}`");
                 }
-                Err(e) => _ = refused.insert(key, e),
+                // Another target of the same rule got it in this round.
+                Ok(None) => {}
+                Err(e) => _ = refused.insert((target.clone(), provider.clone()), e),
             }
         }
         if !is_changed {
@@ -58,36 +53,39 @@ pub fn fix(
     }
 }
 
-/// Adds `provider` to what `target` lists, and returns the workspace as it is then. Changes nothing if it fails.
+/// Adds `provider` to what `target` lists, and returns the workspace as it is then, or None if it was added for another
+/// target already. The file is written last, so it is never wrong, even if the run is stopped.
 fn add(
     ws: &Workspace,
     target: &str,
     provider: &str,
     overrides: &BTreeMap<String, String>,
-    load: impl Fn() -> Result<Workspace>,
-) -> Result<Workspace> {
-    let Declared { file, kind, name } = &ws.libraries[target].declared;
-    if layout::is_own(file) {
-        fail!("{file} is not the workspace's own");
-    }
+    load: impl Fn(&str, &str) -> Result<Workspace>,
+) -> Result<Option<Workspace>> {
+    let library = &ws.libraries[target];
+    let Declared { file, kind, name, .. } = &library.declared;
     let cannot_read = |e| Error(format!("cannot read {file}: {e}"));
     // The file itself, if this is a link to it.
     let path = ws.root.join(file).canonicalize().map_err(cannot_read)?;
-    let before = std::fs::read_to_string(&path).map_err(cannot_read)?;
-    let after = with_dep(&before, kind, name, provider).map_err(|e| Error(format!("{file}: {e}")))?;
-    let aside = path.with_added_extension(std::process::id().to_string());
-    let wrong = wrong_builds(ws, overrides);
-    write_whole(&path, after.as_bytes(), &aside)?;
-    let changed = load().and_then(|changed| {
-        match wrong_builds(&changed, overrides).into_iter().find(|(build, _)| !wrong.contains_key(build)) {
-            Some((_, e)) => Err(e),
-            None => Ok(changed),
-        }
-    });
-    if changed.is_err() {
-        write_whole(&path, before.as_bytes(), &aside)?;
+    let root = ws.root.canonicalize().map_err(cannot_read)?;
+    if layout::is_own(file) || path.starts_with(root.join(".robin")) {
+        fail!("{file} is not the workspace's own");
     }
-    changed
+    let before = std::fs::read_to_string(&path).map_err(cannot_read)?;
+    let after = with_dep(&before, &library.declared, provider).map_err(|e| Error(format!("{file}: {e}")))?;
+    if after == before && library.settings.deps.iter().any(|dep| dep == provider) {
+        return Ok(None);
+    }
+    let changed = load(file, &after)?;
+    if changed.libraries.get(target).is_none_or(|changed| changed.settings == library.settings) {
+        fail!("{file}: {kind} `{name}` does not pass its `deps` on to `{target}`");
+    }
+    let wrong = wrong_builds(ws, overrides);
+    if let Some((_, e)) = wrong_builds(&changed, overrides).into_iter().find(|(build, _)| !wrong.contains_key(build)) {
+        return Err(e);
+    }
+    write_whole(&path, after.as_bytes(), &path.with_added_extension(std::process::id().to_string()))?;
+    Ok(Some(changed))
 }
 
 /// The builds that contradict themselves, each with what is wrong.
@@ -95,8 +93,12 @@ fn wrong_builds(ws: &Workspace, overrides: &BTreeMap<String, String>) -> BTreeMa
     ws.builds.keys().filter_map(|b| Some((b.clone(), resolve::resolve(ws, b, overrides).err()?))).collect()
 }
 
-/// `text`, a robin.toml, with `dep` added to the `deps` of `[kind.name]`.
-pub fn with_dep(text: &str, kind: &str, name: &str, dep: &str) -> Result<String> {
+/// `text`, a robin.toml, with `dep` added to the `deps` of the table `to`.
+pub fn with_dep(text: &str, to: &Declared, dep: &str) -> Result<String> {
+    let Declared { kind, name, deps, .. } = to;
+    let (kind, name) = (kind.as_str(), name.as_str());
+    // Without these, the table would lose what it has by default.
+    let default = || Array::from_iter(deps);
     let mut document: DocumentMut = text.parse().map_err(|e| Error(format!("{e}")))?;
     let Some(item) = document.get_mut(kind).and_then(|kind| kind.get_mut(name)) else {
         fail!("there is no table `{kind}.{name}`")
@@ -107,10 +109,10 @@ pub fn with_dep(text: &str, kind: &str, name: &str, dep: &str) -> Result<String>
         // The space before the brace is kept with the last value.
         let last = table.iter_mut().last().map(|(_, value)| value.decor_mut());
         let space = last.and_then(|decor| Some((decor.suffix()?.as_str()?.to_string(), decor.set_suffix("")).0));
-        table.insert("deps", Value::from(Array::new()).decorated(" ", space.unwrap_or_default()));
+        table.insert("deps", Value::from(default()).decorated(" ", space.unwrap_or_default()));
     }
     let Some(table) = item.as_table_like_mut() else { fail!("`{kind}.{name}` is not a table") };
-    let Some(list) = table.entry("deps").or_insert(toml_edit::value(Array::new())).as_array_mut() else {
+    let Some(list) = table.entry("deps").or_insert(toml_edit::value(default())).as_array_mut() else {
         fail!("`deps` is not a list")
     };
     if list.iter().any(|entry| entry.as_str() == Some(dep)) {
@@ -143,9 +145,13 @@ fn push(list: &mut Array, entry: &str) {
 mod tests {
     use super::*;
 
+    fn x() -> Declared {
+        Declared { file: "robin.toml".into(), kind: "library".into(), name: "x".into(), deps: vec![] }
+    }
+
     fn becomes(before: &str, after: &str) {
-        assert_eq!(with_dep(before, "library", "x", "new").unwrap(), after);
-        assert_eq!(with_dep(after, "library", "x", "new").unwrap(), after, "it is listed already");
+        assert_eq!(with_dep(before, &x(), "new").unwrap(), after);
+        assert_eq!(with_dep(after, &x(), "new").unwrap(), after, "it is listed already");
     }
 
     #[test]
@@ -185,22 +191,22 @@ mod tests {
 
     #[test]
     fn a_table_that_is_not_there_is_an_error() {
-        assert!(with_dep("[library.y]\n", "library", "x", "new").is_err());
+        assert!(with_dep("[library.y]\n", &x(), "new").is_err());
     }
 
     #[test]
     fn line_ends_stay() {
         let lines = "[library.x]\r\ndeps = [\r\n    \"a\", # first\r\n]\r\n";
         let new = "[library.x]\r\ndeps = [\r\n    \"a\", # first\r\n    \"new\",\r\n]\r\n";
-        assert_eq!(with_dep(lines, "library", "x", "new").unwrap(), new);
+        assert_eq!(with_dep(lines, &x(), "new").unwrap(), new);
         let none = "[library.x]\r\nsources = []\r\n";
         let new = "[library.x]\r\nsources = []\r\ndeps = [\"new\"]\r\n";
-        assert_eq!(with_dep(none, "library", "x", "new").unwrap(), new);
+        assert_eq!(with_dep(none, &x(), "new").unwrap(), new);
     }
 
     #[test]
     fn a_table_on_one_line() {
         let new = "[library]\nx = { sources = [\"a\"], deps = [\"new\"] }\n";
-        assert_eq!(with_dep("[library]\nx = { sources = [\"a\"] }\n", "library", "x", "new").unwrap(), new);
+        assert_eq!(with_dep("[library]\nx = { sources = [\"a\"] }\n", &x(), "new").unwrap(), new);
     }
 }

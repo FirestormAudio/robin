@@ -186,11 +186,60 @@ fn fix_goes_on_if_another_build_is_wrong() {
 #[test]
 fn fix_says_if_a_rule_keeps_the_entry_to_itself() {
     let s = rule(", \"deps\": attr.targets(default = [])", "");
+    let before = s.read("use/robin.toml");
+    for _ in 0..2 {
+        let said = says(&s, &["--fix"], 1);
+        assert!(
+            said.contains(
+                "\n  it cannot be added: use/robin.toml: pair `both` does not pass its `deps` on to `both_made`"
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("now lists"), "{said}");
+        assert_eq!(s.read("use/robin.toml"), before);
+    }
+}
+
+#[test]
+fn fix_keeps_what_a_rule_lists_by_default() {
+    let s = rule(", \"deps\": attr.targets(default = [\"b\"])", ", deps = ctx.attrs.deps");
+    s.put("use/more.cpp", "import b;\nint more() { return b(); }\n");
+    says(&s, &["--fix"], 0);
+    assert_eq!(s.read("use/robin.toml"), "[pair.both]\nsources = [\"*.cpp\"]\ndeps = [\"b\", \"a\"]\n");
+    s.build(&["debug:both_made"]);
+}
+
+/// A run may be stopped at any moment, so what is only tried is never in the file.
+#[cfg(unix)]
+#[test]
+fn fix_writes_only_what_is_right() {
+    use std::os::unix::fs::MetadataExt;
+    let s = space();
+    s.put("la/robin.toml", "[library.a]\nsources = [\"a.cppm\"]\ndeps = [\"c\"]\n");
+    s.put("lc/robin.toml", "[library.c]\nsources = [\"*.cpp\"]\ndeps = [\"b\"]\n");
+    let file = || s.root.join("lc/robin.toml").metadata().unwrap().ino();
+    let before = file();
+    says(&s, &["--fix"], 1);
+    assert_eq!(file(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_follows_no_link_to_what_robin_made() {
+    let s = space();
+    s.put(".robin/x/r.toml", &s.read("lc/robin.toml"));
+    std::fs::remove_file(s.root.join("lc/robin.toml")).unwrap();
+    std::os::unix::fs::symlink("../.robin/x/r.toml", s.root.join("lc/robin.toml")).unwrap();
     let said = says(&s, &["--fix"], 1);
-    assert!(
-        said.contains("\n  it cannot be added: use/robin.toml: `deps` of `pair.both` lists it already\n"),
-        "{said}"
-    );
+    assert!(said.contains("is not the workspace's own"), "{said}");
+    assert!(!s.read(".robin/x/r.toml").contains("deps"));
+}
+
+#[test]
+fn a_wrong_option_is_a_mistake_in_the_request() {
+    let s = space();
+    let said = says(&s, &["--option", "nope=1"], 2);
+    assert!(said.contains("there is no option `nope`") && !said.contains("checked"), "{said}");
 }
 
 #[cfg(unix)]
