@@ -188,6 +188,7 @@ options = { log = "off" }
 | `platform` | The platform |
 | `profile` | The profile |
 | `options` | Values of options in this build |
+| `hosts` | The systems that the build is meant for: `linux`, `macos` or `windows`. Without it, all of them. `robin check` leaves out the builds for other systems, unless you name them |
 
 ## Options
 

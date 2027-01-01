@@ -104,3 +104,103 @@ fn refuses_what_there_is_not() {
     let said = says(&s, &[], 2);
     assert!(said.contains("build `odd`: there is no system `beos` (there is linux, macos, windows)"), "{said}");
 }
+
+#[test]
+fn fix_adds_what_is_missing() {
+    let s = space();
+    s.put("lc/robin.toml", "# Both.\n[library.c]\nsources = [\"*.cpp\"] # all\n");
+    let said = says(&s, &["--fix"], 0);
+    for name in ["a", "b"] {
+        assert!(said.contains(&format!("lc/robin.toml: library `c` now lists `{name}`\n")), "{said}");
+    }
+    assert!(!said.contains("error"), "{said}");
+    let text = s.read("lc/robin.toml");
+    assert_eq!(text, "# Both.\n[library.c]\nsources = [\"*.cpp\"] # all\ndeps = [\"a\", \"b\"]\n");
+    s.build(&["debug:c"]);
+}
+
+#[test]
+fn fix_finds_what_was_hidden() {
+    let s = space();
+    s.put("lc/d.cpp", "int d() { return 1; }\n");
+    s.put("la/a.cppm", "export module a;\nimport b;\nexport int a() { return b(); }\n");
+    says(&s, &["--fix"], 0);
+    assert_eq!(s.read("la/robin.toml"), "[library.a]\nsources = [\"a.cppm\"]\ndeps = [\"b\"]\n");
+    s.build(&["debug:c"]);
+}
+
+/// A rule `pair` that makes a library called `<name>_made`.
+fn rule(attributes: &str, deps: &str) -> Space {
+    let s = space();
+    std::fs::remove_dir_all(s.root.join("lc")).unwrap();
+    s.put("robin.toml", &format!("rules = [\"pair.star\"]\n{}", s.read("robin.toml")));
+    s.put(
+        "pair.star",
+        &format!(
+            "def _pair(ctx):\n    ctx.library(ctx.name + \"_made\", sources = ctx.attrs.sources{deps})\n\n\
+             pair = rule(implementation = _pair, attrs = {{\"sources\": attr.sources(){attributes}}})\n"
+        ),
+    );
+    s.put("use/robin.toml", "[pair.both]\nsources = [\"*.cpp\"]\n");
+    s.put("use/use.cpp", "import a;\nint use() { return a(); }\n");
+    s
+}
+
+#[test]
+fn fix_goes_to_the_table_of_a_rule() {
+    let s = rule(", \"deps\": attr.targets(default = [])", ", deps = ctx.attrs.deps");
+    says(&s, &["--fix"], 0);
+    assert_eq!(s.read("use/robin.toml"), "[pair.both]\nsources = [\"*.cpp\"]\ndeps = [\"a\"]\n");
+    s.build(&["debug:both_made"]);
+}
+
+#[test]
+fn fix_leaves_what_it_cannot_mend() {
+    let s = rule("", "");
+    let before = s.read("use/robin.toml");
+    let said = says(&s, &["--fix"], 1);
+    assert!(said.contains("error: use/use.cpp imports `a`"), "{said}");
+    assert!(said.contains("\n  it cannot be added: ") && said.contains("there is no attribute `deps`"), "{said}");
+    assert_eq!(s.read("use/robin.toml"), before);
+
+    // `a` needs `c`, which would then need `a`.
+    let s = space();
+    s.put("la/robin.toml", "[library.a]\nsources = [\"a.cppm\"]\ndeps = [\"c\"]\n");
+    let said = says(&s, &["--fix"], 1);
+    assert!(said.contains(&format!("error: {A} (builds debug, release)\n  it cannot be added: ")), "{said}");
+    assert_eq!(s.read("lc/robin.toml"), "[library.c]\nsources = [\"*.cpp\"]\ndeps = [\"b\"]\n");
+}
+
+#[test]
+fn fix_goes_on_if_another_build_is_wrong() {
+    let s = space();
+    s.put("lv/robin.toml", "[library.v]\nvariant_of = \"a\"\nflags = [\"-DV\"]\n");
+    s.put("lw/robin.toml", "[library.w]\nonly = [\"release\"]\nsources = [\"w.cpp\"]\ndeps = [\"a\", \"v\"]\n");
+    s.put("lw/w.cpp", "int w() { return 1; }\n");
+    let said = says(&s, &["release"], 1);
+    assert!(said.contains("it lists both `a` and its variant `v`"), "{said}");
+    says(&s, &["--fix", "debug"], 0);
+    s.build(&["debug:c"]);
+}
+
+#[test]
+fn fix_says_if_a_rule_keeps_the_entry_to_itself() {
+    let s = rule(", \"deps\": attr.targets(default = [])", "");
+    let said = says(&s, &["--fix"], 1);
+    assert!(
+        said.contains("\n  it cannot be added: use/robin.toml: `deps` of `pair.both` lists it already\n"),
+        "{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_writes_through_a_link() {
+    let s = space();
+    s.put("lc/real.toml", &s.read("lc/robin.toml"));
+    std::fs::remove_file(s.root.join("lc/robin.toml")).unwrap();
+    std::os::unix::fs::symlink("real.toml", s.root.join("lc/robin.toml")).unwrap();
+    says(&s, &["--fix"], 0);
+    assert!(s.root.join("lc/robin.toml").is_symlink());
+    assert!(s.read("lc/real.toml").contains("\"a\", \"b\""));
+}

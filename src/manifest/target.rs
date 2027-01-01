@@ -67,8 +67,17 @@ impl std::fmt::Display for Kind {
     }
 }
 
+/// The table that a target comes from: its own, or that from which a rule made it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Declared {
+    pub file: String,
+    pub kind: String,
+    pub name: String,
+}
+
 pub struct Library {
     pub kind: Kind,
+    pub declared: Declared,
     /// The folder of its robin.toml, relative to the root; empty at the root.
     pub dir: String,
     /// The robin.toml it came from, for messages.

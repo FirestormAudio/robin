@@ -2,7 +2,7 @@
 use crate::cache::Cache;
 use crate::exec::{self, Options, Request, compdb, everything};
 use crate::fetch::Fetcher;
-use crate::{Error, Result, budget, fail, graph, layout, manifest, process, resolve, scan, test, trim, why};
+use crate::{Error, Result, budget, fail, fix, graph, layout, manifest, process, resolve, scan, test, trim, why};
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -75,6 +75,9 @@ struct TestArgs {
 struct CheckArgs {
     /// The builds to check [default: all that are for this system]
     builds: Vec<String>,
+    /// Add the libraries that are missing in `deps` to the robin.toml files
+    #[arg(long)]
+    fix: bool,
     #[command(flatten)]
     common: CommonArgs,
 }
@@ -311,23 +314,37 @@ fn check(args: &CheckArgs) -> Outcome<bool> {
     if let Some(unknown) = args.builds.iter().find(|build| !known(build)) {
         return Err(mistake(no_build(unknown, ws.builds.keys())));
     }
-    let is_here = |build: &&String| {
-        let hosts = &ws.builds[*build].hosts;
+    let is_here = |build: &String| {
+        let hosts = &ws.builds[build].hosts;
         hosts.is_empty() || hosts.iter().any(|host| host == std::env::consts::OS)
     };
-    let (builds, others): (Vec<&String>, Vec<&String>) = match args.builds.is_empty() {
-        true => ws.builds.keys().partition(is_here),
-        false => (args.builds.iter().collect(), vec![]),
+    let (builds, others): (Vec<String>, Vec<String>) = match args.builds.is_empty() {
+        true => ws.builds.keys().cloned().partition(is_here),
+        false => (args.builds.clone(), vec![]),
     };
-    for build in others {
+    for build in &others {
         eprintln!("passed over `{build}`, which is for {}", ws.builds[build].hosts.join(" and "));
     }
     let overrides = overrides(&args.common).map_err(mistake)?;
     let options = options(&args.common, true).map_err(mistake)?;
-    let (problems, report) = exec::check::check(&ws, &builds, &overrides, &options).map_err(failure)?;
+    let look = |ws: &manifest::Workspace| exec::check::check(ws, &builds, &overrides, &options);
+    let fix::Fixed { problems, report, refused } = match args.fix {
+        true => {
+            let load = || load(&args.common, None).map_err(|(e, _)| e);
+            fix::fix(ws, &overrides, look, load).map_err(failure)?
+        }
+        false => {
+            let (problems, report) = look(&ws).map_err(failure)?;
+            fix::Fixed { problems, report, refused: BTreeMap::new() }
+        }
+    };
     for problem in &problems {
         let builds = if problem.builds.len() == 1 { "build" } else { "builds" };
         eprintln!("error: {} ({builds} {})", problem.text, problem.builds.join(", "));
+        let missing = problem.missing.as_ref().map(|m| (m.target.clone(), m.provider.clone()));
+        if let Some(why) = missing.and_then(|missing| refused.get(&missing)) {
+            eprintln!("  it cannot be added: {why}");
+        }
     }
     write_report(&args.common, &report).map_err(failure)?;
     let seconds = report.ms as f64 / 1000.0;

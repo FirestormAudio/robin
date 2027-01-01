@@ -14,7 +14,7 @@ pub struct Problem {
 /// What is wrong with `builds`, all with the same `overrides`. Commands that make sources or flags run.
 pub fn check(
     ws: &Workspace,
-    builds: &[&String],
+    builds: &[String],
     overrides: &BTreeMap<String, String>,
     options: &Options,
 ) -> Result<(Vec<Problem>, Report)> {
@@ -25,10 +25,10 @@ pub fn check(
             runner.forget_problems();
             for text in runner.check(build, overrides) {
                 match problems.iter_mut().find(|problem| problem.text == text) {
-                    Some(known) => known.builds.push(build.to_string()),
+                    Some(known) => known.builds.push(build.clone()),
                     None => {
                         let missing = runner.missing.lock().unwrap().iter().find(|m| m.text == text).cloned();
-                        problems.push(Problem { text, builds: vec![build.to_string()], missing });
+                        problems.push(Problem { text, builds: vec![build.clone()], missing });
                     }
                 }
             }

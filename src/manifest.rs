@@ -16,7 +16,7 @@ mod option;
 mod target;
 pub use folder::Folder;
 pub use option::{Choice, Value};
-pub use target::{FileSettings, Found, Intent, Kind, Library, Public, Settings, When};
+pub use target::{Declared, FileSettings, Found, Intent, Kind, Library, Public, Settings, When};
 
 type Map<T> = BTreeMap<String, T>;
 
@@ -337,7 +337,15 @@ pub fn load_with(
             }
         }
         instances.extend(made_by_rules.into_iter().map(|i| (dir.clone(), file.clone(), i)));
-        manifests.push(Manifest { dir: dir.clone(), file, text: Some(text), targets, tree: 0, from: None });
+        manifests.push(Manifest {
+            dir: dir.clone(),
+            file,
+            text: Some(text),
+            targets,
+            tree: 0,
+            from: None,
+            declared: None,
+        });
     }
     // Without rule files there is no need to start the interpreter.
     let mut rules = if top.rules.is_empty() { None } else { Some(Rules::load(&root, &top.rules)?) };
@@ -358,7 +366,15 @@ pub fn load_with(
             let dir = layout::fetch(name);
             described.insert(
                 name.clone(),
-                Manifest { dir, file: file.clone(), text: Some(text), targets, tree: 0, from: Some(name.clone()) },
+                Manifest {
+                    dir,
+                    file: file.clone(),
+                    text: Some(text),
+                    targets,
+                    tree: 0,
+                    from: Some(name.clone()),
+                    declared: None,
+                },
             );
         }
     }
@@ -381,7 +397,15 @@ pub fn load_with(
                 // Of the settings in its root only the targets are of use here.
                 let targets = parse_other(&file, &text, *dir == layout::fetch(&name))?;
                 let from = Some(name.clone());
-                manifests.push(Manifest { dir: dir.clone(), file, text: Some(text), targets, tree: number, from });
+                manifests.push(Manifest {
+                    dir: dir.clone(),
+                    file,
+                    text: Some(text),
+                    targets,
+                    tree: number,
+                    from,
+                    declared: None,
+                });
             }
         }
         trees.push(tree);
@@ -394,7 +418,7 @@ pub fn load_with(
     let mut commands = BTreeMap::new();
     let mut tests: Map<Test> = BTreeMap::new();
     for manifest in manifests {
-        let Manifest { dir, file, text, targets, tree, from } = manifest;
+        let Manifest { dir, file, text, targets, tree, from, declared } = manifest;
         for name in targets.commands.keys().chain(targets.all.iter().map(|(_, name, _)| name)) {
             if let Some(other) = owners.insert(name.clone(), file.clone()) {
                 fail!("target `{name}` is declared in both {other} and {file}");
@@ -406,7 +430,10 @@ pub fn load_with(
             commands.insert(name, command);
         }
         for (kind, name, settings) in targets.all {
-            let library = Library { kind, dir: dir.clone(), file: file.clone(), fetched: from.is_some(), settings };
+            let own = || Declared { file: file.clone(), kind: kind.key().into(), name: name.clone() };
+            let declared = declared.clone().unwrap_or_else(own);
+            let (dir, file) = (dir.clone(), file.clone());
+            let library = Library { kind, declared, dir, file, fetched: from.is_some(), settings };
             libraries.insert(name, (library, tree));
         }
         // A dependency's own tests are not ours to run.
@@ -424,6 +451,7 @@ pub fn load_with(
         (
             Library {
                 kind: Kind::Library,
+                declared: Declared::default(),
                 dir: String::new(),
                 file: NAME.into(),
                 fetched: true,
@@ -563,6 +591,8 @@ struct Manifest {
     tree: usize,
     /// The dependency it describes.
     from: Option<String>,
+    /// The table that a rule made it from.
+    declared: Option<Declared>,
 }
 
 /// What is written in a target: the libraries it lists, and all other text, where placeholders may be.
@@ -651,6 +681,7 @@ impl Top {
         let is_option = |key: &String| rule.attributes[key].kind == Type::Option;
         let options = values.keys().filter(|key| is_option(key)).cloned().collect();
         let at = |e: Error| Error(format!("{file}: {what}: {e}"));
+        let declared = Some(Declared { file: file.into(), kind: kind.clone(), name: name.clone() });
         let call = Call { rule: kind, name, folder: dir.into(), attributes: values, options };
         let made = rules.call(&call).map_err(at)?;
         for (path, text) in made.files {
@@ -665,7 +696,7 @@ impl Top {
         let targets = parse_other("its targets", &text, false).map_err(at)?;
         // Its paths are from the root, whatever folder the robin.toml is in.
         let file = format!("{file} ({what})");
-        Ok(Manifest { dir: String::new(), file, text: None, targets, tree: 0, from: None })
+        Ok(Manifest { dir: String::new(), file, text: None, targets, tree: 0, from: None, declared })
     }
 
     /// An attribute's value as its rule gets it, with paths from the root.
