@@ -6,7 +6,7 @@ use crate::{Error, Result, budget, fail, fix, graph, layout, manifest, process, 
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -210,7 +210,14 @@ fn failure(e: Error) -> (Error, u8) {
 
 fn build(args: &BuildArgs) -> Outcome<bool> {
     let targets = args.requests.iter().map(|r| Some(r.split_once(':')?.1.to_string())).collect();
-    let ws = load(&args.common, targets)?;
+    // A fetch may fail or be stopped, and then there is to be no old product either.
+    let clear = |root: &Path, cache: &Cache| {
+        args.requests.iter().try_for_each(|request| match request.split_once(':') {
+            Some((build, name)) => exec::clear_recorded(root, cache, build, Some(name)),
+            None => exec::clear_recorded(root, cache, request, None),
+        })
+    };
+    let ws = load_instead(&args.common, targets, None, &clear)?;
     let requests = requests(args, &ws).map_err(mistake)?;
     if cfg!(windows)
         && let Some(name) = requests.iter().find_map(plugin)
@@ -274,7 +281,7 @@ fn test(args: &TestArgs) -> Outcome<bool> {
     // Tests that only run tools need no build, and so no toolchain.
     let needs_build = targets.clone();
     let targets: Vec<String> = targets.into_iter().collect();
-    let requests = if targets.is_empty() { vec![] } else { vec![Request { resolved, targets }] };
+    let requests = if targets.is_empty() { vec![] } else { vec![Request { resolved, targets, products: vec![] }] };
     let options = options(&args.common, args.keep_going).map_err(mistake)?;
     let report = run(&args.common, &ws, requests, &options).map_err(failure)?;
     if !report.failures.is_empty() && !args.keep_going {
@@ -333,8 +340,10 @@ fn check(args: &CheckArgs) -> Outcome<bool> {
     let look = |ws: &manifest::Workspace| exec::check::check(ws, &builds, &overrides, &options);
     let fix::Fixed { problems, report, refused } = match args.fix {
         true => {
-            let load =
-                |file: &str, text: &str| load_instead(&args.common, None, Some((file, text))).map_err(|(e, _)| e);
+            let load = |file: &str, text: &str| {
+                let instead = Some((file, text));
+                load_instead(&args.common, None, instead, &|_, _| Ok(())).map_err(|(e, _)| e)
+            };
             fix::fix(ws, &overrides, look, load).map_err(failure)?
         }
         false => {
@@ -369,7 +378,8 @@ fn query(args: &QueryArgs) -> Outcome<()> {
     args.targets.iter().try_for_each(|name| resolved.check_has(name)).map_err(mistake)?;
     let options = options(&args.common, false).map_err(mistake)?;
     let (document, report) =
-        exec::query::query(&ws, &Request { resolved, targets }, args.targets.is_empty(), &options).map_err(failure)?;
+        exec::query::query(&ws, &Request { resolved, targets, products: vec![] }, args.targets.is_empty(), &options)
+            .map_err(failure)?;
     write_report(&args.common, &report).map_err(failure)?;
     let text = serde_json::to_string(&document).map_err(|e| failure(Error(e.to_string())))?;
     match writeln!(std::io::stdout(), "{text}") {
@@ -403,7 +413,7 @@ fn compdb(args: &CompdbArgs) -> Outcome<bool> {
     }
     let options = options(&args.common, true).map_err(mistake)?;
     let output = args.output.clone().unwrap_or(ws.root.join("compile_commands.json"));
-    let request = Request { resolved, targets };
+    let request = Request { resolved, targets, products: vec![] };
     let database = args.build_database.then(|| ws.root.join("build_database.json"));
     let (count, report) =
         compdb::write(&ws, &request, &files, &output, database.as_deref(), &options).map_err(failure)?;
@@ -483,32 +493,42 @@ fn print(text: &str) -> Result<()> {
 
 fn check_targets<'t>(ws: &manifest::Workspace, mut targets: impl Iterator<Item = &'t String>) -> Result<()> {
     match targets.find(|t| !ws.libraries.contains_key(*t)) {
+        Some(target) if ws.products.contains_key(target) => {
+            fail!("`{target}` is a product, which only `robin build` takes")
+        }
         Some(target) => fail!("there is no target `{target}`"),
         None => Ok(()),
     }
 }
 
 fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
-    load_instead(args, targets, None)
+    load_instead(args, targets, None, &|_, _| Ok(()))
 }
 
-/// Loads the workspace as if the robin.toml that `instead` names had the text there.
+/// Loads the workspace as if the robin.toml that `instead` names had the text there. Calls `before_fetch` before
+/// anything is fetched that is not here yet.
 fn load_instead(
     args: &CommonArgs,
     targets: Option<BTreeSet<String>>,
     instead: Option<(&str, &str)>,
+    before_fetch: &dyn Fn(&Path, &Cache) -> Result<()>,
 ) -> Outcome<manifest::Workspace> {
     let root = manifest::open(&args.directory).map_err(mistake)?;
     let limit = cache_limit().map_err(mistake)?;
     let cache = Cache::open(&cache_folder().map_err(mistake)?).map_err(failure)?;
     // Here too, since a run may end before it builds anything.
     cache.sweep(&root.join(layout::TMP));
-    let fetcher = Fetcher::new(&root, &cache, args.rehash);
+    let before = || before_fetch(&root, &cache);
+    let fetcher = Fetcher::new(&root, &cache, args.rehash, &before);
     let (mut fetched, mut failed) = (false, false);
     let ws = manifest::load_with(&root, targets.as_ref(), instead, &mut |name, what| {
         fetched = true;
         fetcher.fetch(name, what).inspect_err(|_| failed = true)
     });
+    if failed {
+        // What it got is here, but cannot be put in its place.
+        before().map_err(failure)?;
+    }
     let ws = ws.map_err(|e| (e, if failed { 1 } else { 2 }))?;
     if fetched {
         fetcher.save().map_err(failure)?;
@@ -548,7 +568,8 @@ fn requests(args: &BuildArgs, ws: &manifest::Workspace) -> Result<Vec<Request>> 
             Some((build, target)) => (build, Some(target)),
             None => (request.as_str(), None),
         };
-        check_targets(ws, target.map(String::from).iter())?;
+        let is_target = |name: &&str| !ws.products.contains_key(*name);
+        check_targets(ws, target.filter(is_target).map(String::from).iter())?;
         let at = builds.iter().position(|(b, ..)| *b == build).unwrap_or_else(|| {
             builds.push((build, vec![], false));
             builds.len() - 1
@@ -561,9 +582,26 @@ fn requests(args: &BuildArgs, ws: &manifest::Workspace) -> Result<Vec<Request>> 
     let mut requests = Vec::new();
     for (build, targets, all) in builds {
         let resolved = resolve::resolve(ws, build, &options)?;
-        targets.iter().try_for_each(|name| resolved.check_has(name))?;
-        let targets = if all { everything(ws, &resolved) } else { targets };
-        requests.push(Request { resolved, targets });
+        let (mut products, targets): (Vec<String>, Vec<String>) =
+            targets.into_iter().partition(|name| ws.products.contains_key(name));
+        for name in &products {
+            let product = &ws.products[name];
+            product.check_names(name, ws)?;
+            product.needs(ws).iter().try_for_each(|need| resolved.check_has(need))?;
+        }
+        targets.iter().chain(&products).try_for_each(|name| resolved.check_has(name))?;
+        let mut targets = if all { everything(ws, &resolved) } else { targets };
+        if all {
+            products = resolved.products.keys().cloned().collect();
+        }
+        for need in products.iter().flat_map(|name| ws.products[name].needs(ws)) {
+            if !targets.contains(&need) {
+                targets.push(need);
+            }
+        }
+        products.sort();
+        products.dedup();
+        requests.push(Request { resolved, targets, products });
     }
     Ok(requests)
 }

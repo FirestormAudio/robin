@@ -359,6 +359,19 @@ fn a_rule_can_make_a_test_of_a_tool_that_keeps_what_it_prints() {
     assert_eq!(s.read(".robin/out/debug/greeting.txt"), "hello\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_rule_can_make_a_product() {
+    let rule = "def _packed(ctx):\n    script = ctx.write(\"pack.sh\", \"cp $1 $2/packed\")\n    ctx.executable(ctx.name + \"_program\", sources = ctx.attrs.sources)\n    ctx.product(ctx.name, run = [\"{shell}\", script, \"{\" + ctx.name + \"_program}\", \"{out}\"], outputs = [\"packed\"])\npacked = rule(implementation = _packed, attrs = {\"sources\": attr.sources()})\n";
+    let s = space(rule, "[packed.all]\nsources = [\"main.cpp\"]\n");
+    s.put("use_it/main.cpp", "int main() { return 0; }\n");
+    s.put("robin.toml", &format!("{}\n[tool.shell]\nfind = [\"sh\"]\n", s.read("robin.toml")));
+    let list = s.build(&["debug:all"]).list();
+    assert!(list.contains(&"product all".to_string()), "{list:?}");
+    let out = s.root.join(".robin/out/debug");
+    assert_eq!(std::fs::read(out.join("packed")).unwrap(), std::fs::read(out.join("all_program")).unwrap());
+}
+
 #[test]
 fn an_excluded_file_is_not_claimed() {
     let rule = r#"

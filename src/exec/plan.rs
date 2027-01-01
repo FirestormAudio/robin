@@ -167,6 +167,7 @@ impl Runner<'_> {
             linkers: BTreeMap::new(),
             resolved,
             wanted: request.targets.clone(),
+            products: request.products.clone(),
         })
     }
 

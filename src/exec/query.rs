@@ -57,7 +57,8 @@ struct TestInfo {
 /// Describes the targets of `request` and all those they depend on, and with `all_tests` also the tests that run
 /// something else. Only commands that make sources or flags run.
 pub fn query(ws: &Workspace, request: &Request, all_tests: bool, options: &Options) -> Result<(Document, Report)> {
-    let mut request = Request { resolved: request.resolved.clone(), targets: request.targets.clone() };
+    let mut request =
+        Request { resolved: request.resolved.clone(), targets: request.targets.clone(), products: vec![] };
     request.targets = graph::reachable(&request.resolved, &request.targets).into_iter().map(String::from).collect();
     singly(&mut request.resolved);
     let cache = Cache::open(&options.cache)?;

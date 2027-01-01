@@ -52,14 +52,40 @@ An archive has these keys, and an object has the `path` and the `hash`:
 
 ## With Cargo
 
-This build script links a Rust program with `app`, whose workspace is the folder above the package. It uses the crate
-`serde_json`. Run `robin build release:app` before Cargo.
+A [product](manifest.md#products) runs Cargo with a list that is up to date. This one is for a package in the folder
+`server`:
+
+```toml
+# robin.toml
+[tool.sh]
+find = ["sh"]
+
+# server/robin.toml
+[product.server]
+run = ["{sh}", "server/build.sh", "{out}", "{jobs}"]
+env.APP_LIST = "{app}"
+outputs = ["server"]
+only = ["release"]
+```
+
+```sh
+# server/build.sh
+set -e
+cargo build --release --manifest-path server/Cargo.toml --target-dir server/target --jobs "$2"
+cp server/target/release/server "$1"
+```
+
+`only` keeps it to one build. Several that run at once would share the folder `server/target`, and one of them could
+copy the program of another.
+
+The package's build script links the program with what the list names. It uses the crate `serde_json`:
 
 ```rust
 fn main() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let file = root.join(".robin/out/release/app.link.json");
-    println!("cargo:rerun-if-changed={}", file.display());
+    let file = std::env::var("APP_LIST").expect("run `robin build release:server`");
+    println!("cargo:rerun-if-env-changed=APP_LIST");
+    println!("cargo:rerun-if-changed={file}");
     let list: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(list["version"], 1);
 

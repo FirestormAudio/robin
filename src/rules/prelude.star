@@ -33,4 +33,5 @@ def call_rule(rule, name, folder, attrs, options):
         library = lambda name, **settings: robin_target("library", name, settings),
         executable = lambda name, **settings: robin_target("executable", name, settings),
         test = lambda name, **settings: robin_target("test", name, settings),
+        product = lambda name, **settings: robin_target("product", name, settings),
     ))

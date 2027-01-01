@@ -369,6 +369,36 @@ fn cargo_can_link_by_it() {
     assert_eq!(build(), (false, Some(5)));
 }
 
+/// As docs/link-lists.md shows it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_product_can_link_by_it() {
+    let s = space();
+    s.put("robin.toml", &(s.read("robin.toml") + "\n[tool.sh]\nfind = [\"sh\"]\n"));
+    s.put("rust/Cargo.toml", "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n");
+    let list = "root.join(\".robin/out/debug/bundle.link.json\")";
+    s.put("rust/build.rs", &BUILD_SCRIPT.replace(list, "root.join(std::env::var(\"APP_LIST\").unwrap())"));
+    let main = "unsafe extern \"C\" { fn two() -> i32; }\nfn main() { std::process::exit(unsafe { two() }) }\n";
+    s.put("rust/src/main.rs", main);
+    s.put(
+        "rust/robin.toml",
+        "[product.user]\nrun = [\"{sh}\", \"rust/build.sh\", \"{out}\", \"{jobs}\"]\nenv.APP_LIST = \"{bundle}\"\n\
+         outputs = [\"user\"]\n",
+    );
+    s.put(
+        "rust/build.sh",
+        "set -e\n\
+         cargo build --offline --release --manifest-path rust/Cargo.toml --target-dir rust/target --jobs \"$2\"\n\
+         cp rust/target/release/user \"$1\"\n",
+    );
+    let run = || Command::new(s.root.join(".robin/out/debug/user")).status().unwrap().code();
+    s.build(&["debug:user"]);
+    assert_eq!(run(), Some(2));
+    s.edit("one/one.cpp", "return 1", "return 4");
+    s.build(&["debug:user"]);
+    assert_eq!(run(), Some(5));
+}
+
 /// What only a link list needs is fetched for it.
 #[test]
 fn its_dependencies_are_fetched() {

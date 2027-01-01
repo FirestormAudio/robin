@@ -400,7 +400,9 @@ mod tests {
 
     #[test]
     fn the_reference_has_every_other_field() {
-        use super::super::{Build, Choice, Command, Fetch, Platform, Profile, Std, TOP, Test, Tool, Toolchain};
+        use super::super::{
+            Build, Choice, Command, Fetch, Platform, Product, Profile, Std, TOP, Test, Tool, Toolchain,
+        };
         const NONE: &str = "nonsense = 1";
         for (heading, fields) in [
             ("The root", TOP.map(String::from).to_vec()),
@@ -413,6 +415,7 @@ mod tests {
             ("Tools", known::<Tool>(NONE)),
             ("Dependencies", known::<Fetch>(NONE)),
             ("Commands", known::<Command>(NONE)),
+            ("Products", known::<Product>(NONE)),
             ("Tests", known::<Test>(NONE)),
             ("Settings of single sources", known::<FileSettings>(NONE)),
         ] {
