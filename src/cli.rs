@@ -1,6 +1,6 @@
 //! The command line.
 use crate::cache::Cache;
-use crate::exec::{self, Options, Request, compdb};
+use crate::exec::{self, Options, Request, compdb, everything};
 use crate::fetch::Fetcher;
 use crate::{Error, Result, budget, fail, graph, layout, manifest, process, resolve, scan, test, trim, why};
 use clap::{Parser, Subcommand};
@@ -22,6 +22,8 @@ enum Command {
     Build(BuildArgs),
     /// Build one build's tests and run them
     Test(TestArgs),
+    /// Look for mistakes in builds without compiling anything
+    Check(CheckArgs),
     /// Print what a build consists of, as JSON
     Query(QueryArgs),
     /// Write compile_commands.json, for editors and other tools, and with Clang build the modules it needs
@@ -65,6 +67,14 @@ struct TestArgs {
     /// Write the results to a JUnit XML file
     #[arg(long, value_name = "FILE")]
     junit: Option<PathBuf>,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(clap::Args)]
+struct CheckArgs {
+    /// The builds to check [default: all that are for this system]
+    builds: Vec<String>,
     #[command(flatten)]
     common: CommonArgs,
 }
@@ -155,6 +165,7 @@ pub fn main() -> ExitCode {
     let (directory, is_quiet) = match &command {
         Command::Build(BuildArgs { common, .. })
         | Command::Test(TestArgs { common, .. })
+        | Command::Check(CheckArgs { common, .. })
         | Command::Query(QueryArgs { common, .. })
         | Command::Compdb(CompdbArgs { common, .. }) => (&common.directory, !common.verbose),
         Command::Why(WhyArgs { directory, .. }) | Command::List(ListArgs { directory }) => (directory, false),
@@ -165,6 +176,7 @@ pub fn main() -> ExitCode {
     let done = match &command {
         Command::Build(args) => build(args).map(|good| if good { 0 } else { 1 }),
         Command::Test(args) => test(args).map(|good| if good { 0 } else { 1 }),
+        Command::Check(args) => check(args).map(|good| if good { 0 } else { 1 }),
         Command::Query(args) => query(args).map(|()| 0),
         Command::Compdb(args) => compdb(args).map(|good| if good { 0 } else { 3 }),
         Command::Why(args) => explain(args).map(|()| 0).map_err(mistake),
@@ -293,6 +305,40 @@ fn test(args: &TestArgs) -> Outcome<bool> {
     Ok(passed && report.failures.is_empty())
 }
 
+fn check(args: &CheckArgs) -> Outcome<bool> {
+    let ws = load(&args.common, None)?;
+    let known = |build: &&String| ws.builds.contains_key(*build);
+    if let Some(unknown) = args.builds.iter().find(|build| !known(build)) {
+        return Err(mistake(no_build(unknown, ws.builds.keys())));
+    }
+    let is_here = |build: &&String| {
+        let hosts = &ws.builds[*build].hosts;
+        hosts.is_empty() || hosts.iter().any(|host| host == std::env::consts::OS)
+    };
+    let (builds, others): (Vec<&String>, Vec<&String>) = match args.builds.is_empty() {
+        true => ws.builds.keys().partition(is_here),
+        false => (args.builds.iter().collect(), vec![]),
+    };
+    for build in others {
+        eprintln!("passed over `{build}`, which is for {}", ws.builds[build].hosts.join(" and "));
+    }
+    let overrides = overrides(&args.common).map_err(mistake)?;
+    let options = options(&args.common, true).map_err(mistake)?;
+    let (problems, report) = exec::check::check(&ws, &builds, &overrides, &options).map_err(failure)?;
+    for problem in &problems {
+        let builds = if problem.builds.len() == 1 { "build" } else { "builds" };
+        eprintln!("error: {} ({builds} {})", problem.text, problem.builds.join(", "));
+    }
+    write_report(&args.common, &report).map_err(failure)?;
+    let seconds = report.ms as f64 / 1000.0;
+    eprint!("checked {} in {seconds:.2} s", counted(builds.len(), "build"));
+    match problems.len() {
+        0 => eprintln!(),
+        errors => eprintln!(": {}", counted(errors, "error")),
+    }
+    Ok(problems.is_empty())
+}
+
 fn query(args: &QueryArgs) -> Outcome<()> {
     let wanted = args.targets.iter().map(|t| Some(t.clone())).collect::<Option<BTreeSet<_>>>();
     let ws = load(&args.common, wanted.filter(|targets| !targets.is_empty()))?;
@@ -357,8 +403,7 @@ fn explain(args: &WhyArgs) -> Result<()> {
     let (builds, _) = manifest::choices(&root)?;
     let build = &args.build;
     if !builds.contains_key(build) {
-        let known = builds.into_keys().collect::<Vec<_>>().join(", ");
-        fail!("there is no build `{build}` (there is {known})");
+        return Err(no_build(build, builds.keys()));
     }
     let Some(done) = why::last(&root, build) else {
         eprintln!("`{build}` has not been built here");
@@ -374,6 +419,11 @@ fn explain(args: &WhyArgs) -> Result<()> {
         eprintln!("the last run that did anything for `{build}` did nothing of this");
     }
     print(&text)
+}
+
+fn no_build<'b>(build: &str, known: impl Iterator<Item = &'b String>) -> Error {
+    let known = known.map(|name| name.as_str()).collect::<Vec<_>>().join(", ");
+    Error(format!("there is no build `{build}` (there is {known})"))
 }
 
 fn list(args: &ListArgs) -> Result<()> {
@@ -415,12 +465,6 @@ fn check_targets<'t>(ws: &manifest::Workspace, mut targets: impl Iterator<Item =
         Some(target) => fail!("there is no target `{target}`"),
         None => Ok(()),
     }
-}
-
-/// The targets of a request for everything, which is all of the workspace's own.
-fn everything(ws: &manifest::Workspace, resolved: &resolve::Resolved) -> Vec<String> {
-    let own = resolved.libraries.iter().filter(|l| !ws.libraries[&l.name].fetched);
-    own.map(|l| l.name.clone()).collect()
 }
 
 fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {

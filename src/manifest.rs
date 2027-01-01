@@ -189,7 +189,13 @@ pub struct Build {
     pub profile: String,
     #[serde(default)]
     pub options: Map<Value>,
+    /// The systems that it is meant for, by Rust's names of them. Empty for all.
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
+
+/// The systems that Robin runs on.
+const HOSTS: [&str; 3] = ["linux", "macos", "windows"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -457,6 +463,11 @@ pub fn load_with(
         libraries: BTreeMap::new(),
     };
     ws.check_names()?;
+    for (name, build) in &ws.builds {
+        if let Some(host) = build.hosts.iter().find(|host| !HOSTS.contains(&host.as_str())) {
+            fail!("{NAME}: build `{name}`: there is no system `{host}` (there is {})", HOSTS.join(", "));
+        }
+    }
     for (name, mut settings) in top.preset {
         let place = Place { file: NAME, dir: "", what: format!("preset `{name}`"), text: texts.get(NAME) };
         ws.finish(&trees[0], &place, &mut settings)?;

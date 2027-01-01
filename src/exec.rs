@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 mod archive;
 mod build_database;
 mod cargo;
+pub mod check;
 mod commands;
 pub mod compdb;
 mod compile;
@@ -52,6 +53,12 @@ pub struct Options {
 pub struct Request {
     pub resolved: Resolved,
     pub targets: Vec<String>,
+}
+
+/// The targets of a request for everything, which is all of the workspace's own.
+pub fn everything(ws: &Workspace, resolved: &Resolved) -> Vec<String> {
+    let own = resolved.libraries.iter().filter(|l| !ws.libraries[&l.name].fetched);
+    own.map(|l| l.name.clone()).collect()
 }
 
 #[derive(Serialize)]
