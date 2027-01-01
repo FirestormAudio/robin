@@ -151,6 +151,16 @@ fails if that makes a difference. Files outside the workspace that a command nam
 `robin list` prints the builds of a workspace and the options they can be changed with. `robin why debug` says what the
 last build of `debug` did again and what had changed; `robin why debug greet` says it of one target or source.
 
+```sh
+robin check                            # look for mistakes in every build that is for this system
+robin check debug --fix                # add the libraries that `deps` lacks in the build `debug`
+```
+
+`robin check` reads the sources and compares their imports with the `robin.toml` files, for all builds at once. It
+compiles nothing, but runs the commands that make sources. With `--fix`, it adds each library that is missing to the
+`deps` of the target that needs it. If that would make a `robin.toml` or a build wrong, such as with a cycle, it leaves
+the file as it was and says why.
+
 `robin build --help` lists all the options. Robin exits with 0 if all went well, 1 if a build or a test failed, and 2
 for a mistake in the request or in a `robin.toml`.
 
