@@ -183,6 +183,20 @@ modules are for editors, and do not run as they are.
 The file then also lists the modules of the standard library that your sources need. After a change of flags or of the
 toolchain, run `robin compdb` without files. Otherwise old commands for those modules stay in the file.
 
+#### Build database
+
+`compile_commands.json` does not say which target a source belongs to, so an editor has to guess which build of a module
+an import means. `robin compdb debug --build-database` writes `build_database.json` too, which says so, in the format of
+[P2977R2](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2024/p2977r2.html). This is experimental: no released
+editor reads the file yet, and it may change with the paper.
+
+- A set is a library with one set of the flags that its modules share with their importers. The one with the library's
+  own flags has its name, such as `text`, and others are named like `text@1a2b3c4d`.
+- With Clang, `provides` names the module files that Robin has built. With GCC it builds none for editors, so there is no
+  file at those paths.
+- The file is about one build. If you name sources of another, the sets that differ between the two are replaced.
+- It has absolute paths, as `compile_commands.json` does. Add both to your `.gitignore`.
+
 ### For scripts
 
 `robin query debug` prints the targets, sources, flags, included files, imports and tests of a build as JSON, without

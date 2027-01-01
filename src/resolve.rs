@@ -114,6 +114,8 @@ pub struct Resolved {
     pub platform_flags: Vec<String>,
     /// What the objects of the `std` modules are compiled with.
     pub std_flags: Vec<String>,
+    /// Whether to plan for those objects although no program is asked for.
+    pub std_is_linked: bool,
     /// The platform, for messages, and what its programs run with: a program and its first arguments, or nothing.
     pub platform: String,
     pub emulator: Vec<String>,
@@ -326,6 +328,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         commands,
         std,
         std_flags,
+        std_is_linked: false,
         link_flags,
         platform: chosen.platform.clone(),
         emulator: active.expand_all(&platform.emulator).map_err(in_build)?,

@@ -1,12 +1,13 @@
 //! What a source includes, provides and imports.
 use crate::cache::{Cache, Kind};
 use crate::compiler::Scanning;
-use crate::files::{self, Files, Hash};
+use crate::files::{self, FastHasher, Files, Hash};
 use crate::process::{Done, run};
 use crate::resolve::Language;
 use crate::toolchain::Toolchain;
 use crate::{Error, Result, fail, layout};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -323,36 +324,52 @@ impl Scanner<'_> {
     /// asks for: whatever is where a search would look, but was not read. If it changes, an include may now find
     /// another file. Also returns the folders it looked in first.
     fn candidates(&self, scan: &Scan, asks: &Asks, folders: &[String]) -> (Hash, Vec<String>) {
-        let read: HashSet<String> = scan.deps.iter().map(|(path, _)| files::normal(path)).collect();
+        let read: HashSet<Cow<str>, FastHasher> =
+            scan.deps.iter().map(|(path, _)| files::normal_or_same(path)).collect();
         // A file read as `a/b/c.h` may have been asked for as `c.h`, `b/c.h` or `a/b/c.h`; here by what each starts with.
-        let mut endings: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut endings: HashMap<&str, Vec<&str>, FastHasher> = HashMap::default();
+        let mut seen: HashSet<&str, FastHasher> = HashSet::default();
         for path in &read {
             let starts = std::iter::once(0).chain(path.match_indices('/').map(|(at, _)| at + 1));
-            for ending in starts.map(|at| &path[at..]).filter(|e| !e.is_empty()) {
-                endings.entry(ending.split('/').next().unwrap_or(ending)).or_default().insert(ending);
+            // The longest comes first. If another file has it too, that one has all the shorter ones as well.
+            for ending in starts.map(|at| &path[at..]).filter(|e| !e.is_empty()).take_while(|e| seen.insert(e)) {
+                endings.entry(ending.split('/').next().unwrap_or(ending)).or_default().push(ending);
             }
         }
-        let own = read.iter().map(|path| path.rsplit_once('/').map_or(".", |(dir, _)| dir).to_string());
+        let own: HashSet<&str, FastHasher> =
+            read.iter().map(|path| path.rsplit_once('/').map_or(".", |(dir, _)| dir)).collect();
+        let own = own.into_iter().map(String::from);
         let mut dirs: BTreeSet<String> = folders.iter().map(|f| files::normal(f)).chain(own).collect();
         // The compiler's folders go by their number: a toolchain may be somewhere else in every checkout.
         let system = self.system.iter().filter(|d| !dirs.contains(*d)).cloned().collect::<Vec<_>>();
 
         let mut found: BTreeSet<String> = BTreeSet::new();
-        let named = dirs.iter().map(|d| (d, d.clone()));
-        let numbered = system.iter().enumerate().map(|(i, d)| (d, format!("system {i}")));
-        for (dir, label) in named.chain(numbered) {
-            let at = |ending: &str| files::normal(&format!("{dir}/{ending}"));
+        let named = dirs.iter().map(|d| (d, None));
+        let numbered = system.iter().enumerate().map(|(i, d)| (d, Some(i)));
+        let mut path = String::new();
+        for (dir, number) in named.chain(numbered) {
+            let inside = self.files.folder(dir);
+            // Beyond a link, a folder with `..` in its name is not the one that its normal name means.
+            let is_plain = files::is_normal(dir);
             let mut check = |ending: &str| {
-                let path = at(ending);
-                if !read.contains(&path) && self.files.is_file(&path) {
-                    found.insert(format!("{label}/{ending}"));
+                path.clear();
+                path.extend([dir, "/", ending]);
+                let path = files::normal_or_same(&path);
+                let is_file = || match is_plain && !ending.contains('/') {
+                    true => inside.get(ending) == Some(&false),
+                    false => self.files.is_file(&path),
+                };
+                if !read.contains(&path) && is_file() {
+                    found.insert(match number {
+                        Some(i) => format!("system {i}/{ending}"),
+                        None => format!("{dir}/{ending}"),
+                    });
                 }
             };
-            let inside = self.files.folder(dir);
-            let known = |first: &str| inside.contains_key(first);
             if inside.len() < endings.len() {
                 inside.keys().filter_map(|name| endings.get(name.as_str())).flatten().for_each(|e| check(e));
             } else {
+                let known = |first: &str| inside.contains_key(first);
                 endings.iter().filter(|(first, _)| known(first)).flat_map(|(_, e)| e).for_each(|e| check(e));
             }
             asks.names.iter().for_each(|name| check(name));
@@ -713,6 +730,109 @@ mod tests {
                 None => Ok((scanner.scan(key, &args, source, &[])?.0, true)),
             }
         }
+    }
+
+    /// What `candidates` finds, by asking for every ending of every file in every folder.
+    fn candidates_one_by_one(scanner: &Scanner, scan: &Scan, asks: &Asks, folders: &[String]) -> (Hash, Vec<String>) {
+        let read: BTreeSet<String> = scan.deps.iter().map(|(path, _)| files::normal(path)).collect();
+        let mut names = asks.names.clone();
+        for path in &read {
+            names.insert(path.clone());
+            names.extend(path.match_indices('/').map(|(at, _)| path[at + 1..].to_string()));
+        }
+        let own = read.iter().map(|path| path.rsplit_once('/').map_or(".", |(dir, _)| dir).to_string());
+        let mut dirs: BTreeSet<String> = folders.iter().map(|f| files::normal(f)).chain(own).collect();
+        let system: Vec<String> = scanner.system.iter().filter(|d| !dirs.contains(*d)).cloned().collect();
+        let mut found = BTreeSet::new();
+        let labels = dirs.iter().map(|d| (d, d.clone()));
+        for (dir, label) in labels.chain(system.iter().enumerate().map(|(i, d)| (d, format!("system {i}")))) {
+            for name in &names {
+                let path = files::normal(&format!("{dir}/{name}"));
+                // An include only gets beyond a folder that is there.
+                let first = name.split('/').next().unwrap();
+                let reachable = asks.names.contains(name) || scanner.files.folder(dir).contains_key(first);
+                if reachable && !read.contains(&path) && scanner.files.is_file(&path) {
+                    found.insert(format!("{label}/{name}"));
+                }
+            }
+        }
+        dirs.extend(system);
+        (Hash::of(&found.iter().map(|f| f.as_bytes()).collect::<Vec<_>>()), dirs.into_iter().collect())
+    }
+
+    #[test]
+    fn candidates_are_those_that_asking_one_by_one_finds() {
+        let f = Fixture::new(&[]);
+        let names = ["a.h", "b.h", "x/a.h", "x/y/b.h", "y/a.h", ".h/a.h", "x/.b.h", "include/x/a.h", "include/a.h"];
+        for dir in ["w", "w/inc", "w/lib/include", "w/.robin/gen", "sys/c++/16", "sys/c++", "other/deep"] {
+            // Not all of them everywhere.
+            names.iter().filter(|n| (n.len() + dir.len()) % 3 != 0).for_each(|n| f.put(&format!("{dir}/{n}"), ""));
+        }
+        let outside = |p: &str| f.dir.path().join(p).to_str().unwrap().replace('\\', "/");
+        #[allow(unused_mut)]
+        let mut system = vec![outside("sys/c++/16"), outside("sys/c++/16/../../c++"), outside("sys//c++"), "/".into()];
+        #[cfg(unix)]
+        {
+            // Here `..` leads elsewhere than its spelling says.
+            std::os::unix::fs::symlink(f.dir.path().join("other/deep"), f.dir.path().join("sys/link")).unwrap();
+            system.extend([outside("sys/link/.."), outside("sys/link/../deep"), outside("sys/link")]);
+        }
+        let ws = manifest::load(&f.root()).unwrap();
+        let cache = Cache::open(&f.dir.path().join("cache")).unwrap();
+        let files = Files::open(&ws.root, false);
+        let toolchain = toolchain::open(&ws, "t", &files, &cache).unwrap();
+        let scratch = ws.root.join(layout::TMP);
+        let (root, asked) = (&ws.root, Mutex::default());
+        let scanner = Scanner {
+            toolchain: &toolchain,
+            files: &files,
+            cache: &cache,
+            root,
+            scratch: &scratch,
+            system: &system,
+            asked,
+        };
+        let mut all: Vec<String> = walk_all(f.dir.path()).iter().map(|p| outside(p)).collect();
+        let inside: Vec<String> = all.iter().filter_map(|p| p.strip_prefix(&outside("w/"))).map(String::from).collect();
+        all.extend(inside.iter().map(|p| format!("./{p}")).chain(inside.iter().map(|p| format!("inc/../{p}"))));
+        all.extend(inside);
+        let asked = ["b.h", "../a.h", "x/../a.h", "./b.h", "x", "", "x/", "x//a.h", "..", ".h/a.h", "gone/../a.h"];
+        let folders = ["inc", "./lib/include/", "lib/../inc/x", "", ".", "none"].map(String::from);
+        // The same choices in every run.
+        let mut seed = 7u64;
+        let mut chance = |one_in: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33).is_multiple_of(one_in)
+        };
+        let mut kinds = HashSet::new();
+        for round in 0..400 {
+            let few = [2, 9, 40][round % 3];
+            let deps = all.iter().filter(|_| chance(few)).map(|p| (p.clone(), Hash::of(&[]))).collect();
+            let scan = Scan { deps, ..Scan::default() };
+            let asks =
+                Asks { names: asked.iter().filter(|_| chance(4)).map(|n| n.to_string()).collect(), ..Asks::default() };
+            let folders: Vec<String> = folders.iter().filter(|_| chance(2)).cloned().collect();
+            let answer = scanner.candidates(&scan, &asks, &folders);
+            assert_eq!(answer, candidates_one_by_one(&scanner, &scan, &asks, &folders), "{scan:?} {folders:?}");
+            kinds.insert(answer.0.to_string());
+        }
+        assert!(kinds.len() > 300, "{}", kinds.len());
+    }
+
+    /// Every file under `dir`, those in hidden folders too.
+    fn walk_all(dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            for entry in fs::read_dir(next).unwrap().flatten() {
+                match entry.file_type().unwrap().is_dir() {
+                    true => pending.push(entry.path()),
+                    false => found.push(entry.path().strip_prefix(dir).unwrap().to_str().unwrap().replace('\\', "/")),
+                }
+            }
+        }
+        found.sort();
+        found
     }
 
     /// The workspace's files. On a Mac, clang reads one of the SDK's too.
