@@ -75,3 +75,182 @@ fn a_build_has_a_product_if_it_has_what_that_needs() {
     assert!(stderr(&out).contains("`prog` is not in the build `release`, only in debug"), "{}", stderr(&out));
     refused(&pack("[\"a.bin\"]"), &["debug:pick"], "there is no target `pick`");
 }
+
+#[cfg(unix)]
+mod made {
+    use super::{Space, stderr, with};
+    use crate::common::Report;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    const PACK: &str = "[product.pack]\nrun = [\"{sh}\", \"pack.sh\", \"{prog}\", \"{out}\", \"{jobs}\"]\n\
+                        outputs = [\"pack.txt\", \"sub/size.txt\"]\n";
+    const SCRIPT: &str = "echo $1 > $2/pack.txt\necho $3 >> $2/pack.txt\nmkdir $2/sub\necho 1 > $2/sub/size.txt\n";
+
+    fn space(script: &str) -> Space {
+        let s = with(PACK);
+        s.put("pack.sh", script);
+        s
+    }
+
+    /// Which of the two outputs there are.
+    fn there(s: &Space) -> [bool; 2] {
+        ["pack.txt", "sub/size.txt"].map(|file| s.root.join(".robin/out/debug").join(file).exists())
+    }
+
+    fn fails(s: &Space, args: &[&str]) -> String {
+        let out = s.try_build(args);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        stderr(&out)
+    }
+
+    fn products(report: &Report) -> Vec<String> {
+        report.list().into_iter().filter(|ran| ran.starts_with("product ")).collect()
+    }
+
+    #[test]
+    fn makes_its_outputs() {
+        let s = space(SCRIPT);
+        s.build(&["debug:pack"]);
+        assert_eq!(there(&s), [true, true]);
+        let text = s.read(".robin/out/debug/pack.txt");
+        let (program, jobs) = text.trim().split_once('\n').unwrap();
+        assert!(Path::new(program).is_absolute() && Path::new(program).is_file(), "{text}");
+        assert!(jobs.parse::<usize>().unwrap() >= 1, "{text}");
+        // Nothing unfinished stays behind.
+        assert_eq!(crate::common::files(&s.root.join(".robin/tmp")), [""; 0].map(std::path::PathBuf::from));
+    }
+
+    #[test]
+    fn may_use_no_more_cores_than_robin() {
+        let s = space(SCRIPT);
+        s.build(&["debug:pack", "-j", "1"]);
+        assert!(s.read(".robin/out/debug/pack.txt").ends_with("\n1\n"));
+    }
+
+    #[test]
+    fn comes_with_the_whole_build() {
+        let s = space(SCRIPT);
+        assert!(products(&s.build(&["debug:prog"])).is_empty());
+        assert_eq!(there(&s), [false, false]);
+        assert_eq!(products(&s.build(&["debug"])), ["product pack"]);
+        assert_eq!(there(&s), [true, true]);
+    }
+
+    #[test]
+    fn runs_every_time() {
+        let s = space(SCRIPT);
+        s.build(&["debug:pack"]);
+        s.put("pack.sh", &SCRIPT.replace("echo 1", "echo 2"));
+        assert_eq!(s.build(&["debug:pack"]).list(), ["product pack"]);
+        assert_eq!(s.read(".robin/out/debug/sub/size.txt"), "2\n");
+    }
+
+    #[test]
+    fn a_failed_build_leaves_no_old_one() {
+        for args in [&["debug:pack"][..], &["debug:pack", "-k"]] {
+            let s = space(SCRIPT);
+            s.build(&["debug:pack"]);
+            assert_eq!(there(&s), [true, true]);
+            s.put("prog/main.cpp", "int main() { return nothing; }\n");
+            let said = fails(&s, args);
+            assert!(said.contains("nothing") && !said.contains("product pack"), "{said}");
+            assert_eq!(there(&s), [false, false]);
+        }
+    }
+
+    #[test]
+    fn keep_going_makes_what_it_can() {
+        let s = space(SCRIPT);
+        s.put("bad/robin.toml", "[library.bad]\nsources = [\"bad.cpp\"]\n");
+        s.put("bad/bad.cpp", "nonsense\n");
+        fails(&s, &["debug", "-k"]);
+        assert_eq!(there(&s), [true, true]);
+    }
+
+    #[test]
+    fn stopping_leaves_no_old_one() {
+        let s = space(SCRIPT);
+        s.build(&["debug:pack"]);
+        assert_eq!(there(&s), [true, true]);
+        s.put("slow.sh", "echo started > $2/started; sleep 30; echo > $1/slow.cpp\n");
+        let dir = s.dir.path().display().to_string();
+        let slow = "[library.slow]\nsources = [\"{make}/slow.cpp\"]\n[command.make]\noutputs = [\"slow.cpp\"]\n";
+        s.put("slow/robin.toml", &format!("{slow}run = [\"{{sh}}\", \"slow.sh\", \"{{out}}\", {dir:?}]\n"));
+        s.put("prog/robin.toml", "[executable.prog]\nsources = [\"main.cpp\"]\ndeps = [\"slow\"]\n");
+        let mut child = s.command(&["debug:pack"]).spawn().unwrap();
+        let begun = Instant::now();
+        while !s.dir.path().join("started").exists() {
+            assert!(begun.elapsed() < Duration::from_secs(60), "it never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: the child has not been waited for, so the number is still its own.
+        unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert_eq!(there(&s), [false, false]);
+    }
+
+    #[test]
+    fn a_mistake_leaves_the_old_one() {
+        let s = space(SCRIPT);
+        s.build(&["debug:pack"]);
+        assert_eq!(s.try_build(&["debug:pack", "--option", "nope=1"]).status.code(), Some(2));
+        assert_eq!(there(&s), [true, true]);
+    }
+
+    #[test]
+    fn needs_all_of_its_outputs() {
+        for script in ["echo > $2/pack.txt\n", "echo > $2/pack.txt\nmkdir -p $2/sub/size.txt\n"] {
+            let s = space(script);
+            let said = fails(&s, &["debug:pack"]);
+            assert!(said.contains("product `pack` did not write `sub/size.txt`"), "{said}");
+            assert_eq!(there(&s), [false, false]);
+        }
+    }
+
+    #[test]
+    fn shows_what_a_failed_one_says() {
+        let s = space("echo to one\necho to two >&2\nexit 3\n");
+        let said = fails(&s, &["debug:pack"]);
+        for text in ["product pack failed (exit status: 3)", "to one", "to two"] {
+            assert!(said.contains(text), "{said}");
+        }
+    }
+
+    #[test]
+    fn shows_what_a_good_one_says() {
+        let s = space(&format!("{SCRIPT}echo to one\necho to two >&2\n"));
+        let out = s.try_build(&["debug:pack"]);
+        assert!(stderr(&out).contains("to one") && stderr(&out).contains("to two"), "{}", stderr(&out));
+    }
+
+    #[test]
+    fn gets_the_users_environment() {
+        let s = space(&format!("{SCRIPT}echo $THEIRS $OWN > $2/pack.txt\n"));
+        s.put("pack/robin.toml", &format!("{PACK}env.OWN = \"{{greeting}}\"\n"));
+        let out = s.command(&["debug:pack"]).env("THEIRS", "theirs").output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(s.read(".robin/out/debug/pack.txt"), "theirs hello\n");
+    }
+
+    #[test]
+    fn goes_when_it_is_no_longer_declared() {
+        let s = space(SCRIPT);
+        s.build(&["debug"]);
+        s.build(&["debug"]);
+        assert_eq!(there(&s), [true, true]);
+        s.put("pack/robin.toml", "");
+        s.build(&["debug"]);
+        assert_eq!(there(&s), [false, false]);
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_named() {
+        let s = space(SCRIPT);
+        s.edit("robin.toml", "find = [\"sh\"]", "find = [\"no-such-shell\"]");
+        let said = fails(&s, &["debug:pack"]);
+        assert!(said.contains("product `pack`: no program for `{sh}` on PATH"), "{said}");
+        // Before the build, which may take long.
+        assert!(!s.root.join(".robin/out/debug/prog").exists());
+    }
+}

@@ -3,7 +3,7 @@ use crate::budget::{Claim, Claims};
 use crate::cache::Cache;
 use crate::files::{Hash, write_whole};
 use crate::layout::{self, since};
-use crate::manifest::Workspace;
+use crate::manifest::{Product, Workspace};
 use crate::schedule::AGAIN;
 use crate::{Result, thin};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +17,7 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const UNUSED: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// How long what a link list named stays after that, for whoever still links by the list as it was.
 const READ: Duration = Duration::from_secs(60 * 60);
-/// The files of a build's outputs, each with the target that made it, or `of_test`.
+/// The files of a build's outputs, each with the target that made it, `of_test` or `of_product`.
 pub type Placed = BTreeMap<String, String>;
 
 const TEST: &str = "\0test ";
@@ -25,6 +25,13 @@ const TEST: &str = "\0test ";
 /// How the record names the test `name`, which may have the name of a target too.
 pub fn of_test(name: &str) -> String {
     format!("{TEST}{name}")
+}
+
+const PRODUCT: &str = "\0product ";
+
+/// How the record names the product `name`.
+pub fn of_product(name: &str) -> String {
+    format!("{PRODUCT}{name}")
 }
 
 /// The file in a folder of Cargo's that says when it was last used.
@@ -222,6 +229,11 @@ pub fn placed(root: &Path, cache: &Cache, build: &str, new: Placed) {
 /// Whether `build` still has the file `path` from `owner`, as the record names it.
 pub fn is_wanted(ws: &Workspace, build: &str, path: &str, owner: &str) -> bool {
     let has = |target: &str| ws.libraries.get(target).filter(|l| ws.is_in(build, &l.settings.only));
+    if let Some(name) = owner.strip_prefix(PRODUCT) {
+        let product = ws.products.get(name).filter(|product| ws.is_in(build, &product.only));
+        let has_all = |product: &Product| product.needs(ws).iter().all(|need| has(need).is_some());
+        return product.is_some_and(|p| has_all(p) && p.outputs.iter().any(|output| output == path));
+    }
     let Some(test) = owner.strip_prefix(TEST) else { return has(owner).is_some_and(|l| l.output(owner) == path) };
     let has_program = |name: &str| has(name).is_some() || !ws.libraries.contains_key(name);
     let test = ws.tests.get(test).filter(|test| ws.is_in(build, &test.only) && has_program(&test.run));

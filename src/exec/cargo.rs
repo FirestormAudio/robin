@@ -12,15 +12,12 @@ impl Runner<'_> {
         let folder = format!("{}/{name}-{}", layout::CARGO, &variant.finish().to_string()[..8]);
         let root = &self.ws.root;
         let command = |args| -> Result<Cmd> {
-            // Cargo and rustup need the user's own settings.
-            let own = |(name, value): (std::ffi::OsString, std::ffi::OsString)| {
-                Some((name.into_string().ok()?, value.into_string().ok()?))
-            };
             Ok(Cmd {
                 program: find_tool("cargo", &["cargo".into()])?,
                 args,
                 cwd: root.join(&cargo.dir),
-                env: std::env::vars_os().filter_map(own).collect(),
+                // Cargo and rustup need the user's own settings.
+                env: users_environment(),
                 long: Long::Direct,
             })
         };
@@ -53,13 +50,7 @@ impl Runner<'_> {
             let _ = std::fs::create_dir_all(root.join(&folder)).and_then(|()| std::fs::write(&used, ""));
         }
         let _doing = crate::progress::doing(format!("cargo {name}"));
-        // More cores if there are any to spare, but no more than half of them.
-        let mut more = Vec::new();
-        while more.len() + 1 < self.budget.cores() / 2 {
-            let Some(slot) = self.budget.try_take(SMALL)? else { break };
-            more.push(slot);
-        }
-
+        let more = self.spare_cores()?;
         let jobs = (more.len() + 1).to_string();
         let mut args = vec!["build", "--quiet", "--color", "never", "--message-format", "json-render-diagnostics"];
         args.extend(["--lib", "--package", &cargo.package, "--profile", &cargo.profile]);

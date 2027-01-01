@@ -1,5 +1,5 @@
 //! Runs a build: commands, scans, compiles and archives, each only if the cache has no answer.
-use crate::budget::{Budget, Claims, Limits};
+use crate::budget::{Budget, Claims, Limits, Slot};
 use crate::cache::{Cache, Kind};
 use crate::compiler::{AboutLink, Link, Linker};
 use crate::files::{self, Files, Hash};
@@ -31,6 +31,7 @@ mod key;
 mod link;
 mod link_list;
 mod plan;
+mod product;
 pub mod query;
 
 pub(crate) use commands::find_tool;
@@ -85,8 +86,10 @@ pub struct Ran {
 
 pub fn build(ws: &Workspace, requests: Vec<Request>, options: &Options) -> Result<Report> {
     let cache = Cache::open(&options.cache)?;
+    product::clear(&ws.root, &requests)?;
+    let tools = product::tools(ws, &requests)?;
     let ((units, failures), mut report, placed) =
-        session(ws, options, &cache, options.keep_going, |runner| runner.build(&requests))?;
+        session(ws, options, &cache, options.keep_going, |runner| runner.build(&requests, &tools))?;
     if failures.is_empty() {
         let is_wanted = |build: &str, path: &str, owner: &str| !ws.whole || tidy::is_wanted(ws, build, path, owner);
         tidy::outputs(&ws.root, &cache, placed, |build| ws.builds.contains_key(build), is_wanted);
@@ -225,6 +228,13 @@ struct Runner<'a> {
     journal: why::Journal<'a>,
 }
 
+/// The user's own settings, for programs that go by them.
+fn users_environment() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
 /// One build, ready to run.
 struct Planned {
     build: String,
@@ -236,8 +246,9 @@ struct Planned {
     /// By name, those that the links need.
     linkers: BTreeMap<String, Linker>,
     resolved: Resolved,
-    /// The targets asked for.
+    /// The targets and the products asked for.
     wanted: Vec<String>,
+    products: Vec<String>,
 }
 
 impl Planned {
@@ -295,7 +306,7 @@ struct Generated {
 }
 
 impl Runner<'_> {
-    fn build(&self, requests: &[Request]) -> Result<(usize, Vec<String>)> {
+    fn build(&self, requests: &[Request], tools: &product::Tools) -> Result<(usize, Vec<String>)> {
         self.forget_problems();
         let mut plans = Vec::new();
         for request in requests {
@@ -324,7 +335,8 @@ impl Runner<'_> {
             skipped.push(node.broken || deps[i].iter().any(|dep| skipped[*dep]));
         }
         let made: Vec<Mutex<Made>> = all.iter().map(|_| Mutex::default()).collect();
-        let failures = schedule(&deps, self.options.jobs, self.options.keep_going, |i| {
+        let is_made: Vec<AtomicBool> = all.iter().map(|_| AtomicBool::new(false)).collect();
+        let mut failures = schedule(&deps, self.options.jobs, self.options.keep_going, |i| {
             if skipped[i] {
                 return Ok(Turn::Done(()));
             }
@@ -340,13 +352,43 @@ impl Runner<'_> {
             Ok(match turn {
                 Turn::Done(result) => {
                     *made[i].lock().unwrap() = result;
+                    is_made[i].store(true, Ordering::Relaxed);
                     Turn::Done(())
                 }
                 Turn::Claimed => Turn::Claimed,
                 Turn::Full => Turn::Full,
             })
         });
+        // If something was lost, all of this is done again.
+        if (failures.is_empty() || self.options.keep_going) && !self.lost.load(Ordering::Relaxed) {
+            let mut products: Vec<(&Planned, &String)> = Vec::new();
+            for plan in &plans {
+                let failed = |i: &usize| std::ptr::eq(all[*i].0, plan) && !is_made[*i].load(Ordering::Relaxed);
+                let failed: HashSet<&str> = (0..all.len()).filter(failed).map(|i| all[i].1.subject.as_str()).collect();
+                let has_all = |name: &&String| {
+                    plan.resolved.products[*name].names().iter().all(|need| !failed.contains(need.as_str()))
+                };
+                products.extend(plan.products.iter().filter(has_all).map(|name| (plan, name)));
+            }
+            if !products.is_empty() {
+                let none = vec![vec![]; products.len()];
+                failures.extend(schedule(&none, self.options.jobs, self.options.keep_going, |i| {
+                    self.product(products[i].0, products[i].1, tools)
+                }));
+            }
+        }
         Ok((units, self.all_problems(failures)))
+    }
+
+    /// Cores for a program that can use several, if there are any to spare, beside the one it has.
+    fn spare_cores(&self) -> Result<Vec<Slot<'_>>> {
+        let most = (self.budget.cores() / 2).min(self.options.jobs);
+        let mut more = Vec::new();
+        while more.len() + 1 < most {
+            let Some(slot) = self.budget.try_take(SMALL)? else { break };
+            more.push(slot);
+        }
+        Ok(more)
     }
 
     /// Notes `e`, if this run goes on without what is wrong.
