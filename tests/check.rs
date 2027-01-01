@@ -253,3 +253,46 @@ fn fix_writes_through_a_link() {
     assert!(s.root.join("lc/robin.toml").is_symlink());
     assert!(s.read("lc/real.toml").contains("\"a\", \"b\""));
 }
+
+#[cfg(unix)]
+#[test]
+fn fix_keeps_the_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = space();
+    let file = s.root.join("lc/robin.toml");
+    let set = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    set(0o444);
+    let before = s.read("lc/robin.toml");
+    let said = says(&s, &["--fix"], 1);
+    assert!(said.contains("\n  it cannot be added: lc/robin.toml is read-only\n"), "{said}");
+    assert_eq!(s.read("lc/robin.toml"), before);
+    set(0o640);
+    says(&s, &["--fix"], 0);
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn a_build_named_twice_is_checked_once() {
+    let said = says(&space(), &["debug", "debug"], 1);
+    assert!(
+        said.contains(&format!("error: {A} (build debug)\n")) && last(&said).starts_with("checked 1 build "),
+        "{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_that_fails_runs_once() {
+    let s = space();
+    s.put("robin.toml", &format!("{}\n[tool.sh]\nfind = [\"sh\"]\n", s.read("robin.toml")));
+    s.put(
+        "lg/robin.toml",
+        "[command.g]\nrun = [\"{sh}\", \"lg/g.sh\"]\ninputs = [\"g.sh\"]\noutputs = [\"g.cpp\"]\n\n\
+         [library.h]\nsources = [\"{g}/g.cpp\"]\n",
+    );
+    let count = s.cache.join("count");
+    s.put("lg/g.sh", &format!("echo ran >> {}\nexit 1\n", count.display()));
+    let said = says(&s, &[], 1);
+    assert_eq!(said.matches("(builds debug, release)").count(), 3, "{said}");
+    assert_eq!(std::fs::read_to_string(count).unwrap(), "ran\n");
+}

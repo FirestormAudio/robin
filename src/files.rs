@@ -474,6 +474,17 @@ pub fn write_whole(path: &Path, bytes: &[u8], aside: &Path) -> Result<()> {
     })
 }
 
+/// Like `write_whole`, for a file that is there and keeps its permissions.
+pub fn rewrite(path: &Path, bytes: &[u8], aside: &Path) -> Result<()> {
+    let done = std::fs::write(aside, bytes)
+        .and_then(|()| std::fs::set_permissions(aside, path.metadata()?.permissions()))
+        .and_then(|()| replace(aside, path));
+    done.map_err(|e| {
+        let _ = std::fs::remove_file(aside);
+        Error(format!("cannot write {}: {e}", path.display()))
+    })
+}
+
 /// Renames over `to`. Windows refuses while another process has `to` open, so there it tries for a while.
 pub fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
     // Access denied, sharing violation, lock violation.

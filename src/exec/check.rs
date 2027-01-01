@@ -21,8 +21,9 @@ pub fn check(
     let cache = Cache::open(&options.cache)?;
     let look = |runner: &Runner| {
         let mut problems: Vec<Problem> = Vec::new();
+        runner.forget_problems();
         for build in builds {
-            runner.forget_problems();
+            runner.missing.lock().unwrap().clear();
             for text in runner.check(build, overrides) {
                 match problems.iter_mut().find(|problem| problem.text == text) {
                     Some(known) => known.builds.push(build.clone()),

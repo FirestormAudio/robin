@@ -320,7 +320,7 @@ fn check(args: &CheckArgs) -> Outcome<bool> {
     };
     let (builds, others): (Vec<String>, Vec<String>) = match args.builds.is_empty() {
         true => ws.builds.keys().cloned().partition(is_here),
-        false => (args.builds.clone(), vec![]),
+        false => (args.builds.iter().collect::<BTreeSet<_>>().into_iter().cloned().collect(), vec![]),
     };
     for build in &others {
         eprintln!("passed over `{build}`, which is for {}", ws.builds[build].hosts.join(" and "));

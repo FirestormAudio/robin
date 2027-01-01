@@ -1,11 +1,11 @@
 //! Adds to robin.toml files what `robin check` finds missing.
 use crate::exec::Report;
 use crate::exec::check::Problem;
-use crate::files::write_whole;
+use crate::files::rewrite;
 use crate::manifest::{Declared, Workspace};
 use crate::{Error, Result, fail, layout, resolve};
 use std::collections::{BTreeMap, BTreeSet};
-use toml_edit::{Array, DocumentMut, Value};
+use toml_edit::{Array, Document, Item, Key, TableLike, Value};
 
 /// What was left when nothing more could be added.
 pub struct Fixed {
@@ -71,6 +71,9 @@ fn add(
     if layout::is_own(file) || path.starts_with(root.join(".robin")) {
         fail!("{file} is not the workspace's own");
     }
+    if path.metadata().map_err(cannot_read)?.permissions().readonly() {
+        fail!("{file} is read-only");
+    }
     let before = std::fs::read_to_string(&path).map_err(cannot_read)?;
     let after = with_dep(&before, &library.declared, provider).map_err(|e| Error(format!("{file}: {e}")))?;
     if after == before && library.settings.deps.iter().any(|dep| dep == provider) {
@@ -84,7 +87,7 @@ fn add(
     if let Some((_, e)) = wrong_builds(&changed, overrides).into_iter().find(|(build, _)| !wrong.contains_key(build)) {
         return Err(e);
     }
-    write_whole(&path, after.as_bytes(), &path.with_added_extension(std::process::id().to_string()))?;
+    rewrite(&path, after.as_bytes(), &path.with_added_extension(std::process::id().to_string()))?;
     Ok(Some(changed))
 }
 
@@ -93,52 +96,110 @@ fn wrong_builds(ws: &Workspace, overrides: &BTreeMap<String, String>) -> BTreeMa
     ws.builds.keys().filter_map(|b| Some((b.clone(), resolve::resolve(ws, b, overrides).err()?))).collect()
 }
 
-/// `text`, a robin.toml, with `dep` added to the `deps` of the table `to`.
+/// `text`, a robin.toml, with `dep` added to the `deps` of the table `to`. All else in it stays byte for byte.
 pub fn with_dep(text: &str, to: &Declared, dep: &str) -> Result<String> {
     let Declared { kind, name, deps, .. } = to;
-    let (kind, name) = (kind.as_str(), name.as_str());
-    // Without these, the table would lose what it has by default.
-    let default = || Array::from_iter(deps);
-    let mut document: DocumentMut = text.parse().map_err(|e| Error(format!("{e}")))?;
-    let Some(item) = document.get_mut(kind).and_then(|kind| kind.get_mut(name)) else {
-        fail!("there is no table `{kind}.{name}`")
+    let (mark, text) = text.split_at(if text.starts_with('\u{feff}') { 3 } else { 0 });
+    let document = Document::parse(text).map_err(|e| Error(format!("{e}")))?;
+    let found = document.get(kind).and_then(|kind| Some((kind, kind.get(name)?)));
+    let Some((above, item)) = found else { fail!("there is no table `{kind}.{name}`") };
+    let Some(table) = item.as_table_like() else { fail!("`{kind}.{name}` is not a table") };
+    let (at, new) = match table.get("deps").map(Item::as_array) {
+        Some(None) => fail!("`deps` is not a list"),
+        Some(Some(list)) if list.iter().any(|entry| entry.as_str() == Some(dep)) => (0, String::new()),
+        Some(Some(list)) => return Ok(format!("{mark}{}", with_entry(text, list, &quoted(dep)))),
+        // Without those of the rule, the table would lose what it has by default.
+        None => {
+            let all: Vec<String> = deps.iter().map(|dep| quoted(dep)).chain([quoted(dep)]).collect();
+            new_list(text, above, item, to, &format!("deps = [{}]", all.join(", ")))
+        }
     };
-    if let Some(table) = item.as_inline_table_mut()
-        && !table.contains_key("deps")
-    {
-        // The space before the brace is kept with the last value.
-        let last = table.iter_mut().last().map(|(_, value)| value.decor_mut());
-        let space = last.and_then(|decor| Some((decor.suffix()?.as_str()?.to_string(), decor.set_suffix("")).0));
-        table.insert("deps", Value::from(default()).decorated(" ", space.unwrap_or_default()));
-    }
-    let Some(table) = item.as_table_like_mut() else { fail!("`{kind}.{name}` is not a table") };
-    let Some(list) = table.entry("deps").or_insert(toml_edit::value(default())).as_array_mut() else {
-        fail!("`deps` is not a list")
-    };
-    if list.iter().any(|entry| entry.as_str() == Some(dep)) {
-        return Ok(text.into());
-    }
-    push(list, dep);
-    // The parser makes every line end a plain one.
-    let after = document.to_string();
-    Ok(if text.contains("\r\n") { after.replace("\r\n", "\n").replace('\n', "\r\n") } else { after })
+    Ok(format!("{mark}{}{new}{}", &text[..at], &text[at..]))
 }
 
-/// Adds `entry` on a line of its own if the last one has its own.
-fn push(list: &mut Array, entry: &str) {
-    let text = |raw: Option<&toml_edit::RawString>| raw.and_then(|raw| raw.as_str()).unwrap_or_default().to_string();
-    let after = text(Some(list.trailing()));
-    let Some(last) = list.iter_mut().last() else { return list.push(entry) };
-    let before = text(last.decor().prefix());
-    let Some((_, indent)) = before.rsplit_once('\n') else { return list.push(entry) };
-    // A comment after the last entry stays in its line. The line with the bracket is the last of what follows.
-    let follows = text(last.decor().suffix()) + &after;
-    last.decor_mut().set_suffix("");
-    let (comment, end) = follows.rsplit_once('\n').unwrap_or((&follows, ""));
-    let new = Value::from(entry).decorated(format!("{comment}\n{indent}"), "");
-    list.push_formatted(new);
-    list.set_trailing(format!("\n{end}"));
-    list.set_trailing_comma(true);
+fn quoted(text: &str) -> String {
+    Value::from(text).to_string()
+}
+
+/// Where the values of `table` end in the text, if it has any.
+fn end(table: &dyn TableLike) -> Option<usize> {
+    let of_item = |item: &Item| match item.as_table_like() {
+        Some(inner) if inner.is_dotted() => end(inner),
+        _ => item.as_value()?.span().map(|span| span.end),
+    };
+    table.iter().filter_map(|(_, item)| of_item(item)).max()
+}
+
+/// The line end that `text` has last, or a plain one.
+fn line_end(text: &str) -> &'static str {
+    let line = text.rfind('\n').map_or("", |at| &text[..at]);
+    if line.ends_with('\r') { "\r\n" } else { "\n" }
+}
+
+/// Where to put `setting` into `item`, a table in the table `above`, and how it is written there.
+fn new_list(text: &str, above: &Item, item: &Item, to: &Declared, setting: &str) -> (usize, String) {
+    let last = item.as_table_like().and_then(end);
+    let header = item.as_table().filter(|table| !table.is_implicit() && !table.is_dotted()).and_then(|t| t.span());
+    if let Some(span) = item.as_inline_table().filter(|table| !table.is_dotted()).and_then(|table| table.span()) {
+        return match last {
+            Some(last) => (last, format!(", {setting}")),
+            None => (span.start + 1, format!(" {setting} ")),
+        };
+    }
+    // Only tables within it are there.
+    let Some(after) = last.or(header.map(|span| span.end)) else {
+        let eol = line_end(text);
+        let gap = if text.ends_with('\n') { eol.to_string() } else { eol.repeat(2) };
+        let (kind, name) = (Key::new(&to.kind), Key::new(&to.name));
+        return (text.len(), format!("{gap}[{kind}.{name}]{eol}{setting}{eol}"));
+    };
+    let is_dotted = |item: &Item| item.as_table_like().is_some_and(|table| table.is_dotted());
+    let mut keys = String::new();
+    if is_dotted(item) {
+        keys = format!("{}.", Key::new(&to.name));
+        if is_dotted(above) {
+            keys = format!("{}.{keys}", Key::new(&to.kind));
+        }
+    }
+    let at = text[after..].find('\n').map_or(text.len(), |at| after + at + 1);
+    let eol = line_end(&text[..at]);
+    let gap = if text[..at].ends_with('\n') { "" } else { eol };
+    (at, format!("{gap}{keys}{setting}{eol}"))
+}
+
+/// `text` with `entry` added to `list`, on a line of its own if the last one has its own.
+fn with_entry(text: &str, list: &Array, entry: &str) -> String {
+    let span = list.span().expect("it was read from the text");
+    let (open, close) = (span.start + 1, span.end - 1);
+    let put = |at: usize, new: &str, rest: usize| format!("{}{new}{}", &text[..at], &text[rest..]);
+    let last = list.iter().last().and_then(|last| last.span());
+    let Some(last) = last else {
+        // There may be a comment.
+        return match text[open..close].rfind('\n') {
+            Some(line) if !text[open..close].trim().is_empty() => {
+                let line = open + line + 1;
+                put(line, &format!("    {entry},{}", line_end(&text[..line])), line)
+            }
+            _ => put(open, entry, close),
+        };
+    };
+    let line = text[..last.start].rfind('\n').map_or(0, |at| at + 1);
+    let indent = &text[line..last.start];
+    if !indent.trim().is_empty() {
+        return put(last.end, &format!(", {entry}"), last.end);
+    }
+    let eol = line_end(&text[..line]);
+    // What follows the last entry: a comma, and comments that stay where they are.
+    let rest = &text[last.end..close];
+    let has_comma = rest.lines().any(|line| line.split('#').next().is_some_and(|code| code.contains(',')));
+    let comma = if has_comma { "" } else { "," };
+    match rest.rfind('\n') {
+        Some(line) => {
+            let line = last.end + line + 1;
+            format!("{}{comma}{}{indent}{entry},{eol}{}", &text[..last.end], &text[last.end..line], &text[line..])
+        }
+        None => put(last.end, &format!(",{eol}{indent}{entry}"), last.end),
+    }
 }
 
 #[cfg(test)]
@@ -208,5 +269,50 @@ mod tests {
     fn a_table_on_one_line() {
         let new = "[library]\nx = { sources = [\"a\"], deps = [\"new\"] }\n";
         assert_eq!(with_dep("[library]\nx = { sources = [\"a\"] }\n", &x(), "new").unwrap(), new);
+    }
+
+    #[test]
+    fn all_else_stays_as_it_is() {
+        becomes("[library.x]\ndeps = [ \"a\" ]\n", "[library.x]\ndeps = [ \"a\", \"new\" ]\n");
+        becomes("[library.x]\ndeps = [\"a\",]\n", "[library.x]\ndeps = [\"a\", \"new\",]\n");
+        becomes("[library.x]\ndeps = [\"a\" # why\n]\n", "[library.x]\ndeps = [\"a\", \"new\" # why\n]\n");
+        becomes("[library.x]\ndeps = [ ]\n", "[library.x]\ndeps = [\"new\"]\n");
+        becomes(
+            "[library.x]\ndeps = [\n    # none, yet\n]\n",
+            "[library.x]\ndeps = [\n    # none, yet\n    \"new\",\n]\n",
+        );
+        becomes("[library.x]\ndeps = [\"a\",\n  \"b\"]\n", "[library.x]\ndeps = [\"a\",\n  \"b\",\n  \"new\"]\n");
+        becomes("\u{feff}[library.x]\ndeps = [\"a\"]\n", "\u{feff}[library.x]\ndeps = [\"a\", \"new\"]\n");
+        becomes(
+            "# one\r\n[library.x]\ndeps = [\n  \"a\",\n]\n# two\r\n",
+            "# one\r\n[library.x]\ndeps = [\n  \"a\",\n  \"new\",\n]\n# two\r\n",
+        );
+    }
+
+    #[test]
+    fn a_list_is_added_wherever_the_table_is() {
+        becomes("[library.x]", "[library.x]\ndeps = [\"new\"]\n");
+        becomes("[library.x] # why\n[library.y]\n", "[library.x] # why\ndeps = [\"new\"]\n[library.y]\n");
+        becomes(
+            "[library.x]\nsources = [\n  \"a\",\n] # all\npublic.flags = []\n# end\n",
+            "[library.x]\nsources = [\n  \"a\",\n] # all\npublic.flags = []\ndeps = [\"new\"]\n# end\n",
+        );
+        becomes("library.x.sources = []\n", "library.x.sources = []\nlibrary.x.deps = [\"new\"]\n");
+        becomes("[library]\nx.public.flags = []\n", "[library]\nx.public.flags = []\nx.deps = [\"new\"]\n");
+        becomes("[library]\nx = {}\n", "[library]\nx = { deps = [\"new\"] }\n");
+        becomes("library = { x = { use = [] } }\n", "library = { x = { use = [], deps = [\"new\"] } }\n");
+        becomes(
+            "[library.x.when.arm]\nsources = []\n",
+            "[library.x.when.arm]\nsources = []\n\n[library.x]\ndeps = [\"new\"]\n",
+        );
+    }
+
+    #[test]
+    fn a_name_is_quoted_if_it_has_to_be() {
+        let to = Declared { name: "x.y".into(), deps: vec!["by \"rule\"".into()], ..x() };
+        let new = with_dep("[library]\n\"x.y\".sources = []\n", &to, "new").unwrap();
+        assert!(new.starts_with("[library]\n\"x.y\".sources = []\n\"x.y\".deps = ["), "{new}");
+        let read: toml::Table = new.parse().unwrap();
+        assert_eq!(read["library"]["x.y"]["deps"], toml::Value::from(vec!["by \"rule\"", "new"]));
     }
 }
