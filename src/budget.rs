@@ -3,11 +3,13 @@ use crate::cache::Cache;
 use crate::files::{Hash, is_at};
 use crate::{Error, Result, fail};
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -84,19 +86,65 @@ fn memory() -> u64 {
 
 #[cfg(windows)]
 fn memory() -> u64 {
+    status().map_or(8 << 30, |status| status.ullTotalPhys)
+}
+
+#[cfg(windows)]
+fn status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: the structure is plain data, valid when zeroed, and holds its own size.
     unsafe {
         let mut status: MEMORYSTATUSEX = std::mem::zeroed();
         status.dwLength = std::mem::size_of_val(&status) as u32;
-        if GlobalMemoryStatusEx(&mut status) != 0 { status.ullTotalPhys } else { 8 << 30 }
+        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status)
     }
 }
+
+/// How many bytes programs could still get without taking them from others, if the system says.
+#[cfg(target_os = "linux")]
+pub fn free() -> Option<u64> {
+    listed(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable:")
+}
+
+/// The bytes that `about`, a `/proc/meminfo`, has after `name`.
+#[cfg(target_os = "linux")]
+fn listed(about: &str, name: &str) -> Option<u64> {
+    let kilobytes = about.lines().find_map(|line| line.strip_prefix(name))?;
+    Some(kilobytes.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? << 10)
+}
+
+/// What is to stay free: 5% of all memory. In a container, `free` may speak of that alone, and then so does this.
+fn reserve() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Some(all) = std::fs::read_to_string("/proc/meminfo").ok().and_then(|about| listed(&about, "MemTotal:")) {
+        return all / 20;
+    }
+    memory() / 20
+}
+
+#[cfg(windows)]
+pub fn free() -> Option<u64> {
+    status().map(|status| status.ullAvailPhys)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn free() -> Option<u64> {
+    None
+}
+
+/// Says how many bytes are free, if it can.
+pub type Free = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// For how long an action may not have taken the memory that it will use, in milliseconds.
+const NEW: u64 = 3000;
 
 /// What is in use now, in `budget.json`, changed only while holding `budget.lock`.
 pub struct Budget<'a> {
     cache: &'a Cache,
     limits: Limits,
+    /// What is to stay free for other programs, and how much is.
+    reserve: u64,
+    free: Free,
     next: AtomicU64,
     /// Our slots that are free again. The file may not say so yet, if the disk was full.
     freed: Mutex<HashSet<u64>>,
@@ -108,6 +156,16 @@ struct Entry {
     lease: String,
     id: u64,
     bytes: u64,
+    /// When it began, in milliseconds since 1970. An older Robin does not say.
+    #[serde(default)]
+    since: u64,
+}
+
+impl Entry {
+    /// Whether it may still be going to take its memory.
+    fn is_new(&self, now: u64) -> bool {
+        self.since.abs_diff(now) < NEW
+    }
 }
 
 /// A core and some memory, until dropped.
@@ -118,25 +176,43 @@ pub struct Slot<'a> {
 
 impl<'a> Budget<'a> {
     pub fn new(cache: &'a Cache, limits: Limits) -> Budget<'a> {
-        Budget { cache, limits, next: AtomicU64::new(0), freed: Mutex::default() }
+        Budget::with_free(cache, limits, reserve(), Box::new(free))
+    }
+
+    /// One that keeps `reserve` bytes of those that `free` says there are.
+    pub fn with_free(cache: &'a Cache, limits: Limits, reserve: u64, free: Free) -> Budget<'a> {
+        Budget { cache, limits, reserve, free, next: AtomicU64::new(0), freed: Mutex::default() }
     }
 
     /// A slot for an action that needs `bytes`, or None if there is no room now. One that needs more than there is
-    /// waits until it can run alone.
+    /// waits until it can run alone. One for which other programs leave no room waits until this Robin runs nothing
+    /// else.
     pub fn try_take(&'a self, bytes: u64) -> Result<Option<Slot<'a>>> {
         let bytes = bytes.min(self.limits.bytes);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.change(|entries| {
+            // Only now, since others may have held the lock for long.
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+            let free = OnceCell::new();
             let fits = |entries: &[Entry]| {
                 let used = entries.iter().map(|e| e.bytes).sum::<u64>();
-                entries.len() < self.limits.cores && used.saturating_add(bytes) <= self.limits.bytes
+                if entries.len() >= self.limits.cores || used.saturating_add(bytes) > self.limits.bytes {
+                    return false;
+                }
+                // One of this Robin's can always run, or a build would never end. An action of another may wait for it.
+                if !entries.iter().any(|e| e.lease == self.cache.lease()) {
+                    return true;
+                }
+                let new = entries.iter().filter(|e| e.is_new(now)).map(|e| e.bytes).sum::<u64>();
+                free.get_or_init(|| (self.free)())
+                    .is_none_or(|free| free.saturating_sub(new) >= bytes.saturating_add(self.reserve))
             };
             if !fits(entries) {
                 self.drop_dead(entries);
             }
             let fits = fits(entries);
             if fits {
-                entries.push(Entry { lease: self.cache.lease().into(), id, bytes });
+                entries.push(Entry { lease: self.cache.lease().into(), id, bytes, since: now });
             }
             fits
         })
@@ -240,4 +316,24 @@ impl Drop for Claim {
 
 fn open(path: &Path) -> std::io::Result<File> {
     File::options().read(true).write(true).create(true).truncate(false).open(path)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn some_of_the_memory_is_free() {
+        let free = free().unwrap();
+        assert!(free > 0 && free <= memory(), "{free}");
+    }
+
+    #[test]
+    fn the_reserve_is_part_of_the_memory_that_free_speaks_of() {
+        let about = "MemTotal:        3145728 kB\nMemFree:          100 kB\nMemAvailable:    2097152 kB\n";
+        assert_eq!(listed(about, "MemTotal:"), Some(3 << 30));
+        assert_eq!(listed(about, "MemAvailable:"), Some(2 << 30));
+        assert_eq!(listed(about, "SwapFree:"), None);
+        assert_eq!(reserve(), listed(&std::fs::read_to_string("/proc/meminfo").unwrap(), "MemTotal:").unwrap() / 20);
+    }
 }

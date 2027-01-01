@@ -8,7 +8,7 @@ use crate::process::{Cmd, Long, watch};
 use crate::progress::{self, say};
 use crate::schedule::{SMALL, Turn, schedule};
 use crate::{Error, Result, fail, layout, tidy};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 type Tests = BTreeMap<String, Test>;
-type Matcher = Box<dyn Fn(&str) -> bool>;
+type Matcher = Box<dyn Fn(&str, &Test) -> bool>;
 
 /// Keeps the tests asked for. A filter or label that fits none is a mistake.
 pub fn choose(tests: &mut Tests, filters: &[String], labels: &[String], excluded: &[String]) -> Result<()> {
@@ -28,13 +28,13 @@ pub fn choose(tests: &mut Tests, filters: &[String], labels: &[String], excluded
     for filter in filters {
         let matcher: Matcher = if filter.contains('*') {
             let glob = glob(filter)?;
-            Box::new(move |name| glob.is_match(name))
+            Box::new(move |name, _| glob.is_match(name))
         } else {
             let filter = filter.clone();
-            Box::new(move |name| name.contains(&filter))
+            Box::new(move |name, test| name.contains(&filter) || test.run == filter)
         };
-        if !tests.keys().any(|name| matcher(name)) {
-            fail!("there is no test like `{filter}`");
+        if !tests.iter().any(|(name, test)| matcher(name, test)) {
+            fail!("there is no test like `{filter}`{}", suggestion(tests, filter));
         }
         matchers.push(matcher);
     }
@@ -45,7 +45,7 @@ pub fn choose(tests: &mut Tests, filters: &[String], labels: &[String], excluded
     }
     let has = |test: &Test, labels: &[String]| labels.iter().any(|l| test.labels.contains(l));
     tests.retain(|name, test| {
-        (matchers.is_empty() || matchers.iter().any(|m| m(name)))
+        (matchers.is_empty() || matchers.iter().any(|m| m(name, test)))
             && (labels.is_empty() || has(test, labels))
             && !has(test, excluded)
     });
@@ -53,6 +53,23 @@ pub fn choose(tests: &mut Tests, filters: &[String], labels: &[String], excluded
         fail!("no test fits all of these filters and labels");
     }
     Ok(())
+}
+
+/// The tests and programs whose names contain `filter` or are close to it, as a question, if there are any.
+fn suggestion(tests: &Tests, filter: &str) -> String {
+    let names: BTreeSet<&str> = tests.iter().flat_map(|(name, test)| [name.as_str(), &test.run]).collect();
+    // Such a name is a program's, which only its whole name takes.
+    let score = |name: &str| if name.contains(filter) { 1.0 } else { strsim::jaro_winkler(name, filter) };
+    let scored = names.into_iter().map(|name| (score(name), name));
+    let mut close: Vec<(f64, &str)> = scored.filter(|(score, _)| *score >= 0.85).collect();
+    // Equal ones stay in the order of their names.
+    close.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let close: Vec<String> = close.iter().take(3).map(|(_, name)| format!("`{name}`")).collect();
+    match close.split_last() {
+        None => String::new(),
+        Some((last, [])) => format!(" (did you mean {last}?)"),
+        Some((last, others)) => format!(" (did you mean {} or {last}?)", others.join(", ")),
+    }
 }
 
 struct Ran {

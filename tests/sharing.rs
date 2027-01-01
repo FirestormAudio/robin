@@ -11,13 +11,132 @@ use std::time::Duration;
 
 const GB: u64 = 1 << 30;
 
+/// A budget that does not go by the free memory of this computer.
+fn budget(cache: &Cache, limits: Limits) -> Budget<'_> {
+    Budget::with_free(cache, limits, 0, Box::new(|| None))
+}
+
+/// One of 8 cores and 16 GB, on a computer with `free` bytes left, which is to keep 1 GB.
+fn on_computer(cache: &Cache, free: u64) -> Budget<'_> {
+    Budget::with_free(cache, Limits { cores: 8, bytes: 16 * GB }, GB, Box::new(move || Some(free)))
+}
+
+/// Writes down an action of 2 GB by `lease`, with `more` in its entry.
+fn in_budget(cache: &Cache, lease: &str, more: &str) {
+    let entry = format!("[{{\"lease\":{lease:?},\"id\":77,\"bytes\":{}{more}}}]", 2 * GB);
+    std::fs::write(cache.dir.join("budget.json"), entry).unwrap();
+}
+
+fn ms_ago(ms: i64) -> i64 {
+    std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64 - ms
+}
+
+#[test]
+fn leaves_room_for_other_programs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let budget = on_computer(&cache, 4 * GB);
+    let first = budget.try_take(2 * GB).unwrap();
+    assert!(first.is_some());
+    // The first has not used its own yet.
+    assert!(budget.try_take(2 * GB).unwrap().is_none());
+    assert!(budget.try_take(GB).unwrap().is_some());
+}
+
+#[test]
+fn counts_an_action_only_while_it_is_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    // One that is yet to come was written before the clock was set back.
+    for (ms, fits) in [(1000, false), (4000, true), (-60_000, true)] {
+        in_budget(&cache, cache.lease(), &format!(",\"since\":{}", ms_ago(ms)));
+        assert_eq!(on_computer(&cache, 4 * GB).try_take(2 * GB).unwrap().is_some(), fits, "{ms}");
+    }
+}
+
+#[test]
+fn one_action_always_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let budget = on_computer(&cache, 0);
+    let first = budget.try_take(2 * GB).unwrap();
+    assert!(first.is_some());
+    assert!(budget.try_take(1).unwrap().is_none());
+    drop(first);
+    assert!(budget.try_take(2 * GB).unwrap().is_some());
+}
+
+#[test]
+fn a_dead_robin_is_not_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    in_budget(&cache, "nobody", &format!(",\"since\":{}", ms_ago(0)));
+    assert!(on_computer(&cache, 0).try_take(2 * GB).unwrap().is_some());
+}
+
+#[test]
+fn a_dead_robins_action_is_not_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let entry = |lease: &str, id: u64, ms: i64| {
+        format!("{{\"lease\":{lease:?},\"id\":{id},\"bytes\":{},\"since\":{}}}", 2 * GB, ms_ago(ms))
+    };
+    let both = format!("[{},{}]", entry("nobody", 1, 0), entry(cache.lease(), 77, 4000));
+    std::fs::write(cache.dir.join("budget.json"), both).unwrap();
+    assert!(on_computer(&cache, 4 * GB).try_take(2 * GB).unwrap().is_some());
+}
+
+/// Or one that another waits for, such as in a test, would wait for that in turn.
+#[test]
+fn one_action_of_each_robin_always_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (outer, inner) = (Cache::open(dir.path()).unwrap(), Cache::open(dir.path()).unwrap());
+    let (outer, inner) = (on_computer(&outer, 0), on_computer(&inner, 0));
+    let _test = outer.try_take(2 * GB).unwrap().unwrap();
+    let first = inner.try_take(2 * GB).unwrap();
+    assert!(first.is_some());
+    assert!(inner.try_take(1).unwrap().is_none());
+    drop(first);
+    assert!(inner.try_take(2 * GB).unwrap().is_some());
+}
+
+#[test]
+fn an_action_begins_when_it_gets_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    let budget = on_computer(&cache, 4 * GB);
+    let lock = std::fs::File::create(cache.dir.join("budget.lock")).unwrap();
+    lock.lock().unwrap();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| budget.try_take(GB).unwrap().unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        let released = ms_ago(0);
+        lock.unlock().unwrap();
+        let _slot = waiting.join().unwrap();
+        let entries = std::fs::read(cache.dir.join("budget.json")).unwrap();
+        let entries: serde_json::Value = serde_json::from_slice(&entries).unwrap();
+        assert!(entries[0]["since"].as_i64().unwrap() >= released, "{entries} {released}");
+    });
+}
+
+/// Those of an older Robin.
+#[test]
+fn reads_entries_without_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path()).unwrap();
+    in_budget(&cache, cache.lease(), "");
+    let budget = on_computer(&cache, 4 * GB);
+    assert_eq!(budget.in_use().unwrap(), (1, 2 * GB));
+    assert!(budget.try_take(2 * GB).unwrap().is_some());
+}
+
 /// Run by the tests below as a program of its own: takes a claim and 3 GB, then sleeps until it is killed.
 #[test]
 #[ignore]
 fn helper_holds() {
     let Some(dir) = std::env::var_os("HOLD_IN") else { return };
     let cache = Cache::open(Path::new(&dir)).unwrap();
-    let budget = Budget::new(&cache, Limits { cores: 4, bytes: 4 * GB });
+    let budget = budget(&cache, Limits { cores: 4, bytes: 4 * GB });
     let claims = Claims::new(&cache);
     let _claim = claims.try_claim(Hash::of_bytes(b"key")).unwrap().unwrap();
     let _slot = budget.try_take(3 * GB).unwrap().unwrap();
@@ -41,7 +160,7 @@ fn holder(dir: &Path) -> Child {
 fn dead_process_gives_back_its_budget() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path()).unwrap();
-    let budget = Budget::new(&cache, Limits { cores: 4, bytes: 4 * GB });
+    let budget = budget(&cache, Limits { cores: 4, bytes: 4 * GB });
     let mut child = holder(dir.path());
     assert!(budget.try_take(2 * GB).unwrap().is_none());
     assert!(budget.try_take(GB).unwrap().is_some());
@@ -96,7 +215,7 @@ fn a_claim_has_one_holder() {
 fn a_slot_is_free_again_even_if_that_cannot_be_written() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path()).unwrap();
-    let budget = Budget::new(&cache, Limits { cores: 1, bytes: GB });
+    let budget = budget(&cache, Limits { cores: 1, bytes: GB });
     let slot = budget.try_take(1).unwrap().unwrap();
     let (tmp, aside) = (cache.dir.join("tmp"), cache.dir.join("aside"));
     std::fs::rename(&tmp, &aside).unwrap();
@@ -122,7 +241,7 @@ fn statistics_that_cannot_be_kept_do_not_fail_a_build() {
 fn oversized_action_runs_alone() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::open(dir.path()).unwrap();
-    let budget = Budget::new(&cache, Limits { cores: 2, bytes: GB });
+    let budget = budget(&cache, Limits { cores: 2, bytes: GB });
     let small = budget.try_take(1).unwrap().unwrap();
     assert!(budget.try_take(5 * GB).unwrap().is_none());
     drop(small);
@@ -207,7 +326,7 @@ fn memory_limit_holds_across_processes() {
     let (a, b) = (Space::small(), Space::small());
     let cache = Cache::open(&a.cache).unwrap();
     // Nothing is known of any compile yet, so each counts as 1 GB.
-    let budget = Budget::new(&cache, Limits { cores: 3, bytes: 2 * GB });
+    let budget = budget(&cache, Limits { cores: 3, bytes: 2 * GB });
     let most = std::sync::Mutex::new((0, 0, 0));
     let seen = AtomicBool::new(false);
     two(&a, &b, &[("ROBIN_MEMORY", "2G"), ("ROBIN_CORES", "3")], || {
