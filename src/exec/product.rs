@@ -40,6 +40,10 @@ impl Runner<'_> {
     pub(super) fn product(&self, plan: &Planned, name: &str, tools: &Tools) -> Result<Turn<()>> {
         let product = &plan.resolved.products[name];
         let what = format!("product {name}");
+        // Another Robin may be making it from other options.
+        let folder = self.ws.root.join(layout::OUT).join(&plan.build);
+        let claim = Hash::of(&[b"product", folder.display().to_string().as_bytes(), name.as_bytes()]);
+        let Some(_claim) = self.claims.try_claim(claim)? else { return Ok(Turn::Claimed) };
         let stat = Hash::of(&[b"product", plan.build.as_bytes(), name.as_bytes()]);
         let last = self.cache.get::<u64>(Kind::Stats, stat);
         let Some(_slot) = self.budget.try_take(last.map_or(LARGE, |peak| peak + peak / 10))? else {
@@ -53,7 +57,11 @@ impl Runner<'_> {
         std::fs::create_dir(&out).map_err(|e| Error(format!("cannot create {}: {e}", out.display())))?;
         let jobs = (more.len() + 1).to_string();
         let cmd = self.product_command(plan, product, tools, &out.display().to_string(), &jobs)?;
-        let (done, said) = self.run(&cmd, &what)?;
+        self.check_lists(plan, name)?;
+        let done = self.run(&cmd, &what);
+        // If it failed, that may be why.
+        self.check_lists(plan, name)?;
+        let (done, said) = done?;
         let said = format!("{}{said}", String::from_utf8_lossy(&done.stdout)).trim_end().to_string();
         self.show(Hash::of(&[what.as_bytes(), plan.build.as_bytes(), said.as_bytes()]), &what, &said);
 
@@ -80,6 +88,19 @@ impl Runner<'_> {
         let context = graph::context(plan.toolchain.id, &[]);
         self.ran.lock().unwrap().push(Ran { kind: "product", subject: name.into(), context });
         Ok(Turn::Done(()))
+    }
+
+    /// Fails if a link list that the product `name` gets is no longer as this run made it.
+    fn check_lists(&self, plan: &Planned, name: &str) -> Result<()> {
+        let lists = self.lists.lock().unwrap();
+        for need in plan.resolved.products[name].names() {
+            let Some(made) = lists.get(&(plan.build.clone(), need.clone())) else { continue };
+            let path = layout::output(&plan.build, &plan.resolved.library(&need).output);
+            if !std::fs::read(self.ws.root.join(path)).is_ok_and(|now| Hash::of_bytes(&now) == *made) {
+                fail!("product `{name}`: another build changed `{need}` meanwhile; build again");
+            }
+        }
+        Ok(())
     }
 
     /// The command of `product`, with all its braces filled in.

@@ -253,4 +253,46 @@ mod made {
         // Before the build, which may take long.
         assert!(!s.root.join(".robin/out/debug/prog").exists());
     }
+
+    /// A product `image` that gets a link list, and what its script does.
+    fn linked(script: &str) -> Space {
+        let s =
+            with("[product.image]\nrun = [\"{sh}\", \"image.sh\", \"{bundle}\", \"{out}\"]\noutputs = [\"image\"]\n");
+        s.put("list/robin.toml", "[link_list.bundle]\ndeps = [\"text\"]\n");
+        s.put("image.sh", script);
+        s
+    }
+
+    #[test]
+    fn gets_the_path_of_a_link_list() {
+        let s = linked("echo $1 > $2/image\ncat $1 >> $2/image\n");
+        s.build(&["debug:image", "--option", "greeting=goodbye"]);
+        let text = s.read(".robin/out/debug/image");
+        let (path, list) = text.split_once('\n').unwrap();
+        let wanted = std::fs::canonicalize(&s.root).unwrap().join(".robin/out/debug/bundle.link.json");
+        assert_eq!(Path::new(path), wanted);
+        let list: serde_json::Value = serde_json::from_str(list).unwrap();
+        assert_eq!(list["options"]["greeting"], "goodbye");
+    }
+
+    #[test]
+    fn notices_a_list_that_changes_meanwhile() {
+        let s = linked("echo > $2/image\nprintf ' ' >> $1\n");
+        let said = fails(&s, &["debug:image"]);
+        let wanted = "product `image`: another build changed `bundle` meanwhile; build again";
+        assert!(said.contains(wanted), "{said}");
+        assert!(!s.root.join(".robin/out/debug/image").exists());
+    }
+
+    #[test]
+    fn two_runs_take_turns() {
+        // Each fails if it finds that the other is at it.
+        let s = linked("mkdir ../busy || exit 1\nsleep 0.3\nrmdir ../busy\necho > $2/image\n");
+        s.build(&["debug:bundle"]);
+        let runs: Vec<_> = (0..3).map(|_| s.command(&["debug:image"]).spawn().unwrap()).collect();
+        for mut run in runs {
+            assert!(run.wait().unwrap().success());
+        }
+        assert!(s.root.join(".robin/out/debug/image").exists());
+    }
 }

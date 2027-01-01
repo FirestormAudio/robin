@@ -163,6 +163,7 @@ fn session<T>(
         checked_compiles: Mutex::default(),
         search_folders: Mutex::default(),
         programs: Mutex::default(),
+        lists: Mutex::default(),
         placed: Mutex::default(),
         cargo_ready: Mutex::default(),
         journal: why::Journal::new(&ws.root, cache),
@@ -222,6 +223,8 @@ struct Runner<'a> {
     /// The folders a compiler searches, by its path and flags.
     search_folders: Mutex<HashMap<Vec<String>, Vec<String>>>,
     programs: Mutex<BTreeMap<(String, String), String>>,
+    /// What this run's link lists say, by build and name.
+    lists: Mutex<HashMap<(String, String), Hash>>,
     placed: Mutex<AllPlaced>,
     /// The folders in which this run has seen to it that Cargo's toolchain is installed.
     cargo_ready: Mutex<HashSet<String>>,

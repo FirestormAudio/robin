@@ -104,6 +104,7 @@ impl Runner<'_> {
         let text = serde_json::to_vec(&list).map_err(|e| Error(format!("cannot write the list {name}: {e}")))?;
         let path = self.output(&plan.build, &target.output, name);
         let file = self.ws.root.join(&path);
+        self.lists.lock().unwrap().insert((plan.build.clone(), name.clone()), Hash::of_bytes(&text));
         let id = self.id(plan, "list", node);
         let mut about = why::Parts::new(&list.link_flags);
         about.add("the list of system libraries", list.system_libs.join(" "));
