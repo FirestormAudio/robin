@@ -5,6 +5,7 @@ pub mod compiler;
 pub mod exec;
 pub mod fetch;
 pub mod files;
+pub mod fix;
 pub mod flags;
 pub mod graph;
 pub mod layout;

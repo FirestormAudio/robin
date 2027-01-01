@@ -67,8 +67,19 @@ impl std::fmt::Display for Kind {
     }
 }
 
+/// The table that a target comes from: its own, or that from which a rule made it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Declared {
+    pub file: String,
+    pub kind: String,
+    pub name: String,
+    /// What a rule takes for its `deps` if it has none.
+    pub deps: Vec<String>,
+}
+
 pub struct Library {
     pub kind: Kind,
+    pub declared: Declared,
     /// The folder of its robin.toml, relative to the root; empty at the root.
     pub dir: String,
     /// The robin.toml it came from, for messages.
@@ -94,7 +105,7 @@ pub enum Intent {
 }
 
 /// What a library, a preset or a `when` block can say. Paths are relative to the root once loaded.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Settings {
     #[serde(rename = "use")]
@@ -145,14 +156,14 @@ pub struct Settings {
 }
 
 /// What an entry in a list of files stands for.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Found {
     /// The entry, for messages.
     pub entry: String,
     pub files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Public {
     pub defines: Vec<String>,
@@ -160,7 +171,7 @@ pub struct Public {
     pub system_include_dirs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FileSettings {
     pub flags: Vec<String>,

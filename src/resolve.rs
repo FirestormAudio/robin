@@ -2,8 +2,8 @@
 use crate::compiler::Compiler;
 use crate::flags::{TAKES_VALUE, includes_file};
 use crate::manifest::{
-    BUILT_IN, Command, CompilerName, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test, Value, When,
-    Workspace, glob, lists,
+    BUILT_IN, Command, CompilerName, Declared, Intent, Kind, Lto, Platform, Profile, Public, Settings, Std, Test,
+    Value, When, Workspace, glob, lists,
 };
 use crate::{Error, Result, fail, files, layout};
 use globset::GlobMatcher;
@@ -66,6 +66,7 @@ pub struct Library {
     pub variant_of: Option<String>,
     /// The robin.toml it came from, for messages.
     pub file: String,
+    pub declared: Declared,
     /// The libraries it lists itself that an executable must link along with it.
     pub links: Vec<String>,
     /// Those of them of which it gets every object.
@@ -114,6 +115,8 @@ pub struct Resolved {
     pub platform_flags: Vec<String>,
     /// What the objects of the `std` modules are compiled with.
     pub std_flags: Vec<String>,
+    /// Whether to plan for those objects although no program is asked for.
+    pub std_is_linked: bool,
     /// The platform, for messages, and what its programs run with: a program and its first arguments, or nothing.
     pub platform: String,
     pub emulator: Vec<String>,
@@ -326,6 +329,7 @@ pub fn resolve(ws: &Workspace, build: &str, overrides: &BTreeMap<String, String>
         commands,
         std,
         std_flags,
+        std_is_linked: false,
         link_flags,
         platform: chosen.platform.clone(),
         emulator: active.expand_all(&platform.emulator).map_err(in_build)?,
@@ -583,6 +587,7 @@ impl<'a> Active<'a> {
             deps,
             visible,
             file: library.file.clone(),
+            declared: library.declared.clone(),
             links: links.into_iter().map(String::from).collect(),
             whole: blocks.iter().flat_map(|b| &b.link_whole).cloned().collect(),
             variant_of: library.settings.variant_of.clone(),

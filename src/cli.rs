@@ -1,8 +1,8 @@
 //! The command line.
 use crate::cache::Cache;
-use crate::exec::{self, Options, Request, compdb};
+use crate::exec::{self, Options, Request, compdb, everything};
 use crate::fetch::Fetcher;
-use crate::{Error, Result, budget, fail, graph, layout, manifest, process, resolve, scan, test, trim, why};
+use crate::{Error, Result, budget, fail, fix, graph, layout, manifest, process, resolve, scan, test, trim, why};
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -22,6 +22,8 @@ enum Command {
     Build(BuildArgs),
     /// Build one build's tests and run them
     Test(TestArgs),
+    /// Look for mistakes in builds without compiling anything
+    Check(CheckArgs),
     /// Print what a build consists of, as JSON
     Query(QueryArgs),
     /// Write compile_commands.json, for editors and other tools, and with Clang build the modules it needs
@@ -70,6 +72,17 @@ struct TestArgs {
 }
 
 #[derive(clap::Args)]
+struct CheckArgs {
+    /// The builds to check [default: all that are for this system]
+    builds: Vec<String>,
+    /// Add the libraries that are missing in `deps` to the robin.toml files
+    #[arg(long)]
+    fix: bool,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(clap::Args)]
 struct QueryArgs {
     /// The build to describe
     build: String,
@@ -88,6 +101,10 @@ struct CompdbArgs {
     /// The file to write [default: compile_commands.json in the workspace]
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
+    /// Also write build_database.json in the workspace, which says what each target is made of
+    // Hidden until an editor can read the file. Then it is to be written always.
+    #[arg(long, hide = true)]
+    build_database: bool,
     #[command(flatten)]
     common: CommonArgs,
 }
@@ -151,6 +168,7 @@ pub fn main() -> ExitCode {
     let (directory, is_quiet) = match &command {
         Command::Build(BuildArgs { common, .. })
         | Command::Test(TestArgs { common, .. })
+        | Command::Check(CheckArgs { common, .. })
         | Command::Query(QueryArgs { common, .. })
         | Command::Compdb(CompdbArgs { common, .. }) => (&common.directory, !common.verbose),
         Command::Why(WhyArgs { directory, .. }) | Command::List(ListArgs { directory }) => (directory, false),
@@ -161,6 +179,7 @@ pub fn main() -> ExitCode {
     let done = match &command {
         Command::Build(args) => build(args).map(|good| if good { 0 } else { 1 }),
         Command::Test(args) => test(args).map(|good| if good { 0 } else { 1 }),
+        Command::Check(args) => check(args).map(|good| if good { 0 } else { 1 }),
         Command::Query(args) => query(args).map(|()| 0),
         Command::Compdb(args) => compdb(args).map(|good| if good { 0 } else { 3 }),
         Command::Why(args) => explain(args).map(|()| 0).map_err(mistake),
@@ -289,6 +308,58 @@ fn test(args: &TestArgs) -> Outcome<bool> {
     Ok(passed && report.failures.is_empty())
 }
 
+fn check(args: &CheckArgs) -> Outcome<bool> {
+    let ws = load(&args.common, None)?;
+    let known = |build: &&String| ws.builds.contains_key(*build);
+    if let Some(unknown) = args.builds.iter().find(|build| !known(build)) {
+        return Err(mistake(no_build(unknown, ws.builds.keys())));
+    }
+    let is_here = |build: &String| {
+        let hosts = &ws.builds[build].hosts;
+        hosts.is_empty() || hosts.iter().any(|host| host == std::env::consts::OS)
+    };
+    let (builds, others): (Vec<String>, Vec<String>) = match args.builds.is_empty() {
+        true => ws.builds.keys().cloned().partition(is_here),
+        false => (args.builds.iter().collect::<BTreeSet<_>>().into_iter().cloned().collect(), vec![]),
+    };
+    for build in &others {
+        eprintln!("passed over `{build}`, which is for {}", ws.builds[build].hosts.join(" and "));
+    }
+    let overrides = overrides(&args.common).map_err(mistake)?;
+    // Otherwise it would be a problem of each build.
+    let is_right = |(name, value): (&String, &String)| ws.option(name)?.read(name, value).map(|_| ());
+    overrides.iter().try_for_each(is_right).map_err(mistake)?;
+    let options = options(&args.common, true).map_err(mistake)?;
+    let look = |ws: &manifest::Workspace| exec::check::check(ws, &builds, &overrides, &options);
+    let fix::Fixed { problems, report, refused } = match args.fix {
+        true => {
+            let load =
+                |file: &str, text: &str| load_instead(&args.common, None, Some((file, text))).map_err(|(e, _)| e);
+            fix::fix(ws, &overrides, look, load).map_err(failure)?
+        }
+        false => {
+            let (problems, report) = look(&ws).map_err(failure)?;
+            fix::Fixed { problems, report, refused: BTreeMap::new() }
+        }
+    };
+    for problem in &problems {
+        let builds = if problem.builds.len() == 1 { "build" } else { "builds" };
+        eprintln!("error: {} ({builds} {})", problem.text, problem.builds.join(", "));
+        let missing = problem.missing.as_ref().map(|m| (m.target.clone(), m.provider.clone()));
+        if let Some(why) = missing.and_then(|missing| refused.get(&missing)) {
+            eprintln!("  it cannot be added: {why}");
+        }
+    }
+    write_report(&args.common, &report).map_err(failure)?;
+    let seconds = report.ms as f64 / 1000.0;
+    eprint!("checked {} in {seconds:.2} s", counted(builds.len(), "build"));
+    match problems.len() {
+        0 => eprintln!(),
+        errors => eprintln!(": {}", counted(errors, "error")),
+    }
+    Ok(problems.is_empty())
+}
+
 fn query(args: &QueryArgs) -> Outcome<()> {
     let wanted = args.targets.iter().map(|t| Some(t.clone())).collect::<Option<BTreeSet<_>>>();
     let ws = load(&args.common, wanted.filter(|targets| !targets.is_empty()))?;
@@ -333,11 +404,14 @@ fn compdb(args: &CompdbArgs) -> Outcome<bool> {
     let options = options(&args.common, true).map_err(mistake)?;
     let output = args.output.clone().unwrap_or(ws.root.join("compile_commands.json"));
     let request = Request { resolved, targets };
-    let (count, report) = compdb::write(&ws, &request, &files, &output, &options).map_err(failure)?;
+    let database = args.build_database.then(|| ws.root.join("build_database.json"));
+    let (count, report) =
+        compdb::write(&ws, &request, &files, &output, database.as_deref(), &options).map_err(failure)?;
     report.failures.iter().for_each(|failure| eprintln!("{failure}\n"));
     write_report(&args.common, &report).map_err(failure)?;
     let seconds = report.ms as f64 / 1000.0;
-    eprint!("wrote {count} commands to {} in {seconds:.2} s", output.display());
+    let also = database.map(|path| format!(" and the build database to {}", path.display())).unwrap_or_default();
+    eprint!("wrote {count} commands to {}{also} in {seconds:.2} s", output.display());
     match report.failures.len() {
         0 => eprintln!(),
         errors => eprintln!(", with {}", counted(errors, "error")),
@@ -350,8 +424,7 @@ fn explain(args: &WhyArgs) -> Result<()> {
     let (builds, _) = manifest::choices(&root)?;
     let build = &args.build;
     if !builds.contains_key(build) {
-        let known = builds.into_keys().collect::<Vec<_>>().join(", ");
-        fail!("there is no build `{build}` (there is {known})");
+        return Err(no_build(build, builds.keys()));
     }
     let Some(done) = why::last(&root, build) else {
         eprintln!("`{build}` has not been built here");
@@ -367,6 +440,11 @@ fn explain(args: &WhyArgs) -> Result<()> {
         eprintln!("the last run that did anything for `{build}` did nothing of this");
     }
     print(&text)
+}
+
+fn no_build<'b>(build: &str, known: impl Iterator<Item = &'b String>) -> Error {
+    let known = known.map(|name| name.as_str()).collect::<Vec<_>>().join(", ");
+    Error(format!("there is no build `{build}` (there is {known})"))
 }
 
 fn list(args: &ListArgs) -> Result<()> {
@@ -410,13 +488,16 @@ fn check_targets<'t>(ws: &manifest::Workspace, mut targets: impl Iterator<Item =
     }
 }
 
-/// The targets of a request for everything, which is all of the workspace's own.
-fn everything(ws: &manifest::Workspace, resolved: &resolve::Resolved) -> Vec<String> {
-    let own = resolved.libraries.iter().filter(|l| !ws.libraries[&l.name].fetched);
-    own.map(|l| l.name.clone()).collect()
+fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
+    load_instead(args, targets, None)
 }
 
-fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifest::Workspace> {
+/// Loads the workspace as if the robin.toml that `instead` names had the text there.
+fn load_instead(
+    args: &CommonArgs,
+    targets: Option<BTreeSet<String>>,
+    instead: Option<(&str, &str)>,
+) -> Outcome<manifest::Workspace> {
     let root = manifest::open(&args.directory).map_err(mistake)?;
     let limit = cache_limit().map_err(mistake)?;
     let cache = Cache::open(&cache_folder().map_err(mistake)?).map_err(failure)?;
@@ -424,7 +505,7 @@ fn load(args: &CommonArgs, targets: Option<BTreeSet<String>>) -> Outcome<manifes
     cache.sweep(&root.join(layout::TMP));
     let fetcher = Fetcher::new(&root, &cache, args.rehash);
     let (mut fetched, mut failed) = (false, false);
-    let ws = manifest::load_with(&root, targets.as_ref(), &mut |name, what| {
+    let ws = manifest::load_with(&root, targets.as_ref(), instead, &mut |name, what| {
         fetched = true;
         fetcher.fetch(name, what).inspect_err(|_| failed = true)
     });

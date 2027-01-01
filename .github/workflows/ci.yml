@@ -1,8 +1,11 @@
 name: CI
 
+# A branch is checked once it has a pull request, or by hand.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
