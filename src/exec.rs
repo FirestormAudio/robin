@@ -141,6 +141,7 @@ fn session<T>(
         scans: AtomicUsize::new(0),
         ran: Mutex::default(),
         problems: lenient.then(Mutex::default),
+        missing: Mutex::default(),
         looks: Mutex::default(),
         distrusted: Mutex::default(),
         failed_commands: Mutex::default(),
@@ -191,6 +192,8 @@ struct Runner<'a> {
     ran: Mutex<Vec<Ran>>,
     /// If the work goes on without what is wrong, what that was.
     problems: Option<Mutex<Vec<String>>>,
+    /// The imports of modules whose library is not listed.
+    missing: Mutex<BTreeSet<graph::Missing>>,
     looks: Mutex<HashMap<String, Look>>,
     /// Sources whose stored scans missed a file that the compiler read.
     distrusted: Mutex<HashSet<String>>,
@@ -347,6 +350,7 @@ impl Runner<'_> {
     /// Those of the first attempt, if this is the second.
     fn forget_problems(&self) {
         self.problems.iter().for_each(|problems| problems.lock().unwrap().clear());
+        self.missing.lock().unwrap().clear();
         self.failed_commands.lock().unwrap().clear();
     }
 

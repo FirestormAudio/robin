@@ -584,3 +584,29 @@ fn a_source_can_import_very_many_modules() {
     let out = command.output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+#[test]
+fn import_problems_come_together() {
+    let s = Space::small();
+    for name in ["a", "b"] {
+        s.put(
+            &format!("l{name}/{name}.cppm"),
+            &format!("export module {name};\nexport int {name}() {{ return 1; }}\n"),
+        );
+        s.put(&format!("l{name}/robin.toml"), &format!("[library.{name}]\nsources = [\"{name}.cppm\"]\n"));
+    }
+    s.put("lc/c.cpp", "import a;\nint c() { return a(); }\n");
+    s.put("lc/d.cpp", "import b;\nint d() { return b(); }\n");
+    s.put("lc/e.cpp", "import nowhere;\n");
+    s.put("lc/robin.toml", "[library.c]\nsources = [\"*.cpp\"]\n");
+    let out = s.try_build(&["debug:c"]);
+    let said = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    for line in [
+        "error: lc/c.cpp imports `a` from library `a`, which library `c` does not list; add it in lc/robin.toml: deps = [\"a\"]",
+        "error: lc/d.cpp imports `b` from library `b`, which library `c` does not list; add it in lc/robin.toml: deps = [\"b\"]",
+        "error: lc/e.cpp imports `nowhere`, which nothing in this build provides",
+    ] {
+        assert_eq!(said.lines().filter(|l| *l == line).count(), 1, "{said}");
+    }
+}

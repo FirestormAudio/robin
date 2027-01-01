@@ -71,6 +71,25 @@ pub struct Asks<'a> {
     pub importer: &'a dyn Fn(&str, &str) -> String,
     /// If there is one, imports that cannot be found are added to it and left out. It has those of the scans too.
     pub problems: Option<&'a Mutex<Vec<String>>>,
+    /// Gets the imports of modules whose library is not listed, in any case.
+    pub missing: &'a Mutex<BTreeSet<Missing>>,
+}
+
+/// An import of a module whose library the importer's target does not list.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Missing {
+    /// The target that does not list it.
+    pub target: String,
+    /// The library that has the module.
+    pub provider: String,
+    /// The same in words.
+    pub text: String,
+}
+
+/// Why an import cannot be had.
+enum Trouble {
+    Missing(Missing),
+    Other(crate::Error),
 }
 
 /// The nodes that build `wanted`'s libraries, each after those it depends on.
@@ -80,7 +99,7 @@ pub fn plan(
     wanted: &[String],
     std: &StdModules,
     scan: &mut ScanAll,
-    &Asks { importer, problems }: &Asks,
+    &Asks { importer, problems, missing }: &Asks,
 ) -> Result<Vec<Node>> {
     let mut is_wanted: BTreeSet<&str> = resolved.libraries.iter().map(|l| l.name.as_str()).collect();
     is_wanted.retain(|name| wanted.iter().any(|w| w == name));
@@ -133,6 +152,9 @@ pub fn plan(
 
     // Each round finds the modules the last round's jobs import, and scans those needed with new flags.
     let mut done = 0;
+    // Found once an import is of none of the pool's.
+    let mut others: Option<HashMap<String, &Unit>> = None;
+    let mut errors: Vec<String> = Vec::new();
     while done < planner.jobs.len() {
         let round = done..planner.jobs.len();
         done = round.end;
@@ -145,24 +167,37 @@ pub fn plan(
                         continue;
                     }
                     None => {
-                        let so_far = problems.map_or(0, |p| p.lock().unwrap().len());
-                        let error = planner.unknown(&planner.jobs[job], &module, &pool, scan);
-                        // Those of other libraries' scans are not asked for.
-                        problems.inspect(|p| p.lock().unwrap().truncate(so_far));
-                        Err(error)
+                        let others = others.get_or_insert_with(|| {
+                            let so_far = problems.map_or(0, |p| p.lock().unwrap().len());
+                            let found = modules_elsewhere(resolved, &pool, scan);
+                            // Those of other libraries' scans are not asked for.
+                            problems.inspect(|p| p.lock().unwrap().truncate(so_far));
+                            found
+                        });
+                        Err(planner.unknown(&planner.jobs[job], &module, others, std))
                     }
                     Some(provider) => planner
                         .check_listed(&planner.jobs[job], provider.unit, &module, std)
                         .map(|()| (provider.unit, provider.own)),
                 };
-                let (unit, own_context) = match (known, problems) {
-                    (Ok(known), _) => known,
-                    (Err(e), Some(problems)) => {
-                        problems.lock().unwrap().push(e.0);
+                let (unit, own_context) = match known {
+                    Ok(known) => known,
+                    Err(trouble) => {
+                        let text = match trouble {
+                            Trouble::Other(e) => e.0,
+                            Trouble::Missing(import) => {
+                                missing.lock().unwrap().insert(import.clone());
+                                import.text
+                            }
+                        };
+                        match problems {
+                            Some(problems) => problems.lock().unwrap().push(text),
+                            None if !errors.contains(&text) => errors.push(text),
+                            None => {}
+                        }
                         planner.jobs[job].broken = true;
                         continue;
                     }
-                    (Err(e), None) => return Err(e),
                 };
                 let context = planner.jobs[job].context;
                 let key = (unit.library.as_str(), unit.source.as_str(), Some(context));
@@ -199,7 +234,28 @@ pub fn plan(
             job.scan = Some(scan);
         }
     }
+    if !errors.is_empty() {
+        // Whoever prints it says what the first line is.
+        fail!("{}", errors.join("\nerror: "));
+    }
     planner.finish(&is_wanted, std)
+}
+
+/// The modules of the libraries that are not in `pool`, with their sources.
+fn modules_elsewhere<'a>(
+    resolved: &'a Resolved,
+    pool: &BTreeSet<&str>,
+    scan: &mut ScanAll,
+) -> HashMap<String, &'a Unit> {
+    let mut found = HashMap::new();
+    for unit in resolved.libraries.iter().filter(|l| !pool.contains(l.name.as_str())).flat_map(|l| &l.units) {
+        // One by one, as some may not even be there to scan.
+        let scans = scan(&[Wanted { unit, context_flags: &unit.context_flags }]);
+        if let Some(module) = scans.ok().and_then(|mut scans| scans.pop()?.provides) {
+            found.entry(module).or_insert(unit);
+        }
+    }
+    found
 }
 
 /// `wanted`'s libraries, and all those they depend on.
@@ -283,38 +339,38 @@ impl<'a> Planner<'a> {
     }
 
     /// A library may import only from those it lists, so that its robin.toml says what it uses.
-    fn check_listed(&self, job: &Job, provider: &Unit, module: &str, std: &StdModules) -> Result<()> {
+    fn check_listed(
+        &self,
+        job: &Job,
+        provider: &Unit,
+        module: &str,
+        std: &StdModules,
+    ) -> std::result::Result<(), Trouble> {
         let from_std = |unit: &Unit| std.modules.iter().any(|(_, u)| u == unit);
         if job.unit.library == provider.library || from_std(provider) || from_std(job.unit) {
             return Ok(());
         }
-        let importer = self.resolved.library(&job.unit.library);
-        if importer.visible.contains(&provider.library) {
+        let target = self.resolved.library(&job.unit.library);
+        if target.visible.contains(&provider.library) {
             return Ok(());
         }
-        fail!(
+        let text = format!(
             "{} imports `{module}` from library `{1}`, which library `{2}` does not list; add it in {3}: deps = [\"{1}\"]",
             (self.importer)(&job.unit.source, module),
             provider.library,
-            importer.name,
-            importer.file
-        )
+            target.name,
+            target.file
+        );
+        Err(Trouble::Missing(Missing { target: target.name.clone(), provider: provider.library.clone(), text }))
     }
 
-    /// The error for an import nothing in the pool provides. Looks in the other libraries for it first.
-    fn unknown(&self, job: &Job, module: &str, pool: &BTreeSet<&str>, scan: &mut ScanAll) -> crate::Error {
-        for other in self.resolved.libraries.iter().filter(|l| !pool.contains(l.name.as_str())) {
-            for unit in &other.units {
-                let found = scan(&[Wanted { unit, context_flags: &unit.context_flags }]);
-                if found.is_ok_and(|s| s[0].provides.as_deref() == Some(module))
-                    && let Err(e) = self.check_listed(job, unit, module, &StdModules::default())
-                {
-                    return e;
-                }
-            }
+    /// Why there is no `module`, which nothing in the pool provides. One of `others` may.
+    fn unknown(&self, job: &Job, module: &str, others: &HashMap<String, &Unit>, std: &StdModules) -> Trouble {
+        if let Some(Err(trouble)) = others.get(module).map(|unit| self.check_listed(job, unit, module, std)) {
+            return trouble;
         }
         let importer = (self.importer)(&job.unit.source, module);
-        crate::Error(format!("{importer} imports `{module}`, which nothing in this build provides"))
+        Trouble::Other(crate::Error(format!("{importer} imports `{module}`, which nothing in this build provides")))
     }
 
     /// Orders the jobs, and adds an archive for each wanted library that has any objects and a link for each wanted
@@ -529,7 +585,7 @@ mod tests {
             &wanted,
             &std_modules(),
             &mut |all| Ok(all.iter().map(|w| scans[&w.unit.source].clone()).collect()),
-            &Asks { importer: &|source, _| source.into(), problems: None },
+            &Asks { importer: &|source, _| source.into(), problems: None, missing: &Mutex::default() },
         )
     }
 
@@ -625,7 +681,7 @@ mod tests {
                 };
                 Ok(all.iter().map(answer).collect())
             },
-            &Asks { importer: &|source, _| source.into(), problems: None },
+            &Asks { importer: &|source, _| source.into(), problems: None, missing: &Mutex::default() },
         );
         assert!(show(&nodes.unwrap()).contains(&"bmi x.cppm -O2 -marm -Dx".to_string()));
     }

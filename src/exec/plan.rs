@@ -155,7 +155,7 @@ impl Runner<'_> {
             }
         };
         let importer = |source: &str, module: &str| self.importer(source, module);
-        let asks = graph::Asks { importer: &importer, problems: self.problems.as_ref() };
+        let asks = graph::Asks { importer: &importer, problems: self.problems.as_ref(), missing: &self.missing };
         let nodes = graph::plan(toolchain.id, &resolved, &request.targets, &std, &mut scan_all, &asks)?;
         let build = resolved.build.clone();
         Ok(Planned {
