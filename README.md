@@ -135,6 +135,7 @@ robin test debug --keep-going    # if some do not build, run the others; those c
   [variants](docs/manifest.md#variants), which are libraries compiled again with other flags
 - [Plugins](docs/manifest.md#plugins), [Rust libraries](docs/manifest.md#rust) through Cargo, and [link
   lists](docs/link-lists.md) for programs that another tool links
+- [Products](docs/manifest.md#products), which a command of yours makes from programs and link lists
 - Tests for other processors, in an [emulator](docs/manifest.md#platforms)
 
 ## Usage

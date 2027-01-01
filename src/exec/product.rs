@@ -1,5 +1,5 @@
-//! Products: what commands make from programs and link lists. Robin does not know what such a command reads, so it always
-//! runs.
+//! Products: what commands make from programs and link lists. Robin does not know what such a command reads, so it
+//! always runs.
 use super::*;
 use crate::manifest::{JOBS, OUT, Product};
 

@@ -11,8 +11,8 @@ which say what. The root's can have targets too.
 - A setting or a name that Robin does not know is an error, and so is one that would have no effect.
 
 Tables are written as in `[library.engine]`, where `engine` is the name. The names of libraries, executables, plugins,
-link lists, Cargo targets and commands have to be unique in the workspace. So do those of platforms, profiles, builds
-and options.
+link lists, Cargo targets, products and commands have to be unique in the workspace. So do those of platforms, profiles,
+builds and options.
 
 ## The root
 
@@ -486,6 +486,37 @@ when.log.all.defines = ["LOG_ALL"]
 If several apply, those for the platform come first, then the profile's, the build's and the options'. Blocks cannot
 be inside others.
 
+## Products
+
+A product is what a command makes from the programs and [link lists](link-lists.md) of a build, such as an installer or
+the image for a device:
+
+```toml
+[tool.python]                      # in the root's robin.toml
+find = ["python3", "python"]
+
+[product.image]
+run = ["{python}", "scripts/image.py", "{app}", "{out}"]
+outputs = ["app.img", "app.map"]
+```
+
+`robin build release:image` builds `app`, runs the command in the root of the workspace, and puts the files in
+`.robin/out/release`. `robin build release` makes all of the build's products too.
+
+| Field | Meaning |
+|---|---|
+| `run` | The program and its arguments |
+| `env` | Environment variables to set, besides those that Robin was started with |
+| `outputs` | The files that it writes, all of them in the folder `{out}`, which is empty at first |
+| `only` | The platforms, profiles and builds that have it, of those that have all it names |
+
+`{name}` in `run` and `env` is the full path of an executable, plugin, link list or [tool](#tools) of that name, and
+`{jobs}` is how many jobs the command may run at once.
+
+Robin does not know what the command reads, so it runs every time. The files of the last time are removed before
+anything is built: what is there afterwards is new, and if something fails, nothing is there. Only a mistake in the
+request or in a `robin.toml`, for which Robin exits with 2, leaves them.
+
 ## Tests
 
 `[test.<name>]` runs a program in the root of the workspace. It has passed if that exits with 0 in time and leaves no
@@ -541,16 +572,18 @@ args = ["scripts/check_size.py", "{hello}"]
 | `{root}` | The folder of the build's toolchain | Everywhere |
 | `{link}` | One of the toolchain's `links` | Everywhere |
 | `{dependency}` | The folder of a fetched dependency | Everywhere |
-| `{command}` | The folder of a command's outputs | Everywhere but in tests |
-| `{tool}` | The path of the tool | Commands and tests |
-| `{program}` | The path of an executable or plugin | Tests |
-| `{out}` | The folder that a command writes to | Commands |
+| `{command}` | The folder of a command's outputs | Everywhere but in products and tests |
+| `{tool}` | The path of the tool | Commands, products and tests |
+| `{program}` | The path of an executable or plugin | Products and tests |
+| `{link list}` | The path of the file | Products |
+| `{out}` | The folder that a command or product writes to | Commands and products |
+| `{jobs}` | How many jobs it may run at once | Products |
 | `{cxx}` | The build's compiler | Commands |
 | `{clang}` | The same, if it is Clang. With GCC it is an error | Commands |
 | `{flags}` | The flags that every C++ compile starts with, each as an argument of its own | Commands |
 
-`out`, `root`, `cxx`, `clang` and `flags` cannot be names of anything else that can be in braces, and no two of those can
-have one name.
+`out`, `jobs`, `root`, `cxx`, `clang` and `flags` cannot be names of anything else that can be in braces, and no two of
+those can have one name.
 
 ## The order of flags
 
